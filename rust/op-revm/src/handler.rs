@@ -4,6 +4,7 @@ use crate::{
     api::exec::OpContextTr,
     constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT},
     transaction::{OpTransactionError, OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE},
+    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled},
 };
 use revm::{
     context::{
@@ -143,6 +144,10 @@ where
             return Ok(());
         }
 
+        if eoa_sign_disabled::<_, Self::Error>(journal, cfg.chain_id(), tx.caller())? {
+            return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
+        }
+
         let is_gasless = tx.is_gasless();
 
         // L1 block info is stored in the context for later use.
@@ -195,6 +200,14 @@ where
         }
 
         Ok(())
+    }
+
+    fn apply_eip7702_auth_list(
+        &self,
+        evm: &mut Self::Evm,
+        init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<u64, Self::Error> {
+        apply_xlayer_eip7702_auth_list(evm.ctx_mut(), init_and_floor_gas)
     }
 
     fn last_frame_result(

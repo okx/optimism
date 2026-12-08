@@ -38,6 +38,8 @@ src_validation = [
     "test/L1/DepositedOKBAdapter.xlayer.t.sol",               # X Layer test - standalone-style naming + mock helpers
     "test/bridgeRevert/L1Bridge.xlayer.t.sol",                # X Layer test - non-standard naming conventions
     "test/bridgeRevert/L2Bridge.xlayer.t.sol",                # X Layer test - non-standard naming conventions
+    "test/L2/EoaPolicy.t.sol",                                # X Layer test - standalone-style naming conventions
+    "test/L2/XLayerDelegateWhitelist.t.sol",                  # X Layer test - standalone-style naming conventions
 ]
 
 # PATHS EXCLUDED FROM CONTRACT NAME FILE PATH VALIDATION:

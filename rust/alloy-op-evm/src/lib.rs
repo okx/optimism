@@ -60,6 +60,9 @@ pub use block::{
 
 pub mod post_exec;
 
+pub mod xlayer_precompiles;
+pub use xlayer_precompiles::XLayerPrecompiles;
+
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
@@ -526,9 +529,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
-            ));
+            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
 
         OpEvm::new(inner, false)
     }
@@ -548,9 +549,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
-            ));
+            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
 
         OpEvm::new(inner, true)
     }
@@ -558,6 +557,9 @@ where
 
 #[cfg(test)]
 mod xlayer_blacklist_tests;
+
+#[cfg(test)]
+mod xlayer_eoa_policy_tests;
 
 #[cfg(test)]
 mod tests {
