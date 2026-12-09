@@ -523,7 +523,6 @@ where
         input: EvmEnv<OpSpecId, BlockEnv>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
-        let chain_id = input.cfg_env.chain_id;
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -532,7 +531,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(XLayerPrecompiles::new(spec_id, chain_id).into_inner());
+            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
 
         OpEvm::new(inner, false)
     }
@@ -544,7 +543,6 @@ where
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
-        let chain_id = input.cfg_env.chain_id;
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -553,7 +551,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(XLayerPrecompiles::new(spec_id, chain_id).into_inner());
+            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
 
         OpEvm::new(inner, true)
     }

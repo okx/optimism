@@ -10,7 +10,6 @@
 
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
 use alloy_primitives::{Address, B256, Bytes, address};
-use op_revm::xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID;
 use revm::precompile::{
     EthPrecompileOutput, EthPrecompileResult, PrecompileHalt, PrecompileId, PrecompileOutput,
     PrecompileResult,
@@ -43,17 +42,7 @@ pub const SLH_DSA_BASE_GAS: u64 = 50_000;
 /// Rough placeholder estimate, NOT benchmarked. Recalibrate with the `xlayer_slh_dsa` bench.
 pub const SLH_DSA_WORD_GAS: u64 = 6;
 
-/// Chain on which the precompile is registered.
-///
-/// Only the devnet is active; activation gating for other chains (e.g. a hardfork) is pending.
-pub const SLH_DSA_SHA2_128S_CHAIN_ID: u64 = XLAYER_DEVNET_CHAIN_ID;
-
 const WORD_LEN: u64 = 32;
-
-/// Returns whether the SLH-DSA-SHA2-128s precompile is registered on `chain_id`.
-pub const fn xlayer_slh_dsa_enabled(chain_id: u64) -> bool {
-    chain_id == SLH_DSA_SHA2_128S_CHAIN_ID
-}
 
 /// Returns the gas cost of verifying a message of `msg_len` bytes.
 ///

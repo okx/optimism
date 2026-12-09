@@ -1,23 +1,20 @@
 //! X Layer SLH-DSA-SHA2-128s precompile tests.
 //!
 //! Positive cases use the NIST ACVP known-answer vector in `testdata/` and signatures generated
-//! by the `slh-dsa` crate. Negative, boundary and gas cases call the precompile directly; chain
-//! gating is checked both on the precompile map and through whole transactions.
+//! by the `slh-dsa` crate. Negative, boundary and gas cases call the precompile directly;
+//! registration is checked both on the precompile map and through whole transactions.
 
 use super::*;
 use crate::xlayer_slh_dsa::{
     SLH_DSA_BASE_GAS, SLH_DSA_SHA2_128S_ADDRESS, SLH_DSA_SHA2_128S_MIN_INPUT_LEN,
     SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN, SLH_DSA_WORD_GAS, slh_dsa_gas,
-    slh_dsa_sha2_128s_run, xlayer_slh_dsa_enabled,
+    slh_dsa_sha2_128s_run,
 };
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory, EvmInternals,
     precompiles::{Precompile, PrecompileInput},
 };
 use alloy_primitives::{B256, TxKind, U256, hex};
-use op_revm::xlayer_eoa_policy::{
-    XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
-};
 use revm::{
     context::{BlockEnv, CfgEnv, TxEnv},
     context_interface::result::{ExecutionResult, Output},
@@ -216,10 +213,9 @@ fn insufficient_gas_is_out_of_gas() {
     assert_eq!(output.bytes.as_ref(), VALID.as_slice());
 }
 
-/// Calls the precompile registered by the devnet EVM, as the interpreter would.
+/// Calls the precompile registered by the EVM, as the interpreter would.
 fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
-    let mut evm = OpEvmFactory::<OpTx>::default()
-        .create_evm(InMemoryDB::default(), env(XLAYER_DEVNET_CHAIN_ID));
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env());
     let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
     let precompile = precompiles.get(&SLH_DSA_SHA2_128S_ADDRESS).unwrap();
     precompile
@@ -237,34 +233,37 @@ fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
         .unwrap()
 }
 
-fn env(chain_id: u64) -> EvmEnv<OpSpecId, BlockEnv> {
-    let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
-    cfg.chain_id = chain_id;
+fn env() -> EvmEnv<OpSpecId, BlockEnv> {
+    let cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
     EvmEnv::new(cfg, BlockEnv { gas_limit: 5_000_000, ..Default::default() })
 }
 
-// --- chain gating -------------------------------------------------------------------------------
+// --- registration -------------------------------------------------------------------------------
 
 #[test]
-fn precompile_is_registered_only_on_devnet() {
-    for (chain_id, expected) in [
-        (XLAYER_DEVNET_CHAIN_ID, true),
-        (XLAYER_TESTNET_CHAIN_ID, false),
-        (XLAYER_MAINNET_CHAIN_ID, false),
-        (1, false),
-        (10, false),
-    ] {
-        assert_eq!(xlayer_slh_dsa_enabled(chain_id), expected, "chain {chain_id}");
-        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, chain_id).into_inner();
-        assert_eq!(
+fn precompile_is_registered_for_every_spec() {
+    for spec in [OpSpecId::BEDROCK, OpSpecId::ECOTONE, OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
+        let precompiles = XLayerPrecompiles::new(spec).into_inner();
+        assert!(
             precompiles.addresses().any(|address| *address == SLH_DSA_SHA2_128S_ADDRESS),
-            expected,
-            "chain {chain_id}"
+            "{spec:?}"
         );
     }
 }
 
-fn call_precompile(chain_id: u64, data: Vec<u8>) -> Bytes {
+#[test]
+fn address_does_not_collide_with_op_precompiles() {
+    for spec in [OpSpecId::BEDROCK, OpSpecId::ECOTONE, OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
+        assert!(
+            !op_revm::precompiles::OpPrecompiles::new_with_spec(spec)
+                .precompiles()
+                .contains(&SLH_DSA_SHA2_128S_ADDRESS),
+            "{spec:?}"
+        );
+    }
+}
+
+fn call_precompile(data: Vec<u8>) -> Bytes {
     let tx = OpTx(OpTransaction {
         base: TxEnv {
             caller: SENDER,
@@ -276,7 +275,7 @@ fn call_precompile(chain_id: u64, data: Vec<u8>) -> Bytes {
         },
         ..Default::default()
     });
-    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env(chain_id));
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env());
     match evm.transact_raw(tx).expect("tx must execute").result {
         ExecutionResult::Success { output: Output::Call(bytes), .. } => bytes,
         other => panic!("unexpected execution result: {other:?}"),
@@ -284,10 +283,8 @@ fn call_precompile(chain_id: u64, data: Vec<u8>) -> Bytes {
 }
 
 #[test]
-fn transaction_reaches_precompile_only_on_devnet() {
+fn transaction_reaches_precompile() {
     let input = acvp_vector().input();
-    assert_eq!(call_precompile(XLAYER_DEVNET_CHAIN_ID, input.clone()).as_ref(), VALID.as_slice());
-    assert_eq!(call_precompile(XLAYER_DEVNET_CHAIN_ID, Vec::new()).as_ref(), INVALID.as_slice());
-    // Without the precompile the address is an empty account: the call succeeds with no output.
-    assert!(call_precompile(XLAYER_MAINNET_CHAIN_ID, input).is_empty());
+    assert_eq!(call_precompile(input).as_ref(), VALID.as_slice());
+    assert_eq!(call_precompile(Vec::new()).as_ref(), INVALID.as_slice());
 }
