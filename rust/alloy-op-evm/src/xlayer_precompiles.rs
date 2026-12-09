@@ -1,5 +1,8 @@
 //! XLayer-specific precompile set.
 
+use crate::xlayer_slh_dsa::{
+    SLH_DSA_SHA2_128S_ADDRESS, slh_dsa_sha2_128s_precompile, xlayer_slh_dsa_enabled,
+};
 use alloc::string::ToString;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
 use alloy_primitives::{Address, Bytes, U256, address};
@@ -22,13 +25,21 @@ pub struct XLayerPrecompiles {
 }
 
 impl XLayerPrecompiles {
-    /// Builds the `XLayer` precompile set for one OP spec.
-    pub fn new(spec_id: OpSpecId) -> Self {
+    /// Builds the `XLayer` precompile set for one OP spec on `chain_id`.
+    ///
+    /// The SLH-DSA-SHA2-128s precompile is only registered where
+    /// [`xlayer_slh_dsa_enabled`] holds (devnet only, hardfork gating pending).
+    pub fn new(spec_id: OpSpecId, chain_id: u64) -> Self {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
         inner.map_precompile(&ECRECOVER_ADDRESS, |_| {
             DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
         });
+        if xlayer_slh_dsa_enabled(chain_id) {
+            inner.apply_precompile(&SLH_DSA_SHA2_128S_ADDRESS, |_| {
+                Some(slh_dsa_sha2_128s_precompile())
+            });
+        }
         Self { inner }
     }
 
@@ -149,7 +160,7 @@ mod tests {
     #[test]
     fn xlayer_precompiles_can_add_future_precompile() {
         let future_precompile = address!("0x0000000000000000000000000000000000000100");
-        let mut precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN);
+        let mut precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, 1);
         precompiles.apply_precompile(&future_precompile, |_| {
             Some(DynPrecompile::new(PrecompileId::Identity, |_| {
                 Ok(PrecompileOutput::new(0, Bytes::new(), 0))
