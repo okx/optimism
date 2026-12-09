@@ -121,17 +121,17 @@ impl<ChainSpec: EthChainSpec<Header = Header> + OpHardforks, N: NodePrimitives, 
     /// [`xlayer_gasless_contract`]) so every config is gasless-aware by construction, keeping
     /// gasless detection consensus-uniform across building and validation. Use
     /// [`Self::with_gasless_contract`] to override (e.g. in tests).
+    ///
+    /// The EVM factory's precompile set follows the chain spec's `XLayerPq` hardfork schedule.
     pub fn new(chain_spec: Arc<ChainSpec>, receipt_builder: R) -> Self {
         let gasless_contract =
             xlayer_gasless_contract(chain_spec.chain().id()).map(GaslessContract::new);
+        let evm_factory = OpEvmFactory::<OpTx>::default()
+            .with_xlayer_pq_time(chain_spec.xlayer_pq_activation().as_timestamp());
         Self {
             block_assembler: OpBlockAssembler::new(chain_spec.clone()),
-            executor_factory: OpBlockExecutorFactory::new(
-                receipt_builder,
-                chain_spec,
-                OpEvmFactory::<OpTx>::default(),
-            )
-            .with_gasless_contract(gasless_contract),
+            executor_factory: OpBlockExecutorFactory::new(receipt_builder, chain_spec, evm_factory)
+                .with_gasless_contract(gasless_contract),
             _pd: core::marker::PhantomData,
         }
     }
@@ -1135,5 +1135,19 @@ mod tests {
 
         // Assert that splitting at the first block number returns None for the lower outcome
         assert_eq!(exec_res.clone().split_at(123), (None, exec_res));
+    }
+
+    /// The EVM factory takes its `XLayerPq` schedule from the chain spec.
+    #[test]
+    fn evm_factory_follows_chain_spec_xlayer_pq_schedule() {
+        use alloy_op_evm::XLayerPqEvmFactory;
+
+        let genesis: Genesis = serde_json::from_str(
+            r#"{"config":{"chainId":196,"bedrockBlock":0,"regolithTime":0,"xlayerPqTime":1000}}"#,
+        )
+        .unwrap();
+        let config = OpEvmConfig::optimism(Arc::new(OpChainSpec::from_genesis(genesis)));
+        assert_eq!(config.evm_factory().xlayer_pq_time(), Some(1000));
+        assert_eq!(test_evm_config().evm_factory().xlayer_pq_time(), None);
     }
 }

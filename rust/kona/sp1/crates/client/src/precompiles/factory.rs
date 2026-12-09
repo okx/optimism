@@ -3,7 +3,7 @@
 use super::OpZkvmPrecompiles;
 use alloy_evm::{Database, EvmEnv, EvmFactory};
 use alloy_op_evm::{
-    OpEvm, OpEvmContext, OpTx, OpTxError,
+    OpEvm, OpEvmContext, OpTx, OpTxError, XLayerPqEvmFactory, is_xlayer_pq_active,
     post_exec::{PostExecEvmFactoryHooks, PostExecExecutedTx, PostExecTxContext, WarmingState},
 };
 use op_revm::{L1BlockInfo, OpBuilder, OpHaltReason, OpSpecId, OpTransaction};
@@ -14,8 +14,21 @@ use revm::{
 };
 
 /// Factory producing [`OpEvm`]s with FPVM-accelerated precompile overrides enabled.
-#[derive(Debug, Clone)]
-pub struct ZkvmOpEvmFactory;
+#[derive(Debug, Clone, Default)]
+pub struct ZkvmOpEvmFactory {
+    /// `XLayerPq` hardfork activation timestamp, `None` if unscheduled.
+    xlayer_pq_time: Option<u64>,
+}
+
+impl XLayerPqEvmFactory for ZkvmOpEvmFactory {
+    fn set_xlayer_pq_time(&mut self, xlayer_pq_time: Option<u64>) {
+        self.xlayer_pq_time = xlayer_pq_time;
+    }
+
+    fn xlayer_pq_time(&self) -> Option<u64> {
+        self.xlayer_pq_time
+    }
+}
 
 impl PostExecEvmFactoryHooks for ZkvmOpEvmFactory {
     fn begin_post_exec_tx<DB, I>(evm: &mut Self::Evm<DB, I>, ctx: PostExecTxContext)
@@ -67,6 +80,8 @@ impl EvmFactory for ZkvmOpEvmFactory {
         input: EvmEnv<OpSpecId>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = *input.spec_id();
+        let xlayer_pq =
+            is_xlayer_pq_active(self.xlayer_pq_time, input.block_env.timestamp.saturating_to());
         let revm_evm = Context::mainnet()
             .with_tx(OpTx(OpTransaction::<TxEnv>::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -75,7 +90,7 @@ impl EvmFactory for ZkvmOpEvmFactory {
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(OpZkvmPrecompiles::new_with_spec(spec_id));
+            .with_precompiles(OpZkvmPrecompiles::new_with_spec_and_xlayer_pq(spec_id, xlayer_pq));
 
         OpEvm::new(revm_evm, false)
     }
@@ -87,6 +102,8 @@ impl EvmFactory for ZkvmOpEvmFactory {
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = *input.spec_id();
+        let xlayer_pq =
+            is_xlayer_pq_active(self.xlayer_pq_time, input.block_env.timestamp.saturating_to());
         let revm_evm = Context::mainnet()
             .with_tx(OpTx(OpTransaction::<TxEnv>::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -95,8 +112,36 @@ impl EvmFactory for ZkvmOpEvmFactory {
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(OpZkvmPrecompiles::new_with_spec(spec_id));
+            .with_precompiles(OpZkvmPrecompiles::new_with_spec_and_xlayer_pq(spec_id, xlayer_pq));
 
         OpEvm::new(revm_evm, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_evm::Evm;
+    use alloy_primitives::U256;
+    use revm::database::EmptyDB;
+
+    /// The factory enables `XLayerPq` from the scheduled timestamp on.
+    #[test]
+    fn create_evm_follows_xlayer_pq_schedule() {
+        let pq_at = |factory: &ZkvmOpEvmFactory, timestamp: u64| {
+            let env = EvmEnv::new(
+                CfgEnv::new_with_spec(OpSpecId::JOVIAN),
+                BlockEnv { timestamp: U256::from(timestamp), ..Default::default() },
+            );
+            factory.create_evm(EmptyDB::new(), env).precompiles().xlayer_pq()
+        };
+
+        let mut factory = ZkvmOpEvmFactory::default();
+        assert_eq!(factory.xlayer_pq_time(), None);
+        assert!(!pq_at(&factory, u64::MAX));
+
+        factory.set_xlayer_pq_time(Some(1_000));
+        assert!(!pq_at(&factory, 999));
+        assert!(pq_at(&factory, 1_000));
     }
 }

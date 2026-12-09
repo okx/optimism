@@ -162,7 +162,7 @@ mod tests {
     use super::*;
     use crate::NoopTrieDBProvider;
     use alloy_consensus::{Header, Sealable};
-    use alloy_op_evm::OpEvmFactory;
+    use alloy_op_evm::{OpEvmFactory, XLayerPqEvmFactory};
     use alloy_rpc_types_engine::PayloadAttributes;
     use kona_mpt::NoopTrieHinter;
 
@@ -220,5 +220,25 @@ mod tests {
             blob.excess_blob_gas, 0,
             "excess blob gas must be pinned to 0 regardless of the parent DA footprint"
         );
+    }
+
+    /// The builder schedules `XLayerPq` on its EVM factory from the rollup config it executes
+    /// under, so callers (including interop, which shares one factory across chains) cannot
+    /// leave it out of sync with the chain.
+    #[test]
+    fn builder_sets_xlayer_pq_time_from_rollup_config() {
+        for xlayer_pq_time in [None, Some(0), Some(1_000)] {
+            let mut config = RollupConfig::default();
+            config.hardforks.xlayer_pq_time = xlayer_pq_time;
+            let builder = StatelessL2Builder::new(
+                &config,
+                OpEvmFactory::<alloy_op_evm::OpTx>::default().with_xlayer_pq_time(Some(7)),
+                alloy_op_evm::block::OpAlloyReceiptBuilder::default(),
+                NoopTrieDBProvider,
+                NoopTrieHinter,
+                Header::default().seal_slow(),
+            );
+            assert_eq!(builder.factory.evm_factory().xlayer_pq_time(), xlayer_pq_time);
+        }
     }
 }

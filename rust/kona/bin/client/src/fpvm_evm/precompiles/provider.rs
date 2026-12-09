@@ -4,6 +4,7 @@ use crate::fpvm_evm::precompiles::{
     ecrecover::ECRECOVER_ADDR, kzg_point_eval::KZG_POINT_EVAL_ADDR,
 };
 use alloc::{string::String, vec, vec::Vec};
+use alloy_op_evm::xlayer_pq_precompiles;
 use alloy_primitives::{Address, Bytes};
 use kona_preimage::{HintWriterClient, PreimageOracleClient};
 use op_revm::{
@@ -29,6 +30,8 @@ pub struct OpFpvmPrecompiles<H, O> {
     accelerated_precompiles: HashMap<Address, AcceleratedPrecompileFn<H, O>>,
     /// The [`OpSpecId`] of the precompiles.
     spec: OpSpecId,
+    /// Whether the `XLayerPq` hardfork is active, adding the SLH-DSA-SHA2-128s precompile.
+    xlayer_pq: bool,
     /// The inner [`HintWriterClient`].
     hint_writer: H,
     /// The inner [`PreimageOracleClient`].
@@ -40,10 +43,24 @@ where
     H: HintWriterClient + Clone + Send + Sync + 'static,
     O: PreimageOracleClient + Clone + Send + Sync + 'static,
 {
-    /// Create a new precompile provider with the given [`OpSpecId`].
+    /// Create a new precompile provider with the given [`OpSpecId`] and the `XLayerPq` hardfork
+    /// inactive.
     #[inline]
     pub fn new_with_spec(spec: OpSpecId, hint_writer: H, oracle_reader: O) -> Self {
+        Self::new_with_spec_and_xlayer_pq(spec, false, hint_writer, oracle_reader)
+    }
+
+    /// Create a new precompile provider with the given [`OpSpecId`]. With `xlayer_pq`, the
+    /// non-accelerated set is [`xlayer_pq_precompiles`], the same set op-reth uses.
+    #[inline]
+    pub fn new_with_spec_and_xlayer_pq(
+        spec: OpSpecId,
+        xlayer_pq: bool,
+        hint_writer: H,
+        oracle_reader: O,
+    ) -> Self {
         let precompiles = match spec {
+            _ if xlayer_pq => xlayer_pq_precompiles(spec),
             spec @ (OpSpecId::BEDROCK |
             OpSpecId::REGOLITH |
             OpSpecId::CANYON |
@@ -73,9 +90,14 @@ where
                 .map(|p| (p.address, p.precompile))
                 .collect(),
             spec,
+            xlayer_pq,
             hint_writer,
             oracle_reader,
         }
+    }
+    /// Returns whether the `XLayerPq` hardfork is active for this provider.
+    pub const fn xlayer_pq(&self) -> bool {
+        self.xlayer_pq
     }
 }
 
@@ -92,7 +114,12 @@ where
         if spec == self.spec {
             return false;
         }
-        *self = Self::new_with_spec(spec, self.hint_writer.clone(), self.oracle_reader.clone());
+        *self = Self::new_with_spec_and_xlayer_pq(
+            spec,
+            self.xlayer_pq,
+            self.hint_writer.clone(),
+            self.oracle_reader.clone(),
+        );
         true
     }
 
@@ -691,5 +718,60 @@ mod test {
 
         let result = precompiles.run(&mut ctx, &call_inputs).unwrap();
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn test_xlayer_pq_adds_slh_dsa_and_survives_set_spec() {
+        use alloy_op_evm::{
+            xlayer_pq_precompiles,
+            xlayer_slh_dsa::{SLH_DSA_BASE_GAS, SLH_DSA_SHA2_128S_ADDRESS},
+        };
+
+        let (hint_chan, preimage_chan) = (
+            kona_preimage::BidirectionalChannel::new().unwrap(),
+            kona_preimage::BidirectionalChannel::new().unwrap(),
+        );
+        let hint_writer = kona_preimage::HintWriter::new(hint_chan.client);
+        let oracle_reader = kona_preimage::OracleReader::new(preimage_chan.client);
+
+        let off = OpFpvmPrecompiles::new_with_spec(
+            OpSpecId::JOVIAN,
+            hint_writer.clone(),
+            oracle_reader.clone(),
+        );
+        assert!(!off.xlayer_pq());
+        assert!(!PrecompileProvider::<TestContext>::contains(&off, &SLH_DSA_SHA2_128S_ADDRESS));
+
+        let mut on = OpFpvmPrecompiles::new_with_spec_and_xlayer_pq(
+            OpSpecId::JOVIAN,
+            true,
+            hint_writer,
+            oracle_reader,
+        );
+        // Same set as op-reth, and the accelerated precompiles are unchanged.
+        assert!(core::ptr::eq(on.inner.precompiles, xlayer_pq_precompiles(OpSpecId::JOVIAN)));
+        assert!(PrecompileProvider::<TestContext>::contains(&on, &SLH_DSA_SHA2_128S_ADDRESS));
+        assert!(
+            PrecompileProvider::<TestContext>::warm_addresses(&on)
+                .contains(&SLH_DSA_SHA2_128S_ADDRESS)
+        );
+        let mut off_keys: Vec<_> = off.accelerated_precompiles.keys().copied().collect();
+        let mut on_keys: Vec<_> = on.accelerated_precompiles.keys().copied().collect();
+        off_keys.sort();
+        on_keys.sort();
+        assert_eq!(off_keys, on_keys);
+
+        // A spec change keeps the hardfork active.
+        assert!(PrecompileProvider::<TestContext>::set_spec(&mut on, OpSpecId::KARST));
+        assert!(on.xlayer_pq());
+        assert!(core::ptr::eq(on.inner.precompiles, xlayer_pq_precompiles(OpSpecId::KARST)));
+
+        // Short input: zero word, base gas only.
+        let mut ctx = create_test_context();
+        let call_inputs = create_call_inputs(SLH_DSA_SHA2_128S_ADDRESS, Bytes::new(), 100_000);
+        let result = on.run(&mut ctx, &call_inputs).unwrap().unwrap();
+        assert_eq!(result.result, InstructionResult::Return);
+        assert_eq!(result.output.as_ref(), &[0u8; 32]);
+        assert_eq!(result.gas.total_gas_spent(), SLH_DSA_BASE_GAS);
     }
 }

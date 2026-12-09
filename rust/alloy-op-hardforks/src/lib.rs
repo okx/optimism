@@ -55,6 +55,18 @@ hardfork!(
     }
 );
 
+hardfork!(
+    /// The name of an `XLayer` hardfork.
+    ///
+    /// `XLayer` hardforks are scheduled independently of the [`OpHardfork`] sequence: activating
+    /// one does not imply any [`OpHardfork`], and none of them is implied by an [`OpHardfork`].
+    #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+    XLayerHardfork {
+        /// `XLayer` post-quantum: registers the SLH-DSA-SHA2-128s verification precompile.
+        XLayerPq,
+    }
+);
+
 impl OpHardfork {
     /// Reverse lookup to find the hardfork given a chain ID and block timestamp.
     /// Returns the active hardfork at the given timestamp for the specified OP chain.
@@ -317,6 +329,20 @@ pub trait OpHardforks: EthereumHardforks {
     fn is_interop_active_at_timestamp(&self, timestamp: u64) -> bool {
         self.is_lagoon_active_at_timestamp(timestamp)
     }
+
+    /// Retrieves the activation [`ForkCondition`] of the
+    /// [`XLayerPq`](XLayerHardfork::XLayerPq) hardfork.
+    ///
+    /// Defaults to [`ForkCondition::Never`]; only `XLayer` chain configs schedule it.
+    fn xlayer_pq_activation(&self) -> ForkCondition {
+        ForkCondition::Never
+    }
+
+    /// Returns `true` if [`XLayerPq`](XLayerHardfork::XLayerPq) is active at given block
+    /// timestamp.
+    fn is_xlayer_pq_active_at_timestamp(&self, timestamp: u64) -> bool {
+        self.xlayer_pq_activation().active_at_timestamp(timestamp)
+    }
 }
 
 /// A type allowing to configure activation [`ForkCondition`]s for a given list of
@@ -463,6 +489,17 @@ mod tests {
     use core::str::FromStr;
 
     extern crate alloc;
+
+    #[test]
+    fn xlayer_pq_is_never_scheduled_by_default() {
+        for forks in [OpChainHardforks::op_mainnet(), OpChainHardforks::base_mainnet()] {
+            assert_eq!(forks.xlayer_pq_activation(), ForkCondition::Never);
+            assert!(!forks.is_xlayer_pq_active_at_timestamp(u64::MAX));
+        }
+        // op-reth chain specs look the fork up by name.
+        assert_eq!(XLayerHardfork::XLayerPq.name(), "XLayerPq");
+        assert_eq!(XLayerHardfork::from_str("XLayerPq").unwrap(), XLayerHardfork::XLayerPq);
+    }
 
     #[test]
     fn forks_from_returns_self_and_later_forks_in_order() {

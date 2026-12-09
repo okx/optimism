@@ -210,6 +210,16 @@ impl<F> PostExecEvmFactoryAdapter<F> {
     }
 }
 
+impl<F: crate::XLayerPqEvmFactory> crate::XLayerPqEvmFactory for PostExecEvmFactoryAdapter<F> {
+    fn set_xlayer_pq_time(&mut self, xlayer_pq_time: Option<u64>) {
+        self.inner.set_xlayer_pq_time(xlayer_pq_time);
+    }
+
+    fn xlayer_pq_time(&self) -> Option<u64> {
+        self.inner.xlayer_pq_time()
+    }
+}
+
 impl<F> EvmFactory for PostExecEvmFactoryAdapter<F>
 where
     F: PostExecEvmFactoryHooks,

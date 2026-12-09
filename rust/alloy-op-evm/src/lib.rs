@@ -60,6 +60,11 @@ pub use block::{
 
 pub mod post_exec;
 
+pub mod xlayer_pq;
+pub use xlayer_pq::{XLayerPqEvmFactory, is_xlayer_pq_active, xlayer_pq_precompiles};
+
+pub mod xlayer_slh_dsa;
+
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
@@ -482,8 +487,15 @@ where
 /// The `Tx` type parameter controls the transaction type used by the created EVMs.
 /// By default it uses [`OpTx`] which wraps [`OpTransaction<TxEnv>`] and implements
 /// the necessary foreign traits.
+///
+/// The precompile set follows the `XLayerPq` hardfork (see [`xlayer_pq`]): unscheduled by
+/// default, set with [`Self::with_xlayer_pq_time`].
 #[derive(Debug)]
-pub struct OpEvmFactory<Tx = OpTx>(PhantomData<Tx>);
+pub struct OpEvmFactory<Tx = OpTx> {
+    /// `XLayerPq` hardfork activation timestamp, `None` if unscheduled.
+    xlayer_pq_time: Option<u64>,
+    _tx: PhantomData<Tx>,
+}
 
 impl<Tx> Clone for OpEvmFactory<Tx> {
     fn clone(&self) -> Self {
@@ -495,7 +507,36 @@ impl<Tx> Copy for OpEvmFactory<Tx> {}
 
 impl<Tx> Default for OpEvmFactory<Tx> {
     fn default() -> Self {
-        Self(PhantomData)
+        Self { xlayer_pq_time: None, _tx: PhantomData }
+    }
+}
+
+impl<Tx> OpEvmFactory<Tx> {
+    /// Schedules the `XLayerPq` hardfork at `xlayer_pq_time` (`None` leaves it unscheduled).
+    pub const fn with_xlayer_pq_time(mut self, xlayer_pq_time: Option<u64>) -> Self {
+        self.xlayer_pq_time = xlayer_pq_time;
+        self
+    }
+
+    /// Returns the precompile set for `spec_id` at `block`.
+    fn precompiles(&self, spec_id: OpSpecId, block: &BlockEnv) -> PrecompilesMap {
+        let precompiles =
+            if is_xlayer_pq_active(self.xlayer_pq_time, block.timestamp.saturating_to()) {
+                xlayer_pq_precompiles(spec_id)
+            } else {
+                OpPrecompiles::new_with_spec(spec_id).precompiles()
+            };
+        PrecompilesMap::from_static(precompiles)
+    }
+}
+
+impl<Tx> XLayerPqEvmFactory for OpEvmFactory<Tx> {
+    fn set_xlayer_pq_time(&mut self, xlayer_pq_time: Option<u64>) {
+        self.xlayer_pq_time = xlayer_pq_time;
+    }
+
+    fn xlayer_pq_time(&self) -> Option<u64> {
+        self.xlayer_pq_time
     }
 }
 
@@ -518,6 +559,7 @@ where
         input: EvmEnv<OpSpecId, BlockEnv>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
+        let precompiles = self.precompiles(spec_id, &input.block_env);
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -526,9 +568,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
-            ));
+            .with_precompiles(precompiles);
 
         OpEvm::new(inner, false)
     }
@@ -540,6 +580,7 @@ where
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
+        let precompiles = self.precompiles(spec_id, &input.block_env);
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -548,9 +589,7 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(PrecompilesMap::from_static(
-                OpPrecompiles::new_with_spec(spec_id).precompiles(),
-            ));
+            .with_precompiles(precompiles);
 
         OpEvm::new(inner, true)
     }
@@ -558,6 +597,9 @@ where
 
 #[cfg(test)]
 mod xlayer_blacklist_tests;
+
+#[cfg(test)]
+mod xlayer_slh_dsa_tests;
 
 #[cfg(test)]
 mod tests {

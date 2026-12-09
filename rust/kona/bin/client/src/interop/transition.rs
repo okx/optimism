@@ -6,7 +6,7 @@ use alloc::{boxed::Box, sync::Arc};
 use alloy_consensus::Sealed;
 use alloy_evm::{EvmFactory, FromRecoveredTx, FromTxWithEncoded, block::BlockExecutorFactory};
 use alloy_op_evm::{
-    OpBlockExecutionCtx, OpBlockExecutorFactory,
+    OpBlockExecutionCtx, OpBlockExecutorFactory, XLayerPqEvmFactory,
     block::{OpAlloyReceiptBuilder, OpTxEnv},
 };
 use alloy_primitives::B256;
@@ -39,7 +39,13 @@ pub(crate) async fn sub_transition<P, H, Evm>(
 where
     P: PreimageOracleClient + Send + Sync + Debug + Clone,
     H: HintWriterClient + Send + Sync + Debug + Clone,
-    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv> + Send + Sync + Debug + Clone + 'static,
+    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv>
+        + XLayerPqEvmFactory
+        + Send
+        + Sync
+        + Debug
+        + Clone
+        + 'static,
     <Evm as EvmFactory>::Tx:
         FromTxWithEncoded<OpTxEnvelope> + FromRecoveredTx<OpTxEnvelope> + OpTxEnv,
     OpBlockExecutorFactory<OpAlloyReceiptBuilder, RollupConfig, Evm>: for<'a> BlockExecutorFactory<

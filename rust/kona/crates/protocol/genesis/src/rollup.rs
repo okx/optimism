@@ -320,6 +320,12 @@ impl RollupConfig {
             !self.is_jovian_active(timestamp.saturating_sub(self.block_time))
     }
 
+    /// Returns true if the `XLayer` post-quantum (`XLayerPq`) upgrade is active at the given
+    /// timestamp. It is scheduled independently of the OP upgrades: no OP upgrade implies it.
+    pub fn is_xlayer_pq_active(&self, timestamp: u64) -> bool {
+        self.hardforks.xlayer_pq_time.is_some_and(|t| timestamp >= t)
+    }
+
     /// Returns true if Karst is active at the given timestamp.
     pub fn is_karst_active(&self, timestamp: u64) -> bool {
         self.hardforks.karst_time.is_some_and(|t| timestamp >= t) ||
@@ -511,6 +517,10 @@ impl OpHardforks for RollupConfig {
                 .unwrap_or(ForkCondition::Never),
             _ => ForkCondition::Never,
         }
+    }
+
+    fn xlayer_pq_activation(&self) -> ForkCondition {
+        self.hardforks.xlayer_pq_time.map(ForkCondition::Timestamp).unwrap_or(ForkCondition::Never)
     }
 }
 
@@ -760,6 +770,25 @@ mod tests {
         assert!(!config.is_karst_active(9));
     }
 
+    /// `XLayerPq` is scheduled independently: it implies no OP fork and no OP fork implies it.
+    #[test]
+    fn test_xlayer_pq_active() {
+        let mut config = RollupConfig::default();
+        config.hardforks.karst_time = Some(0);
+        config.hardforks.lagoon_time = Some(0);
+        assert!(!config.is_xlayer_pq_active(u64::MAX));
+        assert_eq!(config.xlayer_pq_activation(), ForkCondition::Never);
+
+        let mut config = RollupConfig::default();
+        config.hardforks.xlayer_pq_time = Some(10);
+        assert!(!config.is_xlayer_pq_active(9));
+        assert!(config.is_xlayer_pq_active(10));
+        assert_eq!(config.xlayer_pq_activation(), ForkCondition::Timestamp(10));
+        assert!(config.is_xlayer_pq_active_at_timestamp(10));
+        assert!(!config.is_regolith_active(10));
+        assert!(!config.is_karst_active(10));
+    }
+
     #[test]
     fn test_lagoon_active() {
         let mut config = RollupConfig::default();
@@ -843,6 +872,7 @@ mod tests {
                 karst_time: Some(110),
                 keep_karst_upgrade_gas: false,
                 lagoon_time: Some(120),
+                xlayer_pq_time: None,
             },
             block_time: 2,
             ..Default::default()

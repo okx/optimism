@@ -13,7 +13,7 @@ use alloy_evm::{
     block::{BlockExecutionResult, BlockExecutor, BlockExecutorFactory},
 };
 use alloy_op_evm::{
-    GaslessContract, OpBlockExecutionCtx, OpBlockExecutorFactory, PostExecMode,
+    GaslessContract, OpBlockExecutionCtx, OpBlockExecutorFactory, PostExecMode, XLayerPqEvmFactory,
     block::{OpTxEnv, receipt_builder::OpReceiptBuilder},
     xlayer_gasless_contract,
 };
@@ -112,7 +112,7 @@ impl<'a, P, H, Evm, R> StatelessL2Builder<'a, P, H, Evm, R>
 where
     P: TrieDBProvider + Debug,
     H: TrieHinter + Debug,
-    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv> + 'static,
+    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv> + XLayerPqEvmFactory + 'static,
     <Evm as EvmFactory>::Tx:
         FromTxWithEncoded<OpTxEnvelope> + FromRecoveredTx<OpTxEnvelope> + OpTxEnv,
     R: OpReceiptBuilder<Transaction = OpTxEnvelope> + 'static,
@@ -131,7 +131,8 @@ where
     ///
     /// # Arguments
     /// * `config` - Rollup configuration with chain parameters and activation heights
-    /// * `evm_factory` - EVM factory for creating execution environments
+    /// * `evm_factory` - EVM factory for creating execution environments. Its `XLayerPq` activation
+    ///   is set from `config`, so the precompile set always follows the chain being executed.
     /// * `receipt_builder` - Receipt builder selecting the receipt envelope shape
     /// * `provider` - Trie database provider for state access
     /// * `hinter` - Trie hinter for optimizing state access patterns
@@ -159,6 +160,8 @@ where
         hinter: H,
         parent_header: Sealed<Header>,
     ) -> Self {
+        let mut evm_factory = evm_factory;
+        evm_factory.set_xlayer_pq_time(config.xlayer_pq_activation().as_timestamp());
         let trie_db = TrieDB::new(parent_header, provider, hinter);
         let gasless_contract =
             xlayer_gasless_contract(config.l2_chain_id.id()).map(GaslessContract::new);

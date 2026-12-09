@@ -99,6 +99,13 @@ pub struct HardForkConfig {
         serde(skip_serializing_if = "Option::is_none", alias = "interop_time")
     )]
     pub lagoon_time: Option<u64>,
+    /// `xlayer_pq_time` sets the activation time for the `XLayer` post-quantum (`XLayerPq`)
+    /// network upgrade, which adds the SLH-DSA-SHA2-128s verification precompile. It is
+    /// `XLayer`-only and scheduled independently of the OP network upgrades.
+    /// Active if `xlayer_pq_time` != None && L2 block timestamp >= `Some(xlayer_pq_time)`,
+    /// inactive otherwise.
+    #[cfg_attr(feature = "serde", serde(skip_serializing_if = "Option::is_none"))]
+    pub xlayer_pq_time: Option<u64>,
 }
 
 impl Display for HardForkConfig {
@@ -139,6 +146,7 @@ impl HardForkConfig {
             // deliberately excluded from this hardfork-activation-time iterator (Display reports
             // it separately when set).
             ("Lagoon", self.lagoon_time),
+            ("XLayer PQ", self.xlayer_pq_time),
         ]
         .into_iter()
     }
@@ -217,6 +225,8 @@ mod activate_tests {
         assert_eq!(cfg.fork_time(OpHardfork::Karst), None);
         assert_eq!(cfg.fork_time(OpHardfork::Lagoon), None);
         assert_eq!(cfg.pectra_blob_schedule_time, None);
+        // `XLayerPq` is not part of the OP fork sequence.
+        assert_eq!(cfg.xlayer_pq_time, None);
     }
 
     #[test]
@@ -263,6 +273,7 @@ mod tests {
             karst_time: None,
             keep_karst_upgrade_gas: false,
             lagoon_time: None,
+            xlayer_pq_time: None,
         };
 
         let deserialized: HardForkConfig = serde_json::from_str(raw).unwrap();
@@ -312,6 +323,7 @@ mod tests {
             karst_time: None,
             keep_karst_upgrade_gas: false,
             lagoon_time: None,
+            xlayer_pq_time: None,
         };
 
         let deserialized: HardForkConfig = toml::from_str(raw).unwrap();
@@ -348,6 +360,7 @@ mod tests {
             karst_time: Some(11),
             keep_karst_upgrade_gas: false,
             lagoon_time: Some(12),
+            xlayer_pq_time: Some(13),
         };
 
         let mut iter = hardforks.iter();
@@ -363,6 +376,26 @@ mod tests {
         assert_eq!(iter.next(), Some(("Jovian", Some(10))));
         assert_eq!(iter.next(), Some(("Karst", Some(11))));
         assert_eq!(iter.next(), Some(("Lagoon", Some(12))));
+        assert_eq!(iter.next(), Some(("XLayer PQ", Some(13))));
         assert_eq!(iter.next(), None);
+    }
+}
+
+#[cfg(all(test, feature = "serde"))]
+mod xlayer_pq_serde_tests {
+    use super::*;
+
+    #[test]
+    fn xlayer_pq_time_round_trips_and_is_omitted_when_unset() {
+        let cfg: HardForkConfig =
+            serde_json::from_str(r#"{"karst_time":5,"xlayer_pq_time":1000}"#).unwrap();
+        assert_eq!(cfg.xlayer_pq_time, Some(1000));
+        assert_eq!(cfg.karst_time, Some(5));
+        let json = serde_json::to_value(cfg).unwrap();
+        assert_eq!(json["xlayer_pq_time"], 1000);
+
+        let cfg: HardForkConfig = serde_json::from_str(r#"{"karst_time":5}"#).unwrap();
+        assert_eq!(cfg.xlayer_pq_time, None);
+        assert!(serde_json::to_value(cfg).unwrap().get("xlayer_pq_time").is_none());
     }
 }

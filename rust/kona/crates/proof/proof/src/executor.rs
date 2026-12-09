@@ -8,7 +8,7 @@ use alloy_evm::{
     revm::context::BlockEnv,
 };
 use alloy_op_evm::{
-    OpBlockExecutionCtx, OpBlockExecutorFactory,
+    OpBlockExecutionCtx, OpBlockExecutorFactory, XLayerPqEvmFactory,
     block::{OpTxEnv, receipt_builder::OpReceiptBuilder},
 };
 use alloy_primitives::B256;
@@ -72,7 +72,12 @@ impl<P, H, Evm, R> Executor for KonaExecutor<'_, P, H, Evm, R>
 where
     P: TrieDBProvider + Debug + Send + Sync + Clone,
     H: TrieHinter + Debug + Send + Sync + Clone,
-    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv> + Send + Sync + Clone + 'static,
+    Evm: EvmFactory<Spec = OpSpecId, BlockEnv = BlockEnv>
+        + XLayerPqEvmFactory
+        + Send
+        + Sync
+        + Clone
+        + 'static,
     <Evm as EvmFactory>::Tx:
         FromTxWithEncoded<OpTxEnvelope> + FromRecoveredTx<OpTxEnvelope> + OpTxEnv,
     R: OpReceiptBuilder<Transaction = OpTxEnvelope> + Clone + Send + Sync + 'static,

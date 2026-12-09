@@ -16,7 +16,7 @@
 extern crate alloc;
 
 // Re-export alloy-op-hardforks types.
-pub use alloy_op_hardforks::{OpHardfork, OpHardforks};
+pub use alloy_op_hardforks::{OpHardfork, OpHardforks, XLayerHardfork};
 
 use alloc::vec;
 use alloy_primitives::U256;

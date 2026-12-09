@@ -1,6 +1,7 @@
 //! [`PrecompileProvider`] for FPVM-accelerated OP Stack precompiles.
 
 use alloc::{format, string::String};
+use alloy_op_evm::xlayer_pq_precompiles;
 use alloy_primitives::Address;
 use op_revm::{OpSpecId, precompiles::OpPrecompiles};
 #[cfg(target_os = "zkvm")]
@@ -78,15 +79,33 @@ pub struct OpZkvmPrecompiles {
     inner: EthPrecompiles,
     /// The [`OpSpecId`] of the precompiles.
     spec: OpSpecId,
+    /// Whether the `XLayerPq` hardfork is active, adding the SLH-DSA-SHA2-128s precompile.
+    xlayer_pq: bool,
 }
 
 impl OpZkvmPrecompiles {
-    /// Create a new precompile provider with the given [`OpSpecId`].
+    /// Create a new precompile provider with the given [`OpSpecId`] and the `XLayerPq` hardfork
+    /// inactive.
     #[inline]
     pub fn new_with_spec(spec: OpSpecId) -> Self {
-        let precompiles = OpPrecompiles::new_with_spec(spec).precompiles();
+        Self::new_with_spec_and_xlayer_pq(spec, false)
+    }
 
-        Self { inner: EthPrecompiles { precompiles, spec: spec.into_eth_spec() }, spec }
+    /// Create a new precompile provider with the given [`OpSpecId`]. With `xlayer_pq`, the set is
+    /// [`xlayer_pq_precompiles`], the same set op-reth uses.
+    #[inline]
+    pub fn new_with_spec_and_xlayer_pq(spec: OpSpecId, xlayer_pq: bool) -> Self {
+        let precompiles = if xlayer_pq {
+            xlayer_pq_precompiles(spec)
+        } else {
+            OpPrecompiles::new_with_spec(spec).precompiles()
+        };
+
+        Self { inner: EthPrecompiles { precompiles, spec: spec.into_eth_spec() }, spec, xlayer_pq }
+    }
+    /// Returns whether the `XLayerPq` hardfork is active for this provider.
+    pub const fn xlayer_pq(&self) -> bool {
+        self.xlayer_pq
     }
 }
 
@@ -101,7 +120,7 @@ where
         if spec == self.spec {
             return false;
         }
-        *self = Self::new_with_spec(spec);
+        *self = Self::new_with_spec_and_xlayer_pq(spec, self.xlayer_pq);
         true
     }
 
@@ -233,5 +252,61 @@ mod tests {
         assert_eq!(result.gas.remaining(), 0, "non-OOG precompile halt must spend all gas");
         assert_eq!(result.gas.total_gas_spent(), gas_limit);
         assert!(result.output.is_empty());
+    }
+
+    #[test]
+    fn xlayer_pq_adds_slh_dsa_and_survives_set_spec() {
+        use alloy_op_evm::{
+            xlayer_pq_precompiles,
+            xlayer_slh_dsa::{SLH_DSA_BASE_GAS, SLH_DSA_SHA2_128S_ADDRESS},
+        };
+        type Ctx = revm::Context<
+            revm::context::BlockEnv,
+            op_revm::OpTransaction<revm::context::TxEnv>,
+            CfgEnv<OpSpecId>,
+            revm::database::EmptyDB,
+            revm::Journal<revm::database::EmptyDB>,
+            op_revm::L1BlockInfo,
+        >;
+
+        let off = OpZkvmPrecompiles::new_with_spec(OpSpecId::JOVIAN);
+        assert!(!off.xlayer_pq());
+        assert!(!PrecompileProvider::<Ctx>::contains(&off, &SLH_DSA_SHA2_128S_ADDRESS));
+
+        let mut on = OpZkvmPrecompiles::new_with_spec_and_xlayer_pq(OpSpecId::JOVIAN, true);
+        assert!(core::ptr::eq(on.inner.precompiles, xlayer_pq_precompiles(OpSpecId::JOVIAN)));
+        assert!(PrecompileProvider::<Ctx>::contains(&on, &SLH_DSA_SHA2_128S_ADDRESS));
+        assert!(
+            PrecompileProvider::<Ctx>::warm_addresses(&on).contains(&SLH_DSA_SHA2_128S_ADDRESS)
+        );
+
+        assert!(PrecompileProvider::<Ctx>::set_spec(&mut on, OpSpecId::KARST));
+        assert!(on.xlayer_pq());
+        assert!(core::ptr::eq(on.inner.precompiles, xlayer_pq_precompiles(OpSpecId::KARST)));
+
+        let mut context = Context::op().with_cfg(CfgEnv::new_with_spec(OpSpecId::KARST));
+        let result = on
+            .run(
+                &mut context,
+                &CallInputs {
+                    input: CallInput::Bytes(Default::default()),
+                    return_memory_offset: 0..0,
+                    gas_limit: 100_000,
+                    reservoir: 0,
+                    bytecode_address: SLH_DSA_SHA2_128S_ADDRESS,
+                    known_bytecode: (B256::ZERO, Bytecode::default()),
+                    target_address: SLH_DSA_SHA2_128S_ADDRESS,
+                    caller: Address::ZERO,
+                    value: CallValue::Transfer(U256::ZERO),
+                    scheme: CallScheme::Call,
+                    is_static: false,
+                    charged_new_account_state_gas: false,
+                },
+            )
+            .unwrap()
+            .expect("SLH-DSA must be a precompile once XLayerPq is active");
+        assert_eq!(result.result, InstructionResult::Return);
+        assert_eq!(result.output.as_ref(), &[0u8; 32]);
+        assert_eq!(result.gas.total_gas_spent(), SLH_DSA_BASE_GAS);
     }
 }

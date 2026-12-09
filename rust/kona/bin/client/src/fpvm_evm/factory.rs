@@ -3,7 +3,7 @@
 use super::{precompiles::OpFpvmPrecompiles, tx::FpvmOpTx};
 use alloy_evm::{Database, EvmEnv, EvmFactory};
 use alloy_op_evm::{
-    OpEvm, OpEvmContext, OpTx, OpTxError,
+    OpEvm, OpEvmContext, OpTx, OpTxError, XLayerPqEvmFactory, is_xlayer_pq_active,
     post_exec::{PostExecEvmFactoryHooks, PostExecExecutedTx, PostExecTxContext, WarmingState},
 };
 use kona_preimage::{HintWriterClient, PreimageOracleClient};
@@ -21,6 +21,8 @@ pub struct FpvmOpEvmFactory<H, O> {
     hint_writer: H,
     /// The oracle reader.
     oracle_reader: O,
+    /// `XLayerPq` hardfork activation timestamp, `None` if unscheduled.
+    xlayer_pq_time: Option<u64>,
 }
 
 impl<H, O> FpvmOpEvmFactory<H, O>
@@ -30,7 +32,7 @@ where
 {
     /// Creates a new [`FpvmOpEvmFactory`].
     pub fn new(hint_writer: H, oracle_reader: O) -> Self {
-        Self { hint_writer, oracle_reader }
+        Self { hint_writer, oracle_reader, xlayer_pq_time: None }
     }
 
     /// Returns a reference to the inner [`HintWriterClient`].
@@ -41,6 +43,16 @@ where
     /// Returns a reference to the inner [`PreimageOracleClient`].
     pub fn oracle_reader(&self) -> &O {
         &self.oracle_reader
+    }
+}
+
+impl<H, O> XLayerPqEvmFactory for FpvmOpEvmFactory<H, O> {
+    fn set_xlayer_pq_time(&mut self, xlayer_pq_time: Option<u64>) {
+        self.xlayer_pq_time = xlayer_pq_time;
+    }
+
+    fn xlayer_pq_time(&self) -> Option<u64> {
+        self.xlayer_pq_time
     }
 }
 
@@ -103,6 +115,8 @@ where
         input: EvmEnv<OpSpecId>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = *input.spec_id();
+        let xlayer_pq =
+            is_xlayer_pq_active(self.xlayer_pq_time, input.block_env.timestamp.saturating_to());
         let revm_evm = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -111,8 +125,9 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(OpFpvmPrecompiles::new_with_spec(
+            .with_precompiles(OpFpvmPrecompiles::new_with_spec_and_xlayer_pq(
                 spec_id,
+                xlayer_pq,
                 self.hint_writer.clone(),
                 self.oracle_reader.clone(),
             ));
@@ -127,6 +142,8 @@ where
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = *input.spec_id();
+        let xlayer_pq =
+            is_xlayer_pq_active(self.xlayer_pq_time, input.block_env.timestamp.saturating_to());
         let revm_evm = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -135,12 +152,48 @@ where
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(OpFpvmPrecompiles::new_with_spec(
+            .with_precompiles(OpFpvmPrecompiles::new_with_spec_and_xlayer_pq(
                 spec_id,
+                xlayer_pq,
                 self.hint_writer.clone(),
                 self.oracle_reader.clone(),
             ));
 
         OpEvm::new(revm_evm, true)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use alloy_evm::Evm;
+    use alloy_primitives::U256;
+    use revm::database::EmptyDB;
+
+    /// The factory enables `XLayerPq` from the scheduled timestamp on.
+    #[test]
+    fn create_evm_follows_xlayer_pq_schedule() {
+        let (hint_chan, preimage_chan) = (
+            kona_preimage::BidirectionalChannel::new().unwrap(),
+            kona_preimage::BidirectionalChannel::new().unwrap(),
+        );
+        let mut factory = FpvmOpEvmFactory::new(
+            kona_preimage::HintWriter::new(hint_chan.client),
+            kona_preimage::OracleReader::new(preimage_chan.client),
+        );
+        assert_eq!(factory.xlayer_pq_time(), None);
+
+        let pq_at = |factory: &FpvmOpEvmFactory<_, _>, timestamp: u64| {
+            let env = EvmEnv::new(
+                CfgEnv::new_with_spec(OpSpecId::JOVIAN),
+                BlockEnv { timestamp: U256::from(timestamp), ..Default::default() },
+            );
+            factory.create_evm(EmptyDB::new(), env).precompiles().xlayer_pq()
+        };
+        assert!(!pq_at(&factory, u64::MAX));
+
+        factory.set_xlayer_pq_time(Some(1_000));
+        assert!(!pq_at(&factory, 999));
+        assert!(pq_at(&factory, 1_000));
     }
 }

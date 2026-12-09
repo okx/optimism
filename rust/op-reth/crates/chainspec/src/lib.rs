@@ -334,6 +334,10 @@ impl OpHardforks for OpChainSpec {
     fn op_fork_activation(&self, fork: OpHardfork) -> ForkCondition {
         self.fork(fork)
     }
+
+    fn xlayer_pq_activation(&self) -> ForkCondition {
+        self.fork(reth_optimism_forks::XLayerHardfork::XLayerPq)
+    }
 }
 
 /// OP Mainnet's genesis is the Bedrock transition block (105235063), whose state was imported
@@ -414,6 +418,15 @@ impl From<Genesis> for OpChainSpec {
             .collect::<Vec<_>>();
 
         block_hardforks.append(&mut time_hardforks);
+
+        // `XLayerPq` is scheduled independently of the OP hardfork sequence, so it is not in
+        // `OP_HARDFORK_ORDER` and lands after the ordered forks below.
+        if let Some(time) = genesis_info.xlayer_pq_time {
+            block_hardforks.push((
+                boxed(reth_optimism_forks::XLayerHardfork::XLayerPq),
+                ForkCondition::Timestamp(time),
+            ));
+        }
 
         // Order the collected forks by the canonical OP hardfork sequence.
         let mut ordered_hardforks = Vec::with_capacity(block_hardforks.len());
@@ -1308,5 +1321,28 @@ mod tests {
         assert_eq!(UNICHAIN_MAINNET.bootnodes().expect("unichain-mainnet bootnodes").len(), 11);
         assert_eq!(OP_SEPOLIA.bootnodes().expect("op-sepolia bootnodes").len(), 8);
         assert_eq!(UNICHAIN_SEPOLIA.bootnodes().expect("unichain-sepolia bootnodes").len(), 8);
+    }
+
+    /// `xlayerPqTime` schedules the `XLayerPq` hardfork; it implies no OP hardfork, and chains
+    /// without it never activate it.
+    #[test]
+    fn xlayer_pq_time_is_read_from_genesis() {
+        let scheduled = OpChainSpec::from_genesis(
+            serde_json::from_str(
+                r#"{"config":{"chainId":196,"bedrockBlock":0,"regolithTime":0,"xlayerPqTime":1000}}"#,
+            )
+            .unwrap(),
+        );
+        assert_eq!(scheduled.xlayer_pq_activation(), ForkCondition::Timestamp(1000));
+        assert!(!scheduled.is_xlayer_pq_active_at_timestamp(999));
+        assert!(scheduled.is_xlayer_pq_active_at_timestamp(1000));
+        assert_eq!(scheduled.op_fork_activation(OpHardfork::Karst), ForkCondition::Never);
+
+        let unscheduled = OpChainSpec::from_genesis(
+            serde_json::from_str(r#"{"config":{"chainId":196,"bedrockBlock":0,"regolithTime":0}}"#)
+                .unwrap(),
+        );
+        assert_eq!(unscheduled.xlayer_pq_activation(), ForkCondition::Never);
+        assert_eq!(OP_MAINNET.xlayer_pq_activation(), ForkCondition::Never);
     }
 }

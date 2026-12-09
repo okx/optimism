@@ -45,6 +45,10 @@ pub struct OverrideArgs {
     /// activated Karst with the leak baked into their history).
     #[arg(long, env = "KONA_NODE_OVERRIDE_KEEP_KARST_UPGRADE_GAS")]
     pub keep_karst_upgrade_gas_override: Option<bool>,
+    /// Manually specify the timestamp for the `XLayer` post-quantum (`XLayerPq`) fork, overriding
+    /// the bundled setting.
+    #[arg(long, env = "KONA_NODE_OVERRIDE_XLAYER_PQ")]
+    pub xlayer_pq_override: Option<u64>,
 }
 
 impl Default for OverrideArgs {
@@ -80,6 +84,10 @@ impl OverrideArgs {
                 .keep_karst_upgrade_gas_override
                 .unwrap_or(config.hardforks.keep_karst_upgrade_gas),
             lagoon_time: self.lagoon_override.map(Some).unwrap_or(config.hardforks.lagoon_time),
+            xlayer_pq_time: self
+                .xlayer_pq_override
+                .map(Some)
+                .unwrap_or(config.hardforks.xlayer_pq_time),
         };
         RollupConfig { hardforks, ..config }
     }
@@ -126,6 +134,8 @@ mod tests {
             "1755000000",
             "--keep-karst-upgrade-gas-override",
             "true",
+            "--xlayer-pq-override",
+            "1760000000",
         ]);
         let config = RollupConfig::default();
         let updated_config = args.override_flags.apply(config);
@@ -145,6 +155,7 @@ mod tests {
                 karst_time: Some(1750000000),
                 keep_karst_upgrade_gas: true,
                 lagoon_time: Some(1755000000),
+                xlayer_pq_time: Some(1760000000),
             }
         );
     }
@@ -180,6 +191,7 @@ mod tests {
                 karst_override: None,
                 lagoon_override: None,
                 keep_karst_upgrade_gas_override: None,
+                xlayer_pq_override: None,
             }
         );
         // Sanity check that the default impl matches the expected default values.

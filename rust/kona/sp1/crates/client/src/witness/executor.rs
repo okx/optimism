@@ -161,7 +161,7 @@ pub trait WitnessExecutor {
 
         let rollup_config = Arc::new(boot.rollup_config);
 
-        let evm_factory = PostExecEvmFactoryAdapter::new(ZkvmOpEvmFactory);
+        let evm_factory = PostExecEvmFactoryAdapter::new(ZkvmOpEvmFactory::default());
         let executor = KonaExecutor::new(
             rollup_config.as_ref(),
             l2_provider.clone(),

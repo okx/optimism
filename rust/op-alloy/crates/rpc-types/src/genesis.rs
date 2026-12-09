@@ -61,6 +61,10 @@ pub struct OpGenesisInfo {
     pub jovian_time: Option<u64>,
     /// karst hardfork timestamp
     pub karst_time: Option<u64>,
+    /// `XLayer` post-quantum (`XLayerPq`) hardfork timestamp. `XLayer`-only and scheduled
+    /// independently of the OP hardforks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub xlayer_pq_time: Option<u64>,
 }
 
 impl OpGenesisInfo {
@@ -142,6 +146,7 @@ mod tests {
                 lagoon_time: None,
                 jovian_time: None,
                 karst_time: None,
+                xlayer_pq_time: None,
             }
         );
     }
@@ -204,6 +209,7 @@ mod tests {
                     lagoon_time: None,
                     jovian_time: None,
                     karst_time: None,
+                    xlayer_pq_time: None,
                 }),
                 base_fee_info: Some(OpBaseFeeInfo {
                     eip1559_elasticity: None,
@@ -230,6 +236,7 @@ mod tests {
                     lagoon_time: None,
                     jovian_time: None,
                     karst_time: None,
+                    xlayer_pq_time: None,
                 }),
                 base_fee_info: Some(OpBaseFeeInfo {
                     eip1559_elasticity: None,
@@ -274,6 +281,7 @@ mod tests {
                     lagoon_time: None,
                     jovian_time: Some(0),
                     karst_time: None,
+                    xlayer_pq_time: None,
                 }),
                 base_fee_info: None,
             }
