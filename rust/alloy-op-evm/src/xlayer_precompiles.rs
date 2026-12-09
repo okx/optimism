@@ -7,9 +7,10 @@ use alloy_primitives::{Address, Bytes, U256, address};
 use op_revm::{
     OpSpecId,
     precompiles::OpPrecompiles,
-    xlayer_eoa_policy::{
-        ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key, xlayer_eoa_policy_contract,
+    xlayer_config::{
+        PRECOMPILE_ECRECOVER_POLICY, PRECOMPILE_ML_DSA, PRECOMPILE_SLH_DSA, XLayerConfigSnapshot,
     },
+    xlayer_eoa_policy::{ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key},
 };
 use revm::precompile::{
     PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, secp256k1::ECRECOVER,
@@ -35,23 +36,40 @@ pub struct XLayerPrecompiles {
 
 impl XLayerPrecompiles {
     /// Builds the `XLayer` precompile set for one OP spec.
-    ///
-    /// Each XLayer precompile is registered only if [`should_xlayer_precompile`] allows it.
-    pub fn new(spec_id: OpSpecId) -> Self {
+    pub fn new(
+        spec_id: OpSpecId,
+        config: Option<&XLayerConfigSnapshot>,
+        eoa_policy: Option<Address>,
+    ) -> Self {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
         let ecrecover = ecrecover_address();
-        if should_xlayer_precompile(&ecrecover) {
-            inner.map_precompile(&ecrecover, |_| {
-                DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
+        let legacy = config.is_none_or(|snapshot| !snapshot.config_enabled());
+        if should_xlayer_precompile(&ecrecover) &&
+            (legacy ||
+                config.is_some_and(|snapshot| {
+                    snapshot.precompile_enabled(PRECOMPILE_ECRECOVER_POLICY)
+                }))
+        {
+            inner.map_precompile(&ecrecover, move |_| {
+                DynPrecompile::new_stateful(PrecompileId::EcRec, move |input| {
+                    policy_ecrecover(input, eoa_policy)
+                })
             });
         }
-        if should_xlayer_precompile(&ML_DSA_PRECOMPILE_ADDRESS) {
+        if should_xlayer_precompile(&ML_DSA_PRECOMPILE_ADDRESS) &&
+            (legacy ||
+                config.is_some_and(|snapshot| snapshot.precompile_enabled(PRECOMPILE_ML_DSA)))
+        {
             inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
                 Some(DynPrecompile::new(PrecompileId::custom("xlayer-ml-dsa"), ml_dsa_precompile))
             });
         }
-        if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
+        if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) &&
+            (legacy ||
+                config
+                    .is_some_and(|snapshot| snapshot.precompile_enabled(PRECOMPILE_SLH_DSA)))
+        {
             inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
                 Some(DynPrecompile::new(PrecompileId::custom("xlayer-slh-dsa"), slh_dsa_precompile))
             });
@@ -85,7 +103,7 @@ impl XLayerPrecompiles {
     }
 }
 
-fn policy_ecrecover(mut input: PrecompileInput<'_>) -> PrecompileResult {
+fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Option<Address>) -> PrecompileResult {
     let mut output = PrecompileOutput::from_eth_result(
         revm::precompile::secp256k1::ec_recover_run(input.data, input.gas),
         input.reservoir,
@@ -94,7 +112,7 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>) -> PrecompileResult {
         return Ok(output);
     }
 
-    let Some(policy) = xlayer_eoa_policy_contract(input.internals.chain_id()) else {
+    let Some(policy) = policy else {
         return Ok(output);
     };
     let enabled = input
@@ -137,10 +155,16 @@ mod tests {
     use super::*;
     use crate::{OpEvmFactory, OpTx};
     use alloy_evm::{EvmEnv, EvmFactory, precompiles::Precompile};
-    use alloy_primitives::hex;
-    use op_revm::xlayer_eoa_policy::{
-        ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
-        eoa_sign_disabled_key,
+    use alloy_primitives::{hex, keccak256};
+    use op_revm::{
+        xlayer_config::{
+            FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_CONFIG_ENABLED, PRECOMPILE_ECRECOVER_POLICY,
+            XLAYER_CONFIG_STATE,
+        },
+        xlayer_eoa_policy::{
+            ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT,
+            ecrecover_tx_key, eoa_sign_disabled_key,
+        },
     };
     use revm::{
         context::{BlockEnv, CfgEnv},
@@ -177,6 +201,38 @@ mod tests {
         enabled_policy_db_with_disabled(RECOVERED)
     }
 
+    fn config_db(ecrecover_policy_enabled: bool) -> InMemoryDB {
+        let mut db = disabled_policy_db();
+        let feature_slot = U256::from_be_bytes(keccak256("xlayer.config.state.feature.words").0);
+        let precompile_slot =
+            U256::from_be_bytes(keccak256("xlayer.config.state.precompile.words").0);
+        let policy_slot = U256::from_be_bytes(keccak256("xlayer.config.state.feature.addresses").0) +
+            U256::from(FEATURE_ADDRESS_EOA_POLICY_SLOT);
+        db.insert_account_storage(
+            XLAYER_CONFIG_STATE,
+            feature_slot,
+            U256::from(1u8) << FEATURE_CONFIG_ENABLED,
+        )
+        .unwrap();
+        db.insert_account_storage(
+            XLAYER_CONFIG_STATE,
+            precompile_slot,
+            if ecrecover_policy_enabled {
+                U256::from(1u8) << PRECOMPILE_ECRECOVER_POLICY
+            } else {
+                U256::ZERO
+            },
+        )
+        .unwrap();
+        db.insert_account_storage(
+            XLAYER_CONFIG_STATE,
+            policy_slot,
+            U256::from_be_bytes(XLAYER_DEVNET_EOA_POLICY_CONTRACT.into_word().0),
+        )
+        .unwrap();
+        db
+    }
+
     fn ecrecover_input() -> [u8; 128] {
         hex!(
             "0000000000000000000000000000000000000000000000000000000000000001000000000000000000000000000000000000000000000000000000000000001ba3eb8a3051b84c92c81278bac5dc78fd5e2ac6a81052422e66857cce4f8db5ed1fb707adf6fffd4da49a83cd6b99708ef135fda19abb51a38afc6c8aa7d03216"
@@ -186,7 +242,7 @@ mod tests {
     #[test]
     fn xlayer_precompiles_can_add_future_precompile() {
         let future_precompile = address!("0x0000000000000000000000000000000000000100");
-        let mut precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN);
+        let mut precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, None, None);
         precompiles.apply_precompile(&future_precompile, |_| {
             Some(DynPrecompile::new(PrecompileId::Identity, |_| {
                 Ok(PrecompileOutput::new(0, Bytes::new(), 0))
@@ -199,7 +255,7 @@ mod tests {
 
     #[test]
     fn xlayer_registers_pq_precompiles() {
-        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN).into_inner();
+        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, None, None).into_inner();
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
     }
@@ -334,5 +390,17 @@ mod tests {
 
             assert_eq!(actual, expected, "ecrecover output differs for {name}");
         }
+    }
+
+    #[test]
+    fn config_precompile_flag_controls_policy_wrapper() {
+        let data = ecrecover_input();
+        let caller = Address::repeat_byte(0x66);
+
+        let off = policy_ecrecover_output(config_db(false), &data, 100_000, 0, caller);
+        assert_eq!(Address::from_slice(&off.bytes[12..32]), RECOVERED);
+
+        let on = policy_ecrecover_output(config_db(true), &data, 100_000, 0, caller);
+        assert!(on.bytes.is_empty());
     }
 }

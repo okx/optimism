@@ -2,6 +2,7 @@ package sysgo
 
 import (
 	"math/big"
+	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -10,6 +11,7 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
+	"github.com/ethereum-optimism/optimism/op-chain-ops/foundry"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	bindings "github.com/ethereum-optimism/optimism/op-e2e/bindings"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/intentbuilder"
@@ -110,11 +112,51 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 
 	systemConfig, err := bindings.NewSystemConfig(world.L2Network.deployment.SystemConfigProxyAddr(), client)
 	require.NoError(err, "bind XLayer SystemConfig")
+	portal, err := systemConfig.OptimismPortal(&bind.CallOpts{Context: t.Ctx()})
+	require.NoError(err, "read XLayer OptimismPortal")
 	ownerKey, err := keys.Secret(devkeys.SystemConfigOwner.Key(world.L2Network.ChainID().ToBig()))
 	require.NoError(err, "derive XLayer SystemConfig owner key")
 	owner := crypto.PubkeyToAddress(ownerKey.PublicKey)
 	nonce, err := client.PendingNonceAt(t.Ctx(), owner)
 	require.NoError(err, "read XLayer SystemConfig owner nonce")
+	require.Equal(uint64(0), nonce, "XLayerSystemConfig must be deployed from the owner's first nonce")
+
+	contracts, err := contractPaths()
+	require.NoError(err, "find XLayer contract artifacts")
+	artifact, err := foundry.ReadArtifact(filepath.Join(
+		contracts.FoundryArtifacts,
+		"XLayerSystemConfig.sol",
+		"XLayerSystemConfig.json",
+	))
+	require.NoError(err, "read XLayerSystemConfig artifact")
+	deployOpts, err := bind.NewKeyedTransactorWithChainID(ownerKey, world.L1Network.ChainID().ToBig())
+	require.NoError(err, "create XLayerSystemConfig deploy signer")
+	deployOpts.Context = t.Ctx()
+	deployOpts.Nonce = new(big.Int).SetUint64(nonce)
+	deployOpts.GasLimit = 3_000_000
+	configAddr, deployTx, _, err := bind.DeployContract(deployOpts, artifact.ABI, artifact.Bytecode.Object, client)
+	require.NoError(err, "deploy XLayerSystemConfig")
+	require.Equal(crypto.CreateAddress(owner, nonce), configAddr, "XLayerSystemConfig address must match L2 authorization")
+	_, err = wait.ForReceiptOK(t.Ctx(), client, deployTx.Hash())
+	require.NoError(err, "wait for XLayerSystemConfig deployment")
+
+	initOpts, err := bind.NewKeyedTransactorWithChainID(ownerKey, world.L1Network.ChainID().ToBig())
+	require.NoError(err, "create XLayerSystemConfig initialize signer")
+	initOpts.Context = t.Ctx()
+	initOpts.Nonce = new(big.Int).SetUint64(nonce + 1)
+	initOpts.GasLimit = 3_000_000
+	config := bind.NewBoundContract(configAddr, artifact.ABI, client, client, client)
+	initTx, err := config.Transact(
+		initOpts,
+		"initialize",
+		owner,
+		portal,
+		new(big.Int).SetUint64(world.L2Network.ChainID().ToBig().Uint64()),
+	)
+	require.NoError(err, "initialize XLayerSystemConfig")
+	_, err = wait.ForReceiptOK(t.Ctx(), client, initTx.Hash())
+	require.NoError(err, "wait for XLayerSystemConfig initialization")
+	nonce += 2
 
 	type systemConfigCall struct {
 		name string
@@ -203,11 +245,15 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	}
 
 	// Install the XLayer system predeploys, then finalize the genesis hash exactly
-	// once. Order matters: both predeploys must be present before the single re-pin.
-	// Neither injector re-pins.
+	// once. Order matters: every XLayer predeploy must be present before the single re-pin.
+	// None of the injectors re-pin.
 	injectXLayerGaslessPredeploys(t, l2Net, cfg.LocalContractArtifactsPath) // gasless only, no re-pin
 	injectXLayerTxBlacklist(t, l2Net, cfg.LocalContractArtifactsPath)       // blacklist only, no re-pin
-	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after both
+	systemConfigOwnerKey, err := keys.Secret(devkeys.SystemConfigOwner.Key(l2ID.ToBig()))
+	t.Require().NoError(err, "derive XLayer SystemConfig owner for config-state authorization")
+	configStateAuthorizedL1 := crypto.CreateAddress(crypto.PubkeyToAddress(systemConfigOwnerKey.PublicKey), 0)
+	injectXLayerConfigState(t, l2Net, cfg.LocalContractArtifactsPath, configStateAuthorizedL1)
+	repinXLayerGenesisL2Hash(l2Net) // exactly once, after all predeploys
 
 	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
 }
@@ -215,9 +261,9 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 // repinXLayerGenesisL2Hash finalizes the XLayer L2 genesis after all predeploys are written.
 // Adding accounts changes the genesis state root (and therefore the genesis block hash), so the
 // rollup config's genesis L2 hash/number must be re-derived from the mutated genesis block or the
-// consensus client rejects the execution client's genesis. This is genesis finalization — neither a
-// gasless nor a blacklist concern — so it is called exactly once by buildXLayerWorld after both
-// injectors. It nil-guards l2, l2.genesis, and l2.rollupCfg (the original re-pin was protected by
+// consensus client rejects the execution client's genesis. This is genesis finalization, so it is
+// called exactly once by buildXLayerWorld after all XLayer injectors. It nil-guards l2, l2.genesis,
+// and l2.rollupCfg (the original re-pin was protected by
 // injectXLayerGaslessPredeploys's top-of-function nil guard; extracting it must reproduce that or
 // it panics on a nil genesis via ToBlock()).
 func repinXLayerGenesisL2Hash(l2 *L2Network) {

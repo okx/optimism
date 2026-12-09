@@ -15,6 +15,7 @@ pub mod precompiles;
 pub mod result;
 pub mod spec;
 pub mod transaction;
+pub mod xlayer_config;
 pub mod xlayer_eoa_policy;
 
 pub use revm;

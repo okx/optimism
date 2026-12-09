@@ -3,9 +3,15 @@
 use super::*;
 use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_evm::{Evm, EvmEnv, EvmFactory, FromRecoveredTx};
-use alloy_primitives::{B256, Signature, TxKind, U256};
+use alloy_primitives::{B256, Signature, TxKind, U256, keccak256};
 use op_alloy::consensus::TxDeposit;
-use op_revm::transaction::{OpTxTr, deposit::DepositTransactionParts};
+use op_revm::{
+    transaction::{OpTxTr, deposit::DepositTransactionParts},
+    xlayer_config::{
+        FEATURE_ADDRESS_FORCE_TX_BLACKLIST_SLOT, FEATURE_CONFIG_ENABLED,
+        FEATURE_FORCE_TX_BLACKLIST, XLAYER_CONFIG_STATE,
+    },
+};
 use revm::{
     Database,
     context::{BlockEnv, CfgEnv, TxEnv},
@@ -86,6 +92,25 @@ fn deposit_db(query_code: &'static [u8]) -> InMemoryDB {
     db
 }
 
+fn deposit_db_with_config(query_code: &'static [u8], blacklist_enabled: bool) -> InMemoryDB {
+    let mut db = deposit_db(query_code);
+    let feature_slot = U256::from_be_bytes(keccak256("xlayer.config.state.feature.words").0);
+    let address_slot = U256::from_be_bytes(keccak256("xlayer.config.state.feature.addresses").0) +
+        U256::from(FEATURE_ADDRESS_FORCE_TX_BLACKLIST_SLOT);
+    let mut feature_word = U256::from(1u8) << FEATURE_CONFIG_ENABLED;
+    if blacklist_enabled {
+        feature_word |= U256::from(1u8) << FEATURE_FORCE_TX_BLACKLIST;
+    }
+    db.insert_account_storage(XLAYER_CONFIG_STATE, feature_slot, feature_word).unwrap();
+    db.insert_account_storage(
+        XLAYER_CONFIG_STATE,
+        address_slot,
+        U256::from_be_bytes(BLACKLIST_TEST_CONTRACT.into_word().0),
+    )
+    .unwrap();
+    db
+}
+
 fn run_tx<DB>(
     db: DB,
     tx: OpTx,
@@ -127,6 +152,17 @@ fn run_deposit(
         BlockEnv { gas_limit: 1_000_000, ..Default::default() },
         track_post_exec,
     )
+}
+
+fn run_configured_blacklist(blacklist_enabled: bool) -> ResultAndState<OpHaltReason> {
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(
+        deposit_db_with_config(RETURN_TRUE, blacklist_enabled),
+        EvmEnv::new(
+            CfgEnv::new_with_spec(OpSpecId::REGOLITH),
+            BlockEnv { gas_limit: 1_000_000, ..Default::default() },
+        ),
+    );
+    evm.transact_raw(blacklist_deposit_tx(0)).expect("configured deposit executes")
 }
 
 /// The alert is the only observable output of a blacklist hit, so the tests read it back through a
@@ -350,6 +386,20 @@ fn miss_executes_original_tx() {
     assert_eq!(caller.info.balance, U256::from(10));
     assert_eq!(caller.info.nonce, 1);
     assert_no_alert(&events);
+}
+
+#[test]
+fn config_blacklist_flag_controls_dynamic_contract_lookup() {
+    let (disabled, _) = capture_events(|| run_configured_blacklist(false));
+    assert!(disabled.result.is_success());
+    assert!(disabled.state.contains_key(&BLACKLIST_TEST_TARGET));
+
+    let (enabled, _) = capture_events(|| run_configured_blacklist(true));
+    assert!(matches!(
+        enabled.result,
+        revm::context::result::ExecutionResult::Halt { reason: OpHaltReason::FailedDeposit, .. }
+    ));
+    assert!(!enabled.state.contains_key(&BLACKLIST_TEST_TARGET));
 }
 
 #[test]

@@ -1,10 +1,15 @@
 //!Handler related to Optimism chain
+#[cfg(test)]
+use crate::L1BlockInfo;
 use crate::{
-    L1BlockInfo, OpHaltReason, OpSpecId,
+    OpHaltReason, OpSpecId,
     api::exec::OpContextTr,
     constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT},
     transaction::{OpTransactionError, OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE},
-    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled},
+    xlayer_config::{
+        FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_EOA_SIGN_POLICY, read_feature_address,
+    },
+    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled, eoa_sign_disabled_at},
 };
 use revm::{
     context::{
@@ -144,7 +149,20 @@ where
             return Ok(());
         }
 
-        if eoa_sign_disabled::<_, Self::Error>(journal, cfg.chain_id(), tx.caller())? {
+        let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
+            Some(config) if config.config_enabled() => {
+                if config.feature_enabled(FEATURE_EOA_SIGN_POLICY) {
+                    let policy =
+                        read_feature_address(journal.db_mut(), FEATURE_ADDRESS_EOA_POLICY_SLOT)?;
+                    !policy.is_zero() &&
+                        eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
+                } else {
+                    false
+                }
+            }
+            _ => eoa_sign_disabled::<_, Self::Error>(journal, cfg.chain_id(), tx.caller())?,
+        };
+        if eoa_sign_disabled {
             return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
         }
 
@@ -155,7 +173,7 @@ where
         // L1 block info is used for OP fee accounting. Gasless txs do not charge or reward those
         // fees, so they should not require fee metadata to be loaded.
         if !is_gasless && chain.l2_block != Some(block.number()) {
-            *chain = L1BlockInfo::try_fetch(journal.db_mut(), block.number(), spec)?;
+            chain.try_reload_preserving_xlayer_config(journal.db_mut(), block.number(), spec)?;
         }
 
         let mut caller_account = journal.load_account_with_code_mut(tx.caller())?.data;
@@ -889,7 +907,9 @@ mod tests {
                 operator_fee_scalar: Some(U256::from(OPERATOR_FEE_SCALAR)),
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
-                da_footprint_gas_scalar: None
+                da_footprint_gas_scalar: None,
+                xlayer_config: None,
+                xlayer_config_read_failed: false,
             }
         );
     }
@@ -971,6 +991,8 @@ mod tests {
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
                 da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR as u16),
+                xlayer_config: None,
+                xlayer_config_read_failed: false,
             }
         );
     }

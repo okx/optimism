@@ -9,6 +9,7 @@ use crate::{
         OPERATOR_FEE_SCALAR_DECIMAL, OPERATOR_FEE_SCALAR_OFFSET, OPERATOR_FEE_SCALARS_SLOT,
     },
     transaction::{OpTxTr, estimate_tx_compressed_size},
+    xlayer_config::XLayerConfigSnapshot,
 };
 use revm::{
     context_interface::cfg::gas::{NON_ZERO_BYTE_MULTIPLIER_ISTANBUL, STANDARD_TOKEN_COST},
@@ -55,6 +56,10 @@ pub struct L1BlockInfo {
     pub empty_ecotone_scalars: bool,
     /// Last calculated l1 fee cost. Uses as a cache between validation and pre execution stages.
     pub tx_l1_cost: Option<U256>,
+    /// Raw `XLayer` feature and precompile flag words snapshotted when this block EVM was created.
+    pub xlayer_config: Option<XLayerConfigSnapshot>,
+    /// Set when direct config storage reads failed or the encoding exceeded its bound.
+    pub xlayer_config_read_failed: bool,
 }
 
 impl L1BlockInfo {
@@ -166,6 +171,21 @@ impl L1BlockInfo {
         }
 
         Ok(out)
+    }
+
+    /// Reloads OP L1 block fields while preserving the block-scoped `XLayer` config snapshot.
+    pub fn try_reload_preserving_xlayer_config<DB: Database>(
+        &mut self,
+        db: &mut DB,
+        l2_block: U256,
+        spec_id: OpSpecId,
+    ) -> Result<(), DB::Error> {
+        let xlayer_config = self.xlayer_config.take();
+        let xlayer_config_read_failed = self.xlayer_config_read_failed;
+        *self = Self::try_fetch(db, l2_block, spec_id)?;
+        self.xlayer_config = xlayer_config;
+        self.xlayer_config_read_failed = xlayer_config_read_failed;
+        Ok(())
     }
 
     /// Calculate the operator fee for executing this transaction.
