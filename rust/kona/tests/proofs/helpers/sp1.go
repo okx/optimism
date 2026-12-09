@@ -39,7 +39,8 @@ func SP1RangeExecutorPath() string {
 // verdict). To test an invalid claim, keep the honest claim and set fixtureInputs.CorruptClaim
 // (see WithCorruptClaim), which tampers the claim in the witness so the guest rejects it.
 // Set fixtureInputs.SP1NativeCore (see WithSP1NativeCore) to run the shared range-program core
-// natively instead of executing the SP1 ELF.
+// natively instead of executing the SP1 ELF. Otherwise, KONA_SP1_RANGE_PROVE_CORE=1 adds
+// --prove-core, which also generates and locally verifies a CPU Core proof (measurement only).
 func RunRangeExecutor(
 	t helpers.Testing,
 	workDir string,
@@ -81,6 +82,8 @@ func RunRangeExecutor(
 	}
 	if fixtureInputs.SP1NativeCore {
 		extraArgs = append(extraArgs, "--native-core")
+	} else if os.Getenv("KONA_SP1_RANGE_PROVE_CORE") == "1" {
+		extraArgs = append(extraArgs, "--prove-core")
 	}
 
 	if !rustbin.RunKonaSP1Range(t, logger, &vmCfg, workDir, &inputs, extraArgs...) {

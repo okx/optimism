@@ -30,6 +30,7 @@ eyre.workspace = true
 workspace = true
 
 [features]
+xlayer-mldsa65 = ["reth-optimism-evm/xlayer-mldsa65"]
 default = ["jemalloc", "otlp", "reth-optimism-evm/portable", "js-tracer", "keccak-cache-global", "asm-keccak"]
 
 otlp = ["reth-optimism-cli/otlp"]

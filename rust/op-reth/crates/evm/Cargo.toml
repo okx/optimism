@@ -54,6 +54,7 @@ reth-optimism-primitives = { workspace = true, features = ["arbitrary"] }
 reth-optimism-chainspec = { workspace = true, features = ["superchain-configs"] }
 
 [features]
+xlayer-mldsa65 = ["op-revm/xlayer-mldsa65"]
 default = ["std"]
 std = [
 	"reth-revm/std",

@@ -29,6 +29,7 @@ tracing = { workspace = true, optional = true }
 tracing-subscriber = { workspace = true, optional = true, features = ["fmt"] }
 
 [features]
+xlayer-mldsa65 = ["kona-sp1-client-utils/xlayer-mldsa65"]
 tracing-subscriber = [ "dep:tracing", "dep:tracing-subscriber" ]
 
 [lints]

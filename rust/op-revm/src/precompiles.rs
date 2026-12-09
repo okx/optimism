@@ -13,6 +13,9 @@ use revm::{
 };
 use std::string::String;
 
+#[cfg(feature = "xlayer-mldsa65")]
+pub mod mldsa65;
+
 /// Optimism precompile provider
 #[derive(Debug, Clone)]
 pub struct OpPrecompiles {
@@ -99,6 +102,9 @@ pub fn karst() -> &'static Precompiles {
         precompiles.difference(&to_remove);
 
         precompiles.extend([modexp::OSAKA, secp256r1::P256VERIFY_OSAKA, bn254_pair::KARST]);
+        // X Layer prototype: ML-DSA-65 verification at 0x13 (EIP-8355 draft), opt-in only.
+        #[cfg(feature = "xlayer-mldsa65")]
+        precompiles.extend([mldsa65::MLDSA65_VERIFY]);
 
         precompiles
     })

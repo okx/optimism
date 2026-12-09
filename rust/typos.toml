@@ -12,6 +12,9 @@ extend-exclude = [
     "op-reth/testing/ef-tests",
     "op-rbuilder",
     "rollup-boost",
+    # Vendored third-party code and test vectors (X Layer ML-DSA-65 prototype)
+    "kona/sp1/vendor/libcrux-sha3-0.0.12",
+    "op-revm/testdata/wycheproof/*.json",
 ]
 
 [default]

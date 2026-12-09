@@ -70,6 +70,10 @@ The guest programs (`programs/range` and `programs/aggregation`) are isolated in
 generated ELFs get zkVM precompile-accelerated crypto without changing the host
 `rust/` workspace dependency graph.
 
+The nested workspace also patches `libcrux-sha3` to the vendored copy in `vendor/` (see
+[X Layer ML-DSA-65 precompile](#x-layer-ml-dsa-65-precompile-prototype)). The patch only takes
+effect when the guest enables `xlayer-mldsa65`.
+
 The range guest also enables `revm`'s `bn` feature in the nested workspace. That
 forwards to `revm-precompile`'s `substrate-bn` backend for EIP-196/197 bn128
 precompiles. EIP-2537 BLS pairing still uses arkworks and is not SP1 accelerated.
@@ -124,6 +128,67 @@ flag (via `WithCorruptClaim()` in the Go harness), which tampers the claim in th
 witness so the guest re-derives the real root, finds the mismatch, and aborts (exit 1) — a
 soundness smoke test that a false transition cannot be executed (and thus could not be
 proven). Do **not** write an SP1 negative test by passing a junk `WithL2Claim(...)`.
+
+## X Layer ML-DSA-65 precompile (prototype)
+
+`op-revm` can register an ML-DSA-65 (FIPS 204) verification precompile at `0x13`, following
+the EIP-8355 draft ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
+
+| | |
+|---|---|
+| Input | `public_key (1952 B) \|\| signature (3309 B) \|\| message`; the context is fixed to empty |
+| Output | one 32-byte word: `1` valid, `0` otherwise (never reverts) |
+| Gas | `9000 + 6 * ceil(len(message) / 32)`; inputs shorter than 5261 bytes cost `9000` and return `0`; a lower gas limit halts with `OutOfGas` |
+| Activation | only with the `xlayer-mldsa65` Cargo feature **and** a Karst (or later) spec |
+
+The feature is off by default; with it off, or on a pre-Karst spec, `0x13` behaves as before. It
+is forwarded by `op-reth` → `reth-optimism-evm` → `op-revm`, and on the proof side by
+`kona-sp1-range` / `kona-sp1-range-executor` → `kona-sp1-client-utils` → `op-revm`. The
+SP1 guest uses the same `op-revm` code; `OpZkvmPrecompiles` takes its precompile set from
+`OpPrecompiles`.
+
+Verification uses `libcrux-ml-dsa =0.0.12` with `default-features = false` and only `mldsa65`,
+calling the portable implementation explicitly, so all nodes and the guest run the same
+deterministic code. In the guest workspace only, `[patch.crates-io]` points `libcrux-sha3` at
+`vendor/libcrux-sha3-0.0.12`, which routes the portable scalar Keccak-f[1600] permutation to
+SP1's `keccak_permute` syscall through `vendor/sp1-keccak-bridge`. Native builds use the
+unmodified crates.io release. See [`vendor/README.md`](./vendor/README.md).
+
+Status and limits: prototype only. Gas is not final, testnet/mainnet activation is not
+approved, and `libcrux-ml-dsa` is a pre-release that has not been independently audited; it
+needs a separate review before any mainnet use.
+
+### Tests
+
+- `cargo test -p op-revm --features xlayer-mldsa65 mldsa65` checks every Wycheproof ML-DSA-65
+  vector (`rust/op-revm/testdata/wycheproof`) and the gas, short-input, out-of-gas and
+  fork-registration rules.
+- `TestSP1RangeXLayerMLDSA65` (`rust/kona/tests/proofs/sp1_mldsa65_test.go`) builds L2 block 1
+  (a caller contract) and block 2 with 16 `0x13` calls: a short input plus 8 valid and 7 invalid
+  Wycheproof vectors. It then replays the range 1 → 2 with `--native-core` and in the SP1 guest;
+  both must reproduce the reference output root. The in-process Go sequencer answers `0x13` from
+  the Wycheproof labels via `PrecompileOverrides`, so the reference does not depend on the Rust
+  code under test. Each call logs its result and gas delta into the receipts, so the per-call
+  verdict and gas are committed to the output root.
+
+```bash
+cd rust/kona/tests && just action-tests-sp1-mldsa65
+```
+
+Knobs: `KONA_SP1_MLDSA65_BLOCKS` (measured blocks, default `1`) and
+`KONA_SP1_MLDSA65_CALLS_PER_BLOCK` (default `16`) extend the range. The calls cycle through
+every distinct empty-context vector, so for example `KONA_SP1_MLDSA65_BLOCKS=13` replays all of
+them. `KONA_SP1_MLDSA65_NATIVE_ONLY=1` skips the guest replay, for executors built without
+ELFs. `KONA_SP1_RANGE_PROVE_CORE=1` adds `--prove-core` to the guest run.
+
+### Measuring proving cost (`--prove-core`)
+
+`kona-sp1-range-executor single ... --prove-core` runs SP1 execute first, logging
+`guest_instructions`. If the claim is valid, it then generates a CPU Core proof, verifies it
+locally, logs `proof_seconds`, and checks the proven public values against the claim. It is a
+measurement tool only, not a production proving path. It is off by default, so runs without it
+are unchanged, and it is mutually exclusive with `--native-core`. A failure while proving exits
+with `2` (infrastructure error).
 
 ## Dependencies
 

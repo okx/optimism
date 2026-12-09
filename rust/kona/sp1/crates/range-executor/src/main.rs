@@ -7,6 +7,9 @@
 //! 3. Execute the `range` ELF over that witness in the SP1 zkVM emulator, or run the shared range
 //!    core natively when `--native-core` is set.
 //! 4. Read the committed [`BootInfoStruct`] and confirm it matches the claimed transition.
+//! 5. Optionally (`--prove-core`, measurement only), generate a CPU Core proof of the same
+//!    execution, verify it locally, log the proving time, and confirm the proven public values
+//!    match the claim. Off by default; mutually exclusive with `--native-core`.
 //!
 //! Exit codes (matching the native harness convention, where exit 1 == "claim rejected"):
 //! - `0`: the claimed state transition is valid.
@@ -14,7 +17,7 @@
 //! - `2`: an infrastructure error prevented evaluation (witness generation failed, ELF missing,
 //!   etc.) — distinct from a claim verdict.
 
-use std::process::ExitCode;
+use std::{process::ExitCode, time::Instant};
 
 use alloy_primitives::B256;
 use clap::Parser;
@@ -29,7 +32,7 @@ use kona_sp1_client_utils::{
 use kona_sp1_ethereum_client_utils::executor::ETHDAWitnessExecutor;
 use kona_sp1_ethereum_host_utils::witness_generator::ETHDAWitnessGenerator;
 use kona_sp1_host_utils::witness_generation::WitnessGenerator;
-use sp1_sdk::{Elf, Prover, ProverClient};
+use sp1_sdk::{CpuProver, Elf, Prover, ProverClient, ProvingKey, SP1Stdin, prelude::ProveRequest};
 
 /// Exit code signalling a valid claim.
 const EXIT_VALID: u8 = 0;
@@ -80,6 +83,11 @@ struct SingleArgs {
     /// the full SP1 execute smoke test.
     #[arg(long)]
     native_core: bool,
+    /// After a successful SP1 execute run, generate a CPU Core proof, verify it locally, log the
+    /// proving time, and check the proven public values against the claim. This is a measurement
+    /// tool only (not a production proving path). Conflicts with `--native-core`.
+    #[arg(long, conflicts_with = "native_core")]
+    prove_core: bool,
 }
 
 /// The claim verdict reached by running the guest.
@@ -115,6 +123,7 @@ fn main() -> ExitCode {
         host,
         args.corrupt_claimed_root,
         args.native_core,
+        args.prove_core,
         claimed_output_root,
         claimed_block_number,
     )) {
@@ -129,6 +138,7 @@ async fn run(
     host: SingleChainHost,
     corrupt_claimed_root: bool,
     native_core: bool,
+    prove_core: bool,
     claimed_output_root: B256,
     claimed_block_number: u64,
 ) -> anyhow::Result<Verdict> {
@@ -138,7 +148,7 @@ async fn run(
         return run_native_core(witness, claimed_output_root, claimed_block_number).await;
     }
 
-    run_sp1_execute(witness, claimed_output_root, claimed_block_number).await
+    run_sp1_execute(witness, claimed_output_root, claimed_block_number, prove_core).await
 }
 
 /// Runs the shared range-program core natively, bypassing SP1 execute while preserving witness
@@ -174,13 +184,14 @@ async fn run_sp1_execute(
     witness: DefaultWitnessData,
     claimed_output_root: B256,
     claimed_block_number: u64,
+    prove_core: bool,
 ) -> anyhow::Result<Verdict> {
     let stdin = ETHDAWitnessGenerator::new().get_sp1_stdin(witness)?;
 
     // `build()` and `execute(..)` are async; the latter runs the zkVM emulator (no proving).
     let client = ProverClient::builder().cpu().build().await;
     let elf = Elf::Static(kona_sp1_elfs::RANGE_ELF);
-    let (mut public_values, _report) = match client.execute(elf, stdin).await {
+    let (mut public_values, report) = match client.execute(elf.clone(), stdin.clone()).await {
         Ok(output) => output,
         Err(err) => {
             // An executor-level failure on a self-generated witness means the guest could not run
@@ -210,9 +221,42 @@ async fn run_sp1_execute(
     tracing::info!(
         l2_block_number = boot.l2BlockNumber,
         l2_post_root = %boot.l2PostRoot,
+        guest_instructions = report.total_instruction_count(),
         "range guest validated the claimed state transition",
     );
+
+    if prove_core {
+        prove_core_and_verify(&client, elf, stdin, claimed_output_root, claimed_block_number)
+            .await?;
+    }
     Ok(Verdict::Valid)
+}
+
+/// Generates a CPU Core proof of the range ELF over `stdin`, verifies it locally, and checks that
+/// the proven public values match the requested claim. Logs the proving wall-clock time.
+///
+/// Measurement only: any failure is an infrastructure error, since the claim was already validated
+/// by SP1 execute.
+async fn prove_core_and_verify(
+    client: &CpuProver,
+    elf: Elf,
+    stdin: SP1Stdin,
+    claimed_output_root: B256,
+    claimed_block_number: u64,
+) -> anyhow::Result<()> {
+    let pk = client.setup(elf).await?;
+    let start = Instant::now();
+    let mut proof = client.prove(&pk, stdin).core().await?;
+    let proof_seconds = start.elapsed().as_secs_f64();
+    client.verify(&proof, pk.verifying_key(), None)?;
+
+    let proved: BootInfoStruct = proof.public_values.read();
+    anyhow::ensure!(
+        committed_boot_info_matches_claim(&proved, claimed_output_root, claimed_block_number),
+        "range proof public values did not match the requested claim"
+    );
+    tracing::info!(proof_seconds, "verified CPU Core range proof");
+    Ok(())
 }
 
 /// Returns whether committed range-program output matches the requested claim.
@@ -298,4 +342,57 @@ fn init_tracing() {
     use tracing_subscriber::{EnvFilter, fmt};
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     let _ = fmt().with_env_filter(filter).try_init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const BOOT_ARGS: &[&str] = &[
+        "kona-sp1-range-executor",
+        "single",
+        "--l1-head",
+        "0x0000000000000000000000000000000000000000000000000000000000000001",
+        "--agreed-l2-head-hash",
+        "0x0000000000000000000000000000000000000000000000000000000000000002",
+        "--agreed-l2-output-root",
+        "0x0000000000000000000000000000000000000000000000000000000000000003",
+        "--claimed-l2-output-root",
+        "0x0000000000000000000000000000000000000000000000000000000000000004",
+        "--claimed-l2-block-number",
+        "2",
+        "--server",
+        "--l2-chain-id",
+        "0",
+        "--data-dir",
+        "dummy",
+    ];
+
+    fn parse(extra: &[&str]) -> Result<SingleArgs, clap::Error> {
+        Cli::try_parse_from(BOOT_ARGS.iter().chain(extra)).map(|cli| {
+            let Command::Single(args) = cli.command;
+            args
+        })
+    }
+
+    #[test]
+    fn prove_core_is_off_by_default() {
+        let args = parse(&[]).unwrap();
+        assert!(!args.prove_core);
+        assert!(!args.native_core);
+        assert!(!args.corrupt_claimed_root);
+    }
+
+    #[test]
+    fn prove_core_flag_is_parsed() {
+        let args = parse(&["--prove-core"]).unwrap();
+        assert!(args.prove_core);
+        assert!(!args.native_core);
+    }
+
+    #[test]
+    fn prove_core_conflicts_with_native_core() {
+        let err = parse(&["--prove-core", "--native-core"]).unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+    }
 }
