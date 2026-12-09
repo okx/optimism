@@ -6,15 +6,15 @@
 
 use super::*;
 use crate::xlayer_slh_dsa::{
-    SLH_DSA_BASE_GAS, SLH_DSA_SHA2_128S_ADDRESS, SLH_DSA_SHA2_128S_MIN_INPUT_LEN,
-    SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN, SLH_DSA_WORD_GAS, slh_dsa_gas,
-    slh_dsa_sha2_128s_run,
+    SLH_DSA_SHA2_128S_ADDRESS, SLH_DSA_SHA2_128S_GAS, SLH_DSA_SHA2_128S_INPUT_LEN,
+    SLH_DSA_SHA2_128S_MSG_LEN, SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN,
+    slh_dsa_sha2_128s_run, verify,
 };
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory, EvmInternals,
     precompiles::{Precompile, PrecompileInput},
 };
-use alloy_primitives::{B256, TxKind, U256, hex};
+use alloy_primitives::{B256, TxKind, U256, hex, keccak256};
 use revm::{
     context::{BlockEnv, CfgEnv, TxEnv},
     context_interface::result::{ExecutionResult, Output},
@@ -25,7 +25,8 @@ use slh_dsa::{Sha2_128s, SigningKey, signature::Keypair};
 
 /// NIST ACVP-Server `SLH-DSA-sigGen-FIPS205` internal projection, `tgId` 19 (SHA2-128s,
 /// deterministic, external interface, pure, empty context), `tcId` 159. Lines: pk, message,
-/// signature (hex).
+/// signature (hex). The message is 1143 bytes, so this vector exercises the verification core
+/// directly rather than the fixed-layout precompile input.
 const ACVP_TC159: &str = include_str!("../testdata/slh_dsa_sha2_128s_acvp_siggen_tc159.txt");
 
 const VALID: B256 = B256::with_last_byte(1);
@@ -39,8 +40,9 @@ struct Vector {
 }
 
 impl Vector {
+    /// Precompile input in the fixed `pk ++ msg ++ sig` layout.
     fn input(&self) -> Vec<u8> {
-        encode(&self.pk, &self.sig, &self.msg)
+        encode(&self.pk, &self.msg, &self.sig)
     }
 }
 
@@ -65,15 +67,21 @@ fn signing_key(seed: u8) -> SigningKey<Sha2_128s> {
     )
 }
 
-/// Signs `msg` with the crate's pure FIPS 205 `slh-sign` (empty context, deterministic).
-fn crate_vector(seed: u8, msg: &[u8]) -> Vector {
+/// Signs the 32-byte `digest` with the crate's pure FIPS 205 `slh-sign` (empty context,
+/// deterministic).
+fn digest_vector(seed: u8, digest: B256) -> Vector {
     let sk = signing_key(seed);
-    let sig = sk.try_sign_with_context(msg, &[], None).unwrap();
-    Vector { pk: sk.verifying_key().to_vec(), msg: msg.to_vec(), sig: sig.to_vec() }
+    let sig = sk.try_sign_with_context(digest.as_slice(), &[], None).unwrap();
+    Vector { pk: sk.verifying_key().to_vec(), msg: digest.to_vec(), sig: sig.to_vec() }
 }
 
-fn encode(pk: &[u8], sig: &[u8], msg: &[u8]) -> Vec<u8> {
-    [pk, sig, msg].concat()
+/// A valid vector over a 32-byte message, as the precompile is meant to be used.
+fn valid_vector() -> Vector {
+    digest_vector(1, keccak256(b"xlayer"))
+}
+
+fn encode(pk: &[u8], msg: &[u8], sig: &[u8]) -> Vec<u8> {
+    [pk, msg, sig].concat()
 }
 
 fn run(input: &[u8]) -> (B256, u64) {
@@ -88,17 +96,29 @@ fn flip_bit(bytes: &mut [u8], index: usize) {
 // --- valid signatures ---------------------------------------------------------------------------
 
 #[test]
-fn acvp_known_answer_vector_verifies() {
-    let vector = acvp_vector();
-    assert_eq!(run(&vector.input()), (VALID, SLH_DSA_BASE_GAS + SLH_DSA_WORD_GAS * 36));
+fn input_layout_constants() {
+    assert_eq!(SLH_DSA_SHA2_128S_INPUT_LEN, 7920);
+    assert_eq!(valid_vector().input().len(), SLH_DSA_SHA2_128S_INPUT_LEN);
 }
 
 #[test]
-fn crate_generated_signatures_verify_for_empty_and_long_messages() {
-    let long_msg: Vec<u8> = (0..4097u32).map(|i| i as u8).collect();
-    for msg in [&[][..], b"xlayer", &long_msg] {
-        let vector = crate_vector(1, msg);
-        assert_eq!(run(&vector.input()), (VALID, slh_dsa_gas(msg.len())), "msg len {}", msg.len());
+fn acvp_known_answer_vector_verifies() {
+    let vector = acvp_vector();
+    assert!(verify(&vector.pk, &vector.sig, &vector.msg));
+
+    let mut sig = vector.sig.clone();
+    flip_bit(&mut sig, 0);
+    assert!(!verify(&vector.pk, &sig, &vector.msg));
+    let mut msg = vector.msg.clone();
+    flip_bit(&mut msg, 0);
+    assert!(!verify(&vector.pk, &vector.sig, &msg));
+}
+
+#[test]
+fn crate_generated_signature_over_digest_verifies() {
+    for seed in [1, 2, 3] {
+        let vector = digest_vector(seed, keccak256([seed]));
+        assert_eq!(run(&vector.input()), (VALID, SLH_DSA_SHA2_128S_GAS), "seed {seed}");
     }
 }
 
@@ -106,110 +126,128 @@ fn crate_generated_signatures_verify_for_empty_and_long_messages() {
 
 #[test]
 fn flipped_signature_bit_is_rejected() {
-    let vector = acvp_vector();
+    let vector = valid_vector();
     for index in [0, 16, SLH_DSA_SHA2_128S_SIG_LEN / 2, SLH_DSA_SHA2_128S_SIG_LEN - 1] {
         let mut sig = vector.sig.clone();
         flip_bit(&mut sig, index);
-        assert_eq!(run(&encode(&vector.pk, &sig, &vector.msg)).0, INVALID, "sig byte {index}");
+        assert_eq!(
+            run(&encode(&vector.pk, &vector.msg, &sig)),
+            (INVALID, SLH_DSA_SHA2_128S_GAS),
+            "sig byte {index}"
+        );
     }
 }
 
 #[test]
 fn flipped_message_bit_is_rejected() {
-    let vector = acvp_vector();
-    for index in [0, vector.msg.len() - 1] {
+    let vector = valid_vector();
+    for index in [0, SLH_DSA_SHA2_128S_MSG_LEN - 1] {
         let mut msg = vector.msg.clone();
         flip_bit(&mut msg, index);
-        assert_eq!(run(&encode(&vector.pk, &vector.sig, &msg)).0, INVALID, "msg byte {index}");
+        assert_eq!(run(&encode(&vector.pk, &msg, &vector.sig)).0, INVALID, "msg byte {index}");
     }
-
-    let mut extended = vector.msg.clone();
-    extended.push(0);
-    assert_eq!(run(&encode(&vector.pk, &vector.sig, &extended)).0, INVALID);
 }
 
 #[test]
 fn wrong_public_key_is_rejected() {
-    let vector = acvp_vector();
+    let vector = valid_vector();
     for index in [0, SLH_DSA_SHA2_128S_PK_LEN - 1] {
         let mut pk = vector.pk.clone();
         flip_bit(&mut pk, index);
-        assert_eq!(run(&encode(&pk, &vector.sig, &vector.msg)).0, INVALID, "pk byte {index}");
+        assert_eq!(run(&encode(&pk, &vector.msg, &vector.sig)).0, INVALID, "pk byte {index}");
     }
 
     let other_pk = signing_key(2).verifying_key().to_vec();
-    assert_eq!(run(&encode(&other_pk, &vector.sig, &vector.msg)).0, INVALID);
+    assert_eq!(run(&encode(&other_pk, &vector.msg, &vector.sig)).0, INVALID);
+}
+
+#[test]
+fn other_field_orders_are_rejected() {
+    let vector = valid_vector();
+    assert_eq!(run(&encode(&vector.pk, &vector.sig, &vector.msg)).0, INVALID);
+    assert_eq!(run(&encode(&vector.msg, &vector.pk, &vector.sig)).0, INVALID);
 }
 
 #[test]
 fn malformed_input_of_full_length_returns_zero_without_panicking() {
     let mut state = 0x2545_f491_4f6c_dd1d_u64;
-    for len in [SLH_DSA_SHA2_128S_MIN_INPUT_LEN, SLH_DSA_SHA2_128S_MIN_INPUT_LEN + 33] {
-        let input: Vec<u8> = (0..len)
-            .map(|_| {
-                state ^= state << 13;
-                state ^= state >> 7;
-                state ^= state << 17;
-                state as u8
-            })
-            .collect();
-        assert_eq!(run(&input).0, INVALID, "random input of {len} bytes");
-        assert_eq!(run(&vec![0u8; len]).0, INVALID, "zero input of {len} bytes");
-        assert_eq!(run(&vec![0xffu8; len]).0, INVALID, "0xff input of {len} bytes");
-    }
+    let len = SLH_DSA_SHA2_128S_INPUT_LEN;
+    let input: Vec<u8> = (0..len)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state as u8
+        })
+        .collect();
+    assert_eq!(run(&input), (INVALID, SLH_DSA_SHA2_128S_GAS), "random input");
+    assert_eq!(run(&vec![0u8; len]).0, INVALID, "zero input");
+    assert_eq!(run(&vec![0xffu8; len]).0, INVALID, "0xff input");
 }
 
-// --- short input --------------------------------------------------------------------------------
+// --- strict input length ------------------------------------------------------------------------
 
 #[test]
-fn short_input_returns_zero_and_charges_only_base_gas() {
-    assert_eq!(SLH_DSA_SHA2_128S_MIN_INPUT_LEN, 7888);
-    let vector = acvp_vector();
-    let full = vector.input();
+fn wrong_input_length_returns_zero_and_charges_the_flat_gas() {
+    let valid = valid_vector().input();
+    assert_eq!(run(&valid).0, VALID);
+
+    // Truncated at every field boundary and one byte either side of the total length.
     for len in [
         0,
         1,
         SLH_DSA_SHA2_128S_PK_LEN - 1,
         SLH_DSA_SHA2_128S_PK_LEN,
-        SLH_DSA_SHA2_128S_PK_LEN + 1,
-        SLH_DSA_SHA2_128S_MIN_INPUT_LEN - 1,
+        SLH_DSA_SHA2_128S_PK_LEN + SLH_DSA_SHA2_128S_MSG_LEN,
+        SLH_DSA_SHA2_128S_INPUT_LEN - 1,
     ] {
-        assert_eq!(run(&full[..len]), (INVALID, SLH_DSA_BASE_GAS), "input len {len}");
+        assert_eq!(run(&valid[..len]), (INVALID, SLH_DSA_SHA2_128S_GAS), "truncated to {len}");
+    }
+
+    // A valid signature followed by trailing bytes must be rejected, not ignored.
+    for extra in [1, 32, 1000] {
+        let mut extended = valid.clone();
+        extended.extend(core::iter::repeat_n(0u8, extra));
+        assert_eq!(run(&extended), (INVALID, SLH_DSA_SHA2_128S_GAS), "{extra} trailing bytes");
     }
 }
 
 // --- gas ----------------------------------------------------------------------------------------
 
 #[test]
-fn gas_follows_word_formula_at_word_boundaries() {
-    let pk = [0u8; SLH_DSA_SHA2_128S_PK_LEN];
-    let sig = [0u8; SLH_DSA_SHA2_128S_SIG_LEN];
-    for (msg_len, words) in [(0, 0), (1, 1), (31, 1), (32, 1), (33, 2), (64, 2), (65, 3)] {
-        let expected = SLH_DSA_BASE_GAS + SLH_DSA_WORD_GAS * words;
-        assert_eq!(slh_dsa_gas(msg_len), expected, "msg len {msg_len}");
-        assert_eq!(run(&encode(&pk, &sig, &vec![0u8; msg_len])), (INVALID, expected));
+fn gas_is_flat_for_valid_and_invalid_input() {
+    assert_eq!(SLH_DSA_SHA2_128S_GAS, 60_000);
+    let valid = valid_vector().input();
+    let mut bad_sig = valid.clone();
+    flip_bit(&mut bad_sig, SLH_DSA_SHA2_128S_INPUT_LEN - 1);
+    for input in [&valid[..], &bad_sig[..], &[][..], &[0u8; 3][..]] {
+        assert_eq!(run(input).1, SLH_DSA_SHA2_128S_GAS, "input len {}", input.len());
     }
-    assert_eq!(slh_dsa_gas(usize::MAX), SLH_DSA_BASE_GAS + SLH_DSA_WORD_GAS * (1u64 << 59));
 }
 
 #[test]
 fn insufficient_gas_is_out_of_gas() {
-    let vector = acvp_vector();
-    let input = vector.input();
-    let required = slh_dsa_gas(vector.msg.len());
-    assert_eq!(slh_dsa_sha2_128s_run(&input, required - 1).unwrap_err(), PrecompileHalt::OutOfGas);
-    assert_eq!(slh_dsa_sha2_128s_run(&input, required).unwrap().gas_used, required);
-
+    let input = valid_vector().input();
     assert_eq!(
-        slh_dsa_sha2_128s_run(&[], SLH_DSA_BASE_GAS - 1).unwrap_err(),
+        slh_dsa_sha2_128s_run(&input, SLH_DSA_SHA2_128S_GAS - 1).unwrap_err(),
+        PrecompileHalt::OutOfGas
+    );
+    assert_eq!(
+        slh_dsa_sha2_128s_run(&input, SLH_DSA_SHA2_128S_GAS).unwrap().gas_used,
+        SLH_DSA_SHA2_128S_GAS
+    );
+
+    // The flat gas is charged before the input is looked at, so short input is no cheaper.
+    assert_eq!(
+        slh_dsa_sha2_128s_run(&[], SLH_DSA_SHA2_128S_GAS - 1).unwrap_err(),
         PrecompileHalt::OutOfGas
     );
 
-    let output = execute_registered(&input, required - 1);
+    let output = execute_registered(&input, SLH_DSA_SHA2_128S_GAS - 1);
     assert_eq!(output.status, PrecompileStatus::Halt(PrecompileHalt::OutOfGas));
-    let output = execute_registered(&input, required);
+    let output = execute_registered(&input, SLH_DSA_SHA2_128S_GAS);
     assert!(output.is_success());
-    assert_eq!(output.gas_used, required);
+    assert_eq!(output.gas_used, SLH_DSA_SHA2_128S_GAS);
     assert_eq!(output.bytes.as_ref(), VALID.as_slice());
 }
 
@@ -284,7 +322,7 @@ fn call_precompile(data: Vec<u8>) -> Bytes {
 
 #[test]
 fn transaction_reaches_precompile() {
-    let input = acvp_vector().input();
+    let input = valid_vector().input();
     assert_eq!(call_precompile(input).as_ref(), VALID.as_slice());
     assert_eq!(call_precompile(Vec::new()).as_ref(), INVALID.as_slice());
 }

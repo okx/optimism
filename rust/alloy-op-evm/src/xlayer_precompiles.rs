@@ -33,9 +33,8 @@ impl XLayerPrecompiles {
         inner.map_precompile(&ECRECOVER_ADDRESS, |_| {
             DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
         });
-        inner.apply_precompile(&SLH_DSA_SHA2_128S_ADDRESS, |_| {
-            Some(slh_dsa_sha2_128s_precompile())
-        });
+        inner
+            .apply_precompile(&SLH_DSA_SHA2_128S_ADDRESS, |_| Some(slh_dsa_sha2_128s_precompile()));
         Self { inner }
     }
 
