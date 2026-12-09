@@ -2,36 +2,28 @@ package sysgo
 
 import (
 	"context"
-	"crypto/ecdsa"
 	"encoding/json"
 	"fmt"
 	"math/big"
 	"os"
 	"path"
-	"sort"
 	"strings"
 	"time"
 
 	"github.com/ethereum/go-ethereum/accounts/abi"
-	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/ethereum/go-ethereum/rpc"
 	"github.com/lmittmann/w3"
 	w3eth "github.com/lmittmann/w3/module/eth"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
-	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/contracts/bindings/delegatecallproxy"
+	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/transactions"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/wait"
 	"github.com/ethereum-optimism/optimism/op-service/dial"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
-	"github.com/ethereum-optimism/optimism/op-service/retry"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching"
-	"github.com/ethereum-optimism/optimism/op-service/txplan"
 )
 
 // V2 structs for OPCM >= 7.0.0 (using IOPContractsManagerMigrator interface)
@@ -53,72 +45,6 @@ type MigrateInputV2 struct {
 	DisputeGameConfigs        []DisputeGameConfigV2
 	StartingAnchorRoot        Proposal
 	StartingRespectedGameType uint32
-}
-
-func deployDelegateCallProxy(t devtest.CommonT, transactOpts *bind.TransactOpts, client *ethclient.Client, owner common.Address) (common.Address, *delegatecallproxy.Delegatecallproxy) {
-	deployAddress, tx, proxyContract, err := delegatecallproxy.DeployDelegatecallproxy(transactOpts, client, owner)
-	t.Require().NoError(err, "DelegateCallProxy deployment failed")
-	// Make sure the transaction actually got included rather than just being sent
-	_, err = wait.ForReceiptOK(t.Ctx(), client, tx.Hash())
-	t.Require().NoError(err, "DelegateCallProxy deployment tx was not included successfully")
-	return deployAddress, proxyContract
-}
-
-// delegateCallWithSetCode executes a delegatecall to target with the given data
-// by delegating the sender's code to a DelegateCallProxy via EIP-7702 SetCode.
-// The sender EOA temporarily gets DelegateCallProxy code, calls executeDelegateCall
-// on itself, and the target runs via delegatecall in the sender's context.
-// This avoids transferring ownership of contracts to a temporary proxy.
-//
-// Uses txplan for nonce management, gas pricing, signing, and retry — the same
-// infrastructure that dsl.EOA.PlanAuth uses, without requiring a dsl.EOA.
-func delegateCallWithSetCode(
-	t devtest.CommonT,
-	privateKey *ecdsa.PrivateKey,
-	client *ethclient.Client,
-	target common.Address,
-	data []byte,
-) {
-	require := t.Require()
-	ctx := t.Ctx()
-	sender := crypto.PubkeyToAddress(privateKey.PublicKey)
-
-	// Deploy DelegateCallProxy as code reference for SetCode delegation
-	chainID, err := client.ChainID(ctx)
-	require.NoError(err)
-	transactOpts, err := bind.NewKeyedTransactorWithChainID(privateKey, chainID)
-	require.NoError(err)
-	transactOpts.Context = ctx
-	proxyAddr, _ := deployDelegateCallProxy(t, transactOpts, client, sender)
-
-	// Encode executeDelegateCall(target, data) calldata
-	proxyABI, err := delegatecallproxy.DelegatecallproxyMetaData.GetAbi()
-	require.NoError(err)
-	calldata, err := proxyABI.Pack("executeDelegateCall", target, data)
-	require.NoError(err)
-
-	// Build a SetCode tx using txplan — same options PlanAuth uses,
-	// plus the delegatecall payload as tx data.
-	toAddr := sender
-	tx := txplan.NewPlannedTx(
-		txplan.WithChainID(client),
-		txplan.WithPrivateKey(privateKey),
-		txplan.WithPendingNonce(client),
-		txplan.WithAgainstLatestBlockEthClient(client),
-		txplan.WithType(types.SetCodeTxType),
-		txplan.WithTo(&toAddr),
-		txplan.WithAuthorizationTo(proxyAddr),
-		txplan.WithData(calldata),
-		// Fixed gas limit because eth_estimateGas doesn't handle EIP-7702 authorizations.
-		// Use the EIP-7825 max transaction gas limit to give the migration maximum room.
-		txplan.WithGasLimit(params.MaxTxGas),
-		txplan.WithRetrySubmission(client, 5, retry.Exponential()),
-		txplan.WithRetryInclusion(client, 10, retry.Exponential()),
-	)
-
-	receipt, err := tx.Included.Eval(ctx)
-	require.NoError(err)
-	require.Equal(types.ReceiptStatusSuccessful, receipt.Status, "delegatecall via SetCode failed")
 }
 
 func awaitSuperrootTime(t devtest.T, cls ...L2CLNode) uint64 {
@@ -149,49 +75,30 @@ func awaitSuperrootTime(t devtest.T, cls ...L2CLNode) uint64 {
 }
 
 func getSupernodeSuperRoot(t devtest.T, supernode *SuperNode, timestamp uint64) eth.Bytes32 {
-	client, err := dial.DialSuperNodeClientWithTimeout(t.Ctx(), t.Logger(), supernode.UserRPC())
+	return getSuperRoot(t, supernode.UserRPC(), timestamp)
+}
+
+func getSuperRoot(t devtest.T, endpoint string, timestamp uint64) eth.Bytes32 {
+	client, err := dial.DialSuperNodeClientWithTimeout(t.Ctx(), t.Logger(), endpoint)
 	t.Require().NoError(err)
 
+	var superRoot eth.Bytes32
 	ctx, cancel := context.WithTimeout(t.Ctx(), 2*time.Minute)
 	err = wait.For(ctx, time.Second, func() (bool, error) {
 		resp, err := client.SuperRootAtTimestamp(ctx, timestamp)
 		if err != nil {
 			t.Logf("DEBUG: Failed to get super root at timestamp %d: err: %v", timestamp, err)
-			return false, err
+			return false, nil
 		}
-		return resp.Data != nil, nil
+		if resp.Data == nil {
+			return false, nil
+		}
+		superRoot = resp.Data.SuperRoot
+		return true, nil
 	})
 	cancel()
-	t.Require().NoError(err, "waiting for supernode superroot to be ready failed")
-
-	resp, err := client.SuperRootAtTimestamp(t.Ctx(), timestamp)
-	t.Require().NoError(err, "super root at timestamp failed")
-	t.Require().NotNil(resp.Data, "super root data must be present")
-	return resp.Data.SuperRoot
-}
-
-func migrateSuperRoots(
-	t devtest.T,
-	keys devkeys.Keys,
-	migration *interopMigrationState,
-	l1ChainID eth.ChainID,
-	l1EL L1ELNode,
-	superRoot eth.Bytes32,
-	superrootTime uint64,
-	primaryL2 eth.ChainID,
-) common.Address {
-	return migrateSuperRootsWithProposal(
-		t,
-		keys,
-		migration,
-		l1ChainID,
-		l1EL,
-		Proposal{
-			Root:             common.Hash(superRoot),
-			L2SequenceNumber: new(big.Int).SetUint64(superrootTime),
-		},
-		primaryL2,
-	)
+	t.Require().NoError(err, "waiting for superroot to be ready failed")
+	return superRoot
 }
 
 func migrateSuperRootsWithProposal(
@@ -220,18 +127,7 @@ func migrateSuperRootsWithProposal(
 	proposer, err := keys.Address(permissionedChainOps(devkeys.ProposerRole))
 	require.NoError(err, "must have configured proposer")
 
-	// Migrator requires chainSystemConfigs sorted ascending by l2ChainId.
-	sortedChainIDs := make([]eth.ChainID, 0, len(migration.l2Deployments))
-	for chainID := range migration.l2Deployments {
-		sortedChainIDs = append(sortedChainIDs, chainID)
-	}
-	sort.Slice(sortedChainIDs, func(i, j int) bool {
-		return sortedChainIDs[i].Cmp(sortedChainIDs[j]) < 0
-	})
-	chainSystemConfigs := make([]common.Address, 0, len(sortedChainIDs))
-	for _, chainID := range sortedChainIDs {
-		chainSystemConfigs = append(chainSystemConfigs, migration.l2Deployments[chainID].SystemConfigProxyAddr())
-	}
+	chainSystemConfigs := sortedChainSystemConfigs(migration)
 
 	// Use the v2 migrator ABI directly (v1 OPCM is deleted, bindings are stale)
 	migratorABI, err := OPContractsManagerMigratorABI()
@@ -266,10 +162,10 @@ func migrateSuperRootsWithProposal(
 	migrateCallData, err := migrateCall.Pack()
 	require.NoError(err)
 
-	_, l1PAOKey := resolveL1ProxyAdminOwner(t, keys, l1ChainID)
+	l1PAOKey := l1ProxyAdminOwnerKey(t, keys, l1ChainID)
 
 	t.Log("Executing OPCM migration via SetCode delegatecall")
-	delegateCallWithSetCode(t, l1PAOKey, client, migration.opcmImpl, migrateCallData)
+	require.NoError(transactions.DelegateCallWithSetCode(t.Ctx(), client, l1PAOKey, migration.opcmImpl, migrateCallData))
 
 	var sharedDGF common.Address
 	for _, l2Deployment := range migration.l2Deployments {
@@ -281,7 +177,7 @@ func migrateSuperRootsWithProposal(
 			require.Equal(sharedDGF, addr, "dispute game factory address is not the same for all deployments")
 		}
 	}
-	require.NotEmpty(getSuperGameImpl(t, w3Client, sharedDGF))
+	require.NotEmpty(getGameImpl(t, w3Client, sharedDGF, superCannonKonaGameType))
 
 	for chainID, l2Deployment := range migration.l2Deployments {
 		l2Deployment.disputeGameFactoryProxy = sharedDGF
@@ -289,6 +185,20 @@ func migrateSuperRootsWithProposal(
 	}
 	t.Log("Interop migration complete")
 	return sharedDGF
+}
+
+func sortedChainSystemConfigs(migration *interopMigrationState) []common.Address {
+	// Migrator requires chainSystemConfigs sorted ascending by l2ChainId.
+	sortedChainIDs := make([]eth.ChainID, 0, len(migration.l2Deployments))
+	for chainID := range migration.l2Deployments {
+		sortedChainIDs = append(sortedChainIDs, chainID)
+	}
+	eth.SortChainID(sortedChainIDs)
+	chainSystemConfigs := make([]common.Address, 0, len(sortedChainIDs))
+	for _, chainID := range sortedChainIDs {
+		chainSystemConfigs = append(chainSystemConfigs, migration.l2Deployments[chainID].SystemConfigProxyAddr())
+	}
+	return chainSystemConfigs
 }
 
 func getCannonKonaAbsolutePrestate(t devtest.CommonT) common.Hash {
@@ -334,9 +244,9 @@ func getDisputeGameFactory(t devtest.CommonT, client *w3.Client, portal common.A
 	return addr
 }
 
-func getSuperGameImpl(t devtest.CommonT, client *w3.Client, dgf common.Address) common.Address {
+func getGameImpl(t devtest.CommonT, client *w3.Client, dgf common.Address, gameType uint32) common.Address {
 	var addr common.Address
-	err := client.Call(w3eth.CallFunc(dgf, gameImplsFn, uint32(superCannonKonaGameType)).Returns(&addr))
+	err := client.Call(w3eth.CallFunc(dgf, gameImplsFn, gameType).Returns(&addr))
 	t.Require().NoError(err)
 	return addr
 }

@@ -27,7 +27,7 @@ contract GenerateNUTBundle is Script {
     bytes32 internal constant SALT = bytes32(uint256(keccak256("optimism.network-upgrade")));
 
     /// @notice Name of the upgrade.
-    string internal constant UPGRADE_NAME = "interop";
+    string internal constant UPGRADE_NAME = "lagoon";
 
     /// @notice Version of the upgrade bundle.
     string internal constant BUNDLE_VERSION = "1.0.0";
@@ -174,7 +174,7 @@ contract GenerateNUTBundle is Script {
             require(_output.txns[i].data.length > 0, "GenerateNUTBundle: invalid transaction data");
             require(bytes(_output.txns[i].intent).length > 0, "GenerateNUTBundle: invalid transaction intent");
             require(_output.txns[i].to != address(0), "GenerateNUTBundle: invalid transaction to");
-            // Lower bound: EIP-7623 calldata floor (op-geth rejects with ErrFloorDataGas below this).
+            // Lower bound: EIP-7623 calldata floor (the execution client rejects a tx below this).
             // Upper bound: EIP-7825 per-tx gas cap (2 ** 24). The floor dominates `> 0`, so the
             // floor is the only lower bound we need here, assuming every NUT is a CALL, which is
             // guaranteed by the `to != address(0)` check above.
@@ -318,8 +318,7 @@ contract GenerateNUTBundle is Script {
         for (uint256 i = 0; i < _implementationConfigs.length; i++) {
             _implRecords.push(
                 L2ContractsManagerTypes.ImplRecord({
-                    name: _implementationConfigs[i].name,
-                    impl: _implementationConfigs[i].implementation
+                    name: _implementationConfigs[i].name, impl: _implementationConfigs[i].implementation
                 })
             );
         }

@@ -55,6 +55,7 @@ func NewXLayerFlashblocksRuntimeWithConfig(t devtest.T, cfg PresetConfig) *Singl
 
 	runtime := newSingleChainRuntimeWithConfig(t, cfg, singleChainRuntimeSpec{
 		BuildWorld:      buildXLayerWorld,
+		SequencerCLKind: MixedL2CLOpNode,
 		ConfigureL1:     configureXLayerSystemConfig,
 		StartPrimary:    xlayerSequencerPrimary(producerOpts),
 		StartBatcher:    true,

@@ -1,12 +1,8 @@
 package conductor
 
 import (
-	"math/big"
 	"testing"
-	"time"
 
-	"github.com/ethereum-optimism/optimism/op-node/rollup"
-	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/stretchr/testify/require"
 )
 
@@ -106,7 +102,6 @@ func TestConfigCheck_HTTPBodyLimit(t *testing.T) {
 
 // newValidConfig creates a valid Config for testing
 func newValidConfig(t *testing.T) Config {
-	now := uint64(time.Now().Unix())
 	return Config{
 		ConsensusAddr:   "127.0.0.1",
 		ConsensusPort:   50050,
@@ -122,36 +117,6 @@ func newValidConfig(t *testing.T) Config {
 			UnsafeInterval: 3,
 			SafeInterval:   5,
 			MinPeerCount:   1,
-		},
-		RollupCfg: rollup.Config{
-			Genesis: rollup.Genesis{
-				L1: eth.BlockID{
-					Hash:   [32]byte{1},
-					Number: 100,
-				},
-				L2: eth.BlockID{
-					Hash:   [32]byte{2},
-					Number: 0,
-				},
-				L2Time: now,
-				SystemConfig: eth.SystemConfig{
-					BatcherAddr: [20]byte{1},
-					Overhead:    [32]byte{1},
-					Scalar:      [32]byte{1},
-					GasLimit:    30_000_000,
-				},
-			},
-			BlockTime:              2,
-			MaxSequencerDrift:      600,
-			SeqWindowSize:          3600,
-			ChannelTimeoutBedrock:  300,
-			L1ChainID:              big.NewInt(1),
-			L2ChainID:              big.NewInt(2),
-			RegolithTime:           &now,
-			CanyonTime:             &now,
-			BatchInboxAddress:      [20]byte{1, 2},
-			DepositContractAddress: [20]byte{2, 3},
-			L1SystemConfigAddress:  [20]byte{3, 4},
 		},
 	}
 }

@@ -10,12 +10,14 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	gethTypes "github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum-optimism/optimism/op-core/forks"
+	"github.com/ethereum-optimism/optimism/op-core/predeploys"
 	"github.com/ethereum-optimism/optimism/op-interop-filter/metrics"
+	"github.com/ethereum-optimism/optimism/op-service/clock"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 
 	messages "github.com/ethereum-optimism/optimism/op-core/interop/messages"
@@ -181,8 +183,10 @@ func buildIngester(t *testing.T, spec seedSpec, ethClient EthClient, m metrics.M
 	}
 
 	rollupCfg := testRollupConfig(spec.ChainID, 0, defaultGenesisTime)
+	rollupCfg.ActivateAtGenesis(forks.Lagoon)
 	return &LogsDBChainIngester{
 		log:              testlog.Logger(t, log.LevelError),
+		clock:            clock.SystemClock,
 		metrics:          m,
 		chainID:          eth.ChainIDFromUInt64(spec.ChainID),
 		ethClient:        ethClient,
@@ -256,7 +260,7 @@ func buildExecMsgLog(index uint, em seedExecMsg) *gethTypes.Log {
 		payloadHash = common.Hash{0xee, byte(index), byte(em.TargetBlock)}
 	}
 	return &gethTypes.Log{
-		Address: params.InteropCrossL2InboxAddress,
+		Address: predeploys.CrossL2InboxAddr,
 		Topics: []common.Hash{
 			messages.ExecutingMessageEventTopic,
 			payloadHash,
@@ -487,14 +491,15 @@ func (sb *seededBackend) requireAccepted(execChain eth.ChainID, execTs uint64, a
 // =============================================================================
 
 type capturingMetrics struct {
-	mu              sync.Mutex
-	rejections      map[string]int
-	reorgs          map[uint64]int
-	blockSealed     map[uint64]int64
-	logsAdded       map[uint64]int64
-	chainHead       map[uint64]uint64
-	failsafeGauge   bool
-	failsafeReasons map[string]bool
+	mu               sync.Mutex
+	rejections       map[string]int
+	reorgs           map[uint64]int
+	blockSealed      map[uint64]int64
+	logsAdded        map[uint64]int64
+	chainHead        map[uint64]uint64
+	failsafeGauge    bool
+	passthroughGauge bool
+	failsafeReasons  map[string]bool
 }
 
 func newCapturingMetrics() *capturingMetrics {
@@ -532,6 +537,10 @@ func (m *capturingMetrics) RecordFailsafeEnabled(enabled bool) {
 	m.locked(func() { m.failsafeGauge = enabled })
 }
 
+func (m *capturingMetrics) RecordPassthroughEnabled(enabled bool) {
+	m.locked(func() { m.passthroughGauge = enabled })
+}
+
 func (m *capturingMetrics) RecordFailsafeReason(reason string, active bool) {
 	m.locked(func() { m.failsafeReasons[reason] = active })
 }
@@ -541,6 +550,12 @@ func (m *capturingMetrics) failsafeMetric() bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.failsafeGauge
+}
+
+func (m *capturingMetrics) passthroughMetric() bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.passthroughGauge
 }
 
 // failsafeReasonActive returns the last value recorded for the given reason.

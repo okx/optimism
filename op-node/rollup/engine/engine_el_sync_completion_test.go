@@ -1,5 +1,6 @@
-// Tests for the safe/finalized head decision at EL-sync completion (insertUnsafePayload):
-// offset retraction, and preserving / trimming / clearing the safedb.
+// Tests for insertUnsafePayload in EL-sync mode: whether EL sync starts or is skipped, how an
+// INVALID payload is handled while syncing, and the safe/finalized head decision at completion
+// (offset retraction, preserving / trimming / clearing the safedb).
 package engine
 
 import (
@@ -251,6 +252,58 @@ func TestInsertUnsafePayload_ELSync_preservesSafeDB(t *testing.T) {
 	require.Equal(t, refA1.ID(), l2)
 }
 
+// Without SupportsPostFinalizationELSync, a non-genesis finalized head skips EL sync: the
+// controller goes straight to CL sync and drops the payload without touching the engine.
+func TestInsertUnsafePayload_ELSync_skipsWhenFinalized(t *testing.T) {
+	cfg, _, refA1, refA2, refA3, payload := buildELSyncTipChain(t)
+
+	mockEngine := &testutils.MockEngine{}
+	// No NewPayload or ForkchoiceUpdate expectation: the mock fails the test on either call.
+	mockEngine.ExpectL2BlockRefByLabel(eth.Finalized, refA1, nil)
+
+	ec := NewEngineController(context.Background(), mockEngine, testlog.Logger(t, 0), metrics.NoopMetrics, cfg,
+		&sync.Config{SyncMode: sync.ELSync}, &testutils.MockL1Source{}, discardEmitter{}, nil)
+	ec.SetUnsafeHead(refA2)
+
+	require.NoError(t, ec.InsertUnsafePayload(context.Background(), payload, refA3))
+	mockEngine.AssertExpectations(t)
+
+	require.Equal(t, syncStatusFinishedEL, ec.syncStatus)
+	require.Equal(t, refA2, ec.unsafeHead)
+}
+
+// TestInsertUnsafePayload_ELSync_invalidKeepsUnsafeHead covers an INVALID newPayload response
+// while EL sync is in progress. The unsafe head stays where earlier SYNCING responses put it: it
+// is not rewound to the EL's head, because a later invalid payload says nothing about the
+// payloads before it. No forkchoice update is sent, and the payload is reported invalid so the
+// unsafe payload queue drops it.
+func TestInsertUnsafePayload_ELSync_invalidKeepsUnsafeHead(t *testing.T) {
+	cfg, _, _, refA2, refA3, payload := buildELSyncTipChain(t)
+
+	mockEngine := &testutils.MockEngine{}
+	mockEngine.ExpectNewPayload(payload.ExecutionPayload, nil, &eth.PayloadStatusV1{Status: eth.ExecutionInvalid}, nil)
+	// No ForkchoiceUpdate expectation: the mock fails the test on that call.
+
+	var emitted []event.Event
+	emitter := event.EmitterFunc(func(_ context.Context, ev event.Event) { emitted = append(emitted, ev) })
+	ec := NewEngineController(context.Background(), mockEngine, testlog.Logger(t, 0), metrics.NoopMetrics, cfg,
+		&sync.Config{SyncMode: sync.ELSync}, &testutils.MockL1Source{}, emitter, nil)
+	// Earlier payloads got SYNCING, which started EL sync and moved the unsafe head ahead of the EL.
+	ec.syncStatus = syncStatusStartedEL
+	ec.SetUnsafeHead(refA2)
+
+	err := ec.InsertUnsafePayload(context.Background(), payload, refA3)
+	require.ErrorIs(t, err, derive.ErrTemporary)
+	mockEngine.AssertExpectations(t)
+
+	require.Equal(t, refA2, ec.unsafeHead)
+	require.Equal(t, syncStatusStartedEL, ec.syncStatus)
+	require.Len(t, emitted, 1)
+	invalid, ok := emitted[0].(PayloadInvalidEvent)
+	require.True(t, ok)
+	require.Same(t, payload, invalid.Envelope)
+}
+
 // TestInsertUnsafePayload_ELSync_resumesFromSafeDBBelowFinalized covers restoring a safedb
 // whose tip is older than the node's finalized head (e.g. a backup a few hours old). Rather
 // than wiping it, derivation resumes from the safedb tip: both safe and finalized are reset
@@ -372,5 +425,95 @@ func TestInsertUnsafePayload_ELSync_clearsInconsistentSafeDB(t *testing.T) {
 	// Cleared entirely (reset to a zero ref), then resumed from the offset head.
 	require.NotNil(t, deriver.resetTo, "safedb should have been reset")
 	require.Equal(t, eth.L2BlockRef{}, *deriver.resetTo)
+	require.Equal(t, refA1, ec.localSafeHead)
+}
+
+// recordingCrossUpdateHandler captures the last cross-safe notification.
+type recordingCrossUpdateHandler struct {
+	crossSafe eth.L2BlockRef
+	localSafe eth.L2BlockRef
+	calls     int
+}
+
+func (r *recordingCrossUpdateHandler) OnCrossSafeUpdate(_ context.Context, crossSafe, localSafe eth.L2BlockRef) {
+	r.crossSafe = crossSafe
+	r.localSafe = localSafe
+	r.calls++
+}
+
+// With a SuperAuthority the resume point is only local-safe, so the published safe label
+// and cross-safe value must be SafeL2Head. Here the verifier has published nothing yet.
+func TestInsertUnsafePayload_ELSync_boundsSafeLabelByVerifiedHead(t *testing.T) {
+	cfg, refA0, refA1, _, refA3, payload := buildELSyncTipChain(t)
+
+	mockEngine := &testutils.MockEngine{}
+	mockEngine.ExpectL2BlockRefByLabel(eth.Finalized, refA1, nil)
+	mockEngine.ExpectNewPayload(payload.ExecutionPayload, nil, &eth.PayloadStatusV1{Status: eth.ExecutionValid}, nil)
+	// The safedb tip is on the synced chain, so derivation resumes from it.
+	mockEngine.ExpectL2BlockRefByHash(refA3.Hash, refA3, nil)
+	// The safe label stays at the authority-bounded head (refA0), not the resume point (refA3).
+	mockEngine.ExpectForkchoiceUpdate(&eth.ForkchoiceState{
+		HeadBlockHash:      refA3.Hash,
+		SafeBlockHash:      refA0.Hash,
+		FinalizedBlockHash: refA0.Hash,
+	}, nil, &eth.ForkchoiceUpdatedResult{PayloadStatus: eth.PayloadStatusV1{Status: eth.ExecutionValid}}, nil)
+
+	sa := &mockSuperAuthority{
+		holdPreviousVerified:  true,
+		finalizedL2HeadSource: rollup.VerifierHeadPreActivation,
+	}
+	ec := NewEngineController(context.Background(), mockEngine, testlog.Logger(t, 0), metrics.NoopMetrics, cfg,
+		&sync.Config{SyncMode: sync.ELSync, SupportsPostFinalizationELSync: true},
+		&testutils.MockL1Source{}, discardEmitter{}, sa)
+	ec.SyncDeriver = &fakeSyncDeriver{tip: refA3.ID(), hasTip: true}
+	rec := &recordingCrossUpdateHandler{}
+	ec.SetCrossUpdateHandler(rec)
+	ec.SetFinalizedHead(refA0)
+	ec.SetLocalSafeHead(refA0)
+
+	require.NoError(t, ec.InsertUnsafePayload(context.Background(), payload, refA3))
+	mockEngine.AssertExpectations(t)
+
+	require.Equal(t, refA3, ec.localSafeHead, "derivation must still resume from the safedb tip")
+	require.Equal(t, 1, rec.calls)
+	require.Equal(t, refA0, rec.crossSafe, "cross-safe must be the verified head, not the resume point")
+	require.Equal(t, refA3, rec.localSafe)
+}
+
+// The safe label falls back to finalized, so it must be read after finalized moves back to
+// the resume point. Reading it first would publish a safe head above local-safe.
+func TestInsertUnsafePayload_ELSync_safeLabelUsesNewFinalizedHead(t *testing.T) {
+	cfg, _, refA1, refA2, refA3, payload := buildELSyncTipChain(t)
+
+	mockEngine := &testutils.MockEngine{}
+	mockEngine.ExpectL2BlockRefByLabel(eth.Finalized, refA1, nil)
+	mockEngine.ExpectNewPayload(payload.ExecutionPayload, nil, &eth.PayloadStatusV1{Status: eth.ExecutionValid}, nil)
+	mockEngine.ExpectL2BlockRefByHash(refA1.Hash, refA1, nil)
+	// Safe is refA1, the new finalized head. Reading before the set would give refA2.
+	mockEngine.ExpectForkchoiceUpdate(&eth.ForkchoiceState{
+		HeadBlockHash:      refA3.Hash,
+		SafeBlockHash:      refA1.Hash,
+		FinalizedBlockHash: refA1.Hash,
+	}, nil, &eth.ForkchoiceUpdatedResult{PayloadStatus: eth.PayloadStatusV1{Status: eth.ExecutionValid}}, nil)
+
+	sa := &mockSuperAuthority{
+		holdPreviousVerified:  true,
+		finalizedL2HeadSource: rollup.VerifierHeadPreActivation,
+	}
+	ec := NewEngineController(context.Background(), mockEngine, testlog.Logger(t, 0), metrics.NoopMetrics, cfg,
+		&sync.Config{SyncMode: sync.ELSync, SupportsPostFinalizationELSync: true},
+		&testutils.MockL1Source{}, discardEmitter{}, sa)
+	// The safedb tip (refA1) is below the node's finalized head (refA2), so finalized moves back.
+	ec.SyncDeriver = &fakeSyncDeriver{tip: refA1.ID(), hasTip: true}
+	rec := &recordingCrossUpdateHandler{}
+	ec.SetCrossUpdateHandler(rec)
+	ec.SetFinalizedHead(refA2)
+	ec.SetLocalSafeHead(refA2)
+
+	require.NoError(t, ec.InsertUnsafePayload(context.Background(), payload, refA3))
+	mockEngine.AssertExpectations(t)
+
+	require.Equal(t, refA1, ec.FinalizedHead())
+	require.Equal(t, refA1, rec.crossSafe, "cross-safe must not exceed local-safe")
 	require.Equal(t, refA1, ec.localSafeHead)
 }

@@ -12,14 +12,30 @@ import (
 )
 
 const (
-	PermissionlessArgsLength = 124
-	PermissionedArgsLength   = 164
-	ZKArgsLength             = 140
+	PermissionlessArgsLength    = 124
+	PermissionedArgsLength      = 164
+	SuperPermissionedArgsLength = 40
+	ZKArgsLength                = 140
 )
 
 var (
 	ErrInvalidGameArgs = errors.New("invalid game args")
 )
+
+// AnchorStateRegistry reads the registry address out of any packed game args layout
+// defined in LibGameArgs.sol.
+func AnchorStateRegistry(args []byte) (common.Address, error) {
+	switch len(args) {
+	case SuperPermissionedArgsLength:
+		return common.BytesToAddress(args[0:20]), nil
+	case PermissionlessArgsLength, PermissionedArgsLength:
+		return common.BytesToAddress(args[52:72]), nil
+	case ZKArgsLength:
+		return common.BytesToAddress(args[100:120]), nil
+	default:
+		return common.Address{}, fmt.Errorf("%w: invalid length (%v)", ErrInvalidGameArgs, len(args))
+	}
+}
 
 type GameArgs struct {
 	AbsolutePrestate    common.Hash
@@ -101,4 +117,21 @@ func Parse(args []byte) (GameArgs, error) {
 		output.Challenger = common.BytesToAddress(args[144:164])
 	}
 	return output, nil
+}
+
+// ParseZK decodes the packed ZK game args layout produced by Pack (and
+// LibGameArgs.sol's ZK_ARGS_LENGTH = 140 byte encoding).
+func ParseZK(args []byte) (ZKGameArgs, error) {
+	if len(args) != ZKArgsLength {
+		return ZKGameArgs{}, fmt.Errorf("%w: invalid length (%v)", ErrInvalidGameArgs, len(args))
+	}
+	return ZKGameArgs{
+		AbsolutePrestate:     common.BytesToHash(args[0:32]),
+		Verifier:             common.BytesToAddress(args[32:52]),
+		MaxChallengeDuration: binary.BigEndian.Uint64(args[52:60]),
+		MaxProveDuration:     binary.BigEndian.Uint64(args[60:68]),
+		ChallengerBond:       new(big.Int).SetBytes(args[68:100]),
+		AnchorStateRegistry:  common.BytesToAddress(args[100:120]),
+		Weth:                 common.BytesToAddress(args[120:140]),
+	}, nil
 }

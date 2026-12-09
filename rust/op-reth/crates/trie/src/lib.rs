@@ -28,7 +28,7 @@ pub mod initialize;
 pub use initialize::{InitializationJob, RethTrieStorageLayout};
 
 pub mod backfill;
-pub use backfill::{BackfillError, BackfillJob};
+pub use backfill::{BackfillError, BackfillJob, DEFAULT_BACKFILL_BATCH_SIZE};
 
 pub mod snapshot;
 pub use snapshot::{SnapshotError, SnapshotInitJob, SnapshotInitOutcome};
@@ -39,9 +39,7 @@ pub use in_memory::{
 };
 
 pub mod db;
-pub use db::{
-    MdbxAccountCursor, MdbxProofsStorage, MdbxProofsStorageV2, MdbxStorageCursor, MdbxTrieCursor,
-};
+pub use db::MdbxProofsStorage;
 
 #[cfg(feature = "metrics")]
 pub mod metrics;
@@ -60,7 +58,7 @@ pub mod proof;
 pub mod provider;
 
 pub mod engine;
-pub use engine::EngineHandle;
+pub use engine::{CanonicalInMemoryStateProvider, EngineHandle};
 
 pub mod cursor;
 #[cfg(not(feature = "metrics"))]

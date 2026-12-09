@@ -6,13 +6,13 @@
 ---
 
 Cannon *(cannon cannon cannon)* is an onchain MIPS instruction emulator.
-Cannon supports EVM-equivalent fault proofs by enabling Geth to run onchain,
+Cannon supports EVM-equivalent fault proofs by enabling the fault proof program to run onchain,
 one instruction at a time, as part of an interactive dispute game.
 
 * It's Go code
 * ...that runs an EVM
 * ...emulating a MIPS machine
-* ...running compiled Go code
+* ...running compiled Rust code
 * ...that runs an EVM
 
 For more information, see [Docs](./docs/README.md).
@@ -37,7 +37,7 @@ just cannon
 
 # Transform the MIPS kona client binary into the first VM state.
 # This outputs state.bin.gz (VM state) and meta.json (for debug symbols).
-./bin/cannon load-elf --type singlethreaded-2 --path=../rust/kona/prestate-artifacts-cannon/kona-client-elf
+./bin/cannon load-elf --type multithreaded64-5 --path=../rust/target/mips64-unknown-none/release-client-lto/kona-client
 
 # Run cannon emulator (with example inputs).
 # The kona host command is passed into cannon (after the --) and runs as a

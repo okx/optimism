@@ -8,11 +8,11 @@ import (
 	"testing"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum-optimism/optimism/op-core/genesis"
+	"github.com/ethereum-optimism/optimism/op-core/params"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 )
@@ -33,7 +33,7 @@ func writeArtifact(t *testing.T, dir, relPath, hexObject string) {
 // newXLayerTestL2 builds a minimal in-memory L2Network (no network) for injector/finalization tests.
 func newXLayerTestL2() *L2Network {
 	return &L2Network{
-		genesis: &core.Genesis{
+		genesis: &genesis.Genesis{
 			Config:     &params.ChainConfig{ChainID: big.NewInt(195)},
 			Difficulty: big.NewInt(0),
 			Alloc:      types.GenesisAlloc{},

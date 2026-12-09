@@ -124,7 +124,9 @@ library LibGameArgs {
         pure
         returns (SuperPermissionedGameArgs memory args_)
     {
-        if (_args.length != SUPER_PERMISSIONED_ARGS_LENGTH) revert InvalidGameArgsLength();
+        if (_args.length != SUPER_PERMISSIONED_ARGS_LENGTH) {
+            revert InvalidGameArgsLength();
+        }
         address asr;
         address proposer;
         assembly {
@@ -168,7 +170,7 @@ library LibGameArgs {
 
         assembly {
             // skip length prefix
-            let base := add(_args, 0x20)
+            let base := add(_args, 32)
             absolutePrestate := mload(base)
             verifier := shr(96, mload(add(base, 32)))
             maxChallengeDuration := shr(192, mload(add(base, 52)))

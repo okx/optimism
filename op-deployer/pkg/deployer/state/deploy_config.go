@@ -3,16 +3,17 @@ package state
 import (
 	"fmt"
 	"math/big"
+	"strings"
 
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard"
 
 	"github.com/ethereum-optimism/optimism/op-service/jsonutil"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 
 	"github.com/ethereum/go-ethereum/rpc"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/genesis"
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
@@ -21,8 +22,32 @@ import (
 
 var l2GenesisBlockBaseFeePerGas = hexutil.Big(*(big.NewInt(1000000000)))
 
-func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State, chainState *ChainState) (genesis.DeployConfig, error) {
-	upgradeSchedule := standard.DefaultHardforkSchedule()
+// PinnedOverrideKeys are DeployConfig JSON keys whose values are committed into
+// ChainState at anchor selection. Once pinned, deploy overrides **MUST NOT** replace them.
+// The genesis block, rollup config and prestate are all derived from the committed
+// pair and would silently diverge from it.
+var PinnedOverrideKeys = []string{"l1StartingBlockTag", "l2GenesisBlockTimestamp"}
+
+// FindPinnedOverrideKey returns the override key colliding with a pinned override
+// key, if any.
+func FindPinnedOverrideKey(overrides map[string]any) (string, bool) {
+	for key := range overrides {
+		for _, reserved := range PinnedOverrideKeys {
+			if strings.EqualFold(key, reserved) {
+				return key, true
+			}
+		}
+	}
+	return "", false
+}
+
+// CombineDeployConfig builds a chain's deploy config from its intent and state. upgradeSchedule
+// is the default upgrade schedule, applied before the intent's overrides, and must be non-nil;
+// op-deployer passes registry.DefaultHardforkSchedule(). It is a parameter rather than read here
+// because the default comes from the embedded superchain registry, which would make this package
+// unimportable by downstream Go modules. Callers outside op-deployer can build one with
+// genesis.UpgradeScheduleDeployConfig.ActivateForkAtGenesis.
+func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State, chainState *ChainState, upgradeSchedule *genesis.UpgradeScheduleDeployConfig) (genesis.DeployConfig, error) {
 	// UPSTREAM(optimism): honor the public ChainIntent field instead of always
 	// forcing the standard Canyon denominator. Keep 250 as the zero-value fallback
 	// for callers that rely on the historical default.
@@ -30,7 +55,6 @@ func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State,
 	if eip1559DenominatorCanyon == 0 {
 		eip1559DenominatorCanyon = 250
 	}
-
 	cfg := genesis.DeployConfig{
 		L1DependenciesConfig: genesis.L1DependenciesConfig{
 			L1StandardBridgeProxy:       chainState.L1StandardBridgeProxy,
@@ -86,7 +110,8 @@ func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State,
 				LiquidityControllerOwner:   chainIntent.GetLiquidityControllerOwner(),
 			},
 
-			// STOP! This struct sets the _default_ upgrade schedule for all chains.
+			// STOP! upgradeSchedule is the _default_ upgrade schedule for all chains,
+			// chosen by registry.DefaultHardforkSchedule in op-deployer.
 			// Any upgrades you enable here will be enabled for all new deployments.
 			// In-development hardforks should never be activated here. Instead, they
 			// should be specified as overrides.
@@ -117,11 +142,11 @@ func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State,
 		},
 		FaultProofDeployConfig: genesis.FaultProofDeployConfig{
 			UseFaultProofs:                  true,
-			FaultGameWithdrawalDelay:        604800,
+			FaultGameWithdrawalDelay:        standard.WithdrawalDelaySeconds,
 			PreimageOracleMinProposalSize:   126000,
 			PreimageOracleChallengePeriod:   86400,
-			ProofMaturityDelaySeconds:       604800,
-			DisputeGameFinalityDelaySeconds: 302400,
+			ProofMaturityDelaySeconds:       standard.ProofMaturityDelaySeconds,
+			DisputeGameFinalityDelaySeconds: standard.DisputeGameFinalityDelaySeconds,
 		},
 	}
 
@@ -133,6 +158,8 @@ func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State,
 		blockNumOrHash := rpc.BlockNumberOrHashWithHash(chainState.StartBlock.Hash, false)
 		cfg.L1StartingBlockTag = (*genesis.MarshalableRPCBlockNumberOrHash)(&blockNumOrHash)
 	}
+
+	cfg.L2GenesisBlockTimestamp = chainState.GenesisTime
 
 	if chainIntent.DangerousAltDAConfig.UseAltDA {
 		cfg.AltDADeployConfig = chainIntent.DangerousAltDAConfig
@@ -156,6 +183,15 @@ func CombineDeployConfig(intent *Intent, chainIntent *ChainIntent, state *State,
 		L2OutputOracleChallenger:         dummyAddr,
 	}
 	// End of dummy variables
+
+	if chainState.GenesisTime != nil {
+		if key, ok := FindPinnedOverrideKey(intent.GlobalDeployOverrides); ok {
+			return genesis.DeployConfig{}, fmt.Errorf("globalDeployOverrides key %q conflicts with the anchor commitment pinned in state, remove the override or clear the chain's state to re-pin", key)
+		}
+		if key, ok := FindPinnedOverrideKey(chainIntent.DeployOverrides); ok {
+			return genesis.DeployConfig{}, fmt.Errorf("deployOverrides key %q conflicts with the anchor commitment pinned in state, remove the override or clear the chain's state to re-pin", key)
+		}
+	}
 
 	// Apply overrides after setting the main values.
 	var err error

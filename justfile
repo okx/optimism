@@ -17,9 +17,10 @@ TEST_TIMEOUT := env('TEST_TIMEOUT', '10m')
 #   op-acceptance-tests             dedicated acceptance-test job (needs a running devnet)
 #   cannon                          dedicated cannon job (slow MIPS emulation tests)
 #   rust                            rust-e2e pipeline (needs prebuilt Rust binaries)
-#   op-deployer/pkg/deployer/forge  fails when forge is on PATH (ethereum-optimism/optimism#21200)
+#   op-e2e/actions                  dedicated go-actions-tests job (its own resource class
+#                                   and timeout; running them here too would run them twice)
 # See the list-test-packages recipe, which expands `go list ./...` minus these.
-EXCLUDED_TEST_PKGS := "op-acceptance-tests cannon rust op-deployer/pkg/deployer/forge"
+EXCLUDED_TEST_PKGS := "op-acceptance-tests cannon rust op-e2e/actions"
 
 # Fault-proof packages run in the default go-tests job and again in a dedicated
 # job with Cannon enabled, so they keep a separate list.
@@ -28,6 +29,11 @@ FRAUD_PROOF_TEST_PKGS := "./op-e2e/faultproofs/..."
 # Lists all available targets.
 help:
   @just --list
+
+# Install the repo's git hooks (core.hooksPath -> .githooks). Idempotent; run once per clone.
+install-git-hooks:
+  git config core.hooksPath .githooks
+  @echo "Installed git hooks: core.hooksPath -> .githooks"
 
 # Initializes/updates the superchain-registry submodule — the single canonical SR
 # commit pin. Scoped to ONLY this submodule (never a bare `git submodule update`).
@@ -49,15 +55,15 @@ update-superchain-registry-submodule ref="":
     git add superchain-registry
   fi
 
-# Builds op-core/superchain/superchain-configs.zip (gitignored) from the
+# Builds op-core/superchain/bundle/superchain-configs.zip (gitignored) from the
 # superchain-registry submodule. Lightweight; this is the recipe the Go build/test
 # targets depend on. Verify mode: skips work if the existing zip already matches the
 # committed .sha256, otherwise regenerates and asserts it still matches (failing on drift).
 [doc("Builds op-core/superchain/superchain-configs.zip from the superchain-registry submodule.")]
 build-superchain-go: update-superchain-registry-submodule
-  bash op-core/superchain/sync-superchain.sh
+  bash op-core/superchain/bundle/sync-superchain.sh
 
-# Regenerates op-core/superchain/superchain-configs.zip AND rewrites its committed
+# Regenerates op-core/superchain/bundle/superchain-configs.zip AND rewrites its committed
 # .sha256 from the submodule — build-superchain-go in refresh mode. Sibling of
 # sync-superchain-rust; both are run by sync-superchain when bumping the registry.
 [doc("Regenerates superchain-configs.zip AND its committed .sha256 from the submodule.")]
@@ -104,10 +110,6 @@ lint-go: build-customlint build-superchain-go
 # Lints Go code with specific linters and fixes reported issues.
 lint-go-fix: build-customlint build-superchain-go
   ./linter/bin/op-golangci-lint run ./... --fix
-
-# Checks that op-geth version in go.mod is valid.
-check-op-geth-version:
-  go run ./ops/scripts/check-op-geth-version
 
 # Builds Docker images for Go components using buildx.
 [script('bash')]
@@ -253,31 +255,28 @@ op-interop-filter:
 cannon:
   cd cannon && just cannon
 
-# Builds reproducible prestate for kona.
+# Builds the reproducible kona prestates (all variants).
 reproducible-prestate-kona:
   cd rust && just build-kona-reproducible-prestate
 
-# Builds the reproducible kona prestate and prints its hash.
+# Builds the reproducible kona prestates and prints their hashes.
 [script('bash')]
 reproducible-prestate:
   set -euo pipefail
   (cd rust && just build-kona-reproducible-prestate)
   (cd rust && just output-kona-prestate-hash)
 
-# Builds the cannon prestate.
+# Builds the kona prestates, natively when the MIPS64 cross-linker is installed and via Docker otherwise.
 cannon-prestates:
-  cd rust && just build-kona-prestates
+  cd rust && just build-kona-prestates-auto
 
-# Verifies the reproducibility of released cannon prestates against the
-# superchain-registry standard prestates. Each tagged release (op-program/v*
-# and kona-client/v*) is rebuilt from its own checked-out source, so historical
-# op-program prestates are still checked even though op-program is no longer in
-# the tree.
+# Rebuilds registered Kona SP1 releases and released Cannon prestates, then
+# compares both against one standard-prestates registry snapshot.
 [doc("Verifies that the prestate build is reproducible.")]
 verify-reproducibility:
   rm -rf ops/prestate-reproducibility/temp/states
   ./ops/prestate-reproducibility/build-prestates.sh
-  env GO111MODULE=on go run ./ops/prestate-reproducibility/prestates/verify/verify.go --input ops/prestate-reproducibility/temp/states/versions.json
+  env GO111MODULE=on go run ./ops/prestate-reproducibility/prestates/verify/verify.go --input ops/prestate-reproducibility/temp/states/versions.json --expected ops/prestate-reproducibility/temp/states/standard-prestates.toml
 
 # Cleans up unused dependencies in Go modules.
 # Bypasses the Go module proxy for freshly released versions.
@@ -387,26 +386,38 @@ _go-tests-ci-internal go_test_flags="": build-superchain-go
   export PARALLEL=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
   export OP_TESTLOG_FILE_LOGGER_OUTDIR=$(realpath ./tmp/testlogs)
   source ./ops/scripts/source-ci-archive-rpcs.sh
-  export NAT_INTEROP_LOADTEST_TARGET=10
-  export NAT_INTEROP_LOADTEST_TIMEOUT=30s
   ALL_PACKAGES="$(just list-test-packages | tr '\n' ' ')"
   if [ -n "${CIRCLE_NODE_TOTAL:-}" ] && [ "$CIRCLE_NODE_TOTAL" -gt 1 ]; then
       NODE_INDEX=${CIRCLE_NODE_INDEX:-0}
       NODE_TOTAL=${CIRCLE_NODE_TOTAL:-1}
-      PARALLEL_PACKAGES=$(echo "$ALL_PACKAGES" | tr ' ' '\n' | awk -v idx="$NODE_INDEX" -v total="$NODE_TOTAL" 'NR % total == idx' | tr '\n' ' ')
-      if [ -n "$PARALLEL_PACKAGES" ]; then
-          echo "Node $NODE_INDEX/$NODE_TOTAL running packages: $PARALLEL_PACKAGES"
-          ./ops/scripts/gotestsum-split.sh --format=standard-verbose \
-              --junitfile=./tmp/test-results/results-"$NODE_INDEX".xml \
-              --jsonfile=./tmp/testlogs/log-"$NODE_INDEX".json \
-              --rerun-fails=3 \
-              --rerun-fails-max-failures=50 \
-              --packages="$PARALLEL_PACKAGES" \
-              -- -p=4 -parallel="$PARALLEL" {{go_test_flags}} -timeout={{TEST_TIMEOUT}} -tags="ci"
-      else
-          echo "ERROR: Node $NODE_INDEX/$NODE_TOTAL has no packages to run! Perhaps parallelism is set too high? (package list has $(echo "$ALL_PACKAGES" | wc -w) packages)"
+      if [ -z "${ALL_PACKAGES// /}" ]; then
+          echo "ERROR: list-test-packages produced no packages" >&2
           exit 1
       fi
+      # Split by historical timing instead of round-robin: timing-balanced
+      # packing keyed on the JUnit classname (= Go import path) that gotestsum
+      # uploads via store_test_results. list-test-packages already emits one
+      # concrete import path per line; `circleci tests split` reads
+      # CIRCLE_NODE_TOTAL/INDEX itself and falls back to name-based splitting
+      # for packages with no timing data yet.
+      PARALLEL_PACKAGES=$(printf '%s\n' $ALL_PACKAGES \
+          | circleci tests split --split-by=timings --timings-type=classname \
+          | tr '\n' ' ')
+      # An empty share for one node is a legitimate timing-bucketing outcome;
+      # the packages run on the other nodes. Only an empty package list
+      # (checked above) means the job would silently test nothing.
+      if [ -z "${PARALLEL_PACKAGES// /}" ]; then
+          echo "No packages assigned to node $NODE_INDEX/$NODE_TOTAL, skipping."
+          exit 0
+      fi
+      echo "Node $NODE_INDEX/$NODE_TOTAL running packages: $PARALLEL_PACKAGES"
+      ./ops/scripts/gotestsum-split.sh --format=standard-verbose \
+          --junitfile=./tmp/test-results/results-"$NODE_INDEX".xml \
+          --jsonfile=./tmp/testlogs/log-"$NODE_INDEX".json \
+          --rerun-fails=3 \
+          --rerun-fails-max-failures=50 \
+          --packages="$PARALLEL_PACKAGES" \
+          -- -p=4 -parallel="$PARALLEL" {{go_test_flags}} -timeout={{TEST_TIMEOUT}} -tags="ci"
   else
       ./ops/scripts/gotestsum-split.sh --format=standard-verbose \
           --junitfile=./tmp/test-results/results.xml \
@@ -425,6 +436,27 @@ go-tests-short-ci:
 go-tests-ci:
   just _go-tests-ci-internal ""
 
+# Runs the op-e2e action tests against the out-of-process op-reth-test-engine
+# execution layer. Needs a prebuilt engine binary at
+# RUST_BINARY_PATH_OP_RETH_TEST_ENGINE; REQUIRE_RUST_ENGINE=1 makes an unset
+# path a hard error, so the job never builds the engine or uses a local build.
+[script('bash')]
+go-actions-tests-ci: build-superchain-go
+  set -euo pipefail
+  echo "Setting up test directories..."
+  mkdir -p ./tmp/test-results ./tmp/testlogs
+  echo "Running op-e2e action tests on op-reth-test-engine with gotestsum..."
+  export REQUIRE_RUST_ENGINE=1
+  export PARALLEL=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  export OP_TESTLOG_FILE_LOGGER_OUTDIR=$(realpath ./tmp/testlogs)
+  ./ops/scripts/gotestsum-split.sh --format=standard-verbose \
+      --junitfile=./tmp/test-results/results.xml \
+      --jsonfile=./tmp/testlogs/log.json \
+      --rerun-fails=3 \
+      --rerun-fails-max-failures=50 \
+      --packages="./op-e2e/actions/..." \
+      -- -p=4 -parallel="$PARALLEL" -timeout={{TEST_TIMEOUT}} -tags="ci"
+
 # Runs fraud proofs Go tests with gotestsum for CI.
 [script('bash')]
 go-tests-fraud-proofs-ci:
@@ -436,35 +468,48 @@ go-tests-fraud-proofs-ci:
   export OP_E2E_CANNON_ENABLED="true"
   export OP_E2E_USE_HTTP=true
   export ENABLE_ANVIL=true
-  export PARALLEL=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)
+  export PARALLEL=${FAULT_PROOF_TEST_PARALLEL:-$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || echo 4)}
   export OP_TESTLOG_FILE_LOGGER_OUTDIR=$(realpath ./tmp/testlogs)
   source ./ops/scripts/source-ci-archive-rpcs.sh
-  export NAT_INTEROP_LOADTEST_TARGET=10
-  export NAT_INTEROP_LOADTEST_TIMEOUT=30s
   ./ops/scripts/gotestsum-split.sh --format=standard-verbose \
       --junitfile=./tmp/test-results/results.xml \
       --jsonfile=./tmp/testlogs/log.json \
       --rerun-fails=3 \
       --rerun-fails-max-failures=50 \
       --packages="{{FRAUD_PROOF_TEST_PKGS}}" \
-      -- -parallel="$PARALLEL" -timeout={{TEST_TIMEOUT}}
+      -- -parallel="$PARALLEL" -timeout={{TEST_TIMEOUT}} ${FAULT_PROOF_TEST_ARGS:-}
 
 # Runs comprehensive Go tests (alias for go-tests).
 test: go-tests
 
-# Updates the Geth version used in the project.
-update-op-geth:
-  ./ops/scripts/update-op-geth.py
-
 # Build all Rust binaries (release) for sysgo tests.
 build-rust-release:
-  cd rust && cargo build --release --bin kona-node --bin kona-host --bin op-reth
-  cd rust/op-rbuilder && cargo build --release -p op-rbuilder --bin op-rbuilder
-  cd rust/rollup-boost && cargo build --release -p rollup-boost --bin rollup-boost
+  cd rust && cargo build --release -p kona-node --bin kona-node -p kona-host --bin kona-host -p op-reth --bin op-reth
 
 # Checks that locked NUT bundles have not been modified.
 check-nut-locks:
   go run ./ops/scripts/check-nut-locks
+
+# Checks that committed NUT pre-fork states regenerate without drift. Assumes required build artifacts,
+# including the op-reth-test-engine binary the generator runs the L2 chain on, are present.
+[script('bash')]
+_check-nut-prefork-states:
+  set -euo pipefail
+  shopt -s nullglob
+  for state in op-core/nuts/state/*_state.json; do
+    fork="$(basename "$state" _state.json)"
+    # The jovian seed is not regenerated. _nut-prefork-state-for also writes the multi-chain state.
+    if [ "$fork" = "jovian" ] || [[ "$fork" == *_multichain ]]; then
+      continue
+    fi
+    just _nut-prefork-state-for "$fork"
+  done
+  git diff --exit-code -- op-core/nuts/state/*_state.json
+
+# Checks that committed NUT pre-fork states regenerate without drift.
+check-nut-prefork-states: build-contracts build-superchain-go
+  just rust/build-op-reth-test-engine
+  just _check-nut-prefork-states
 
 # Snapshots current-upgrade-bundle.json as a fork's NUT bundle and updates the lock file.
 nut-snapshot-for fork:
@@ -474,10 +519,16 @@ nut-snapshot-for fork:
 nut-provenance-verify fork:
   go run ./ops/scripts/nut-provenance-verify {{fork}}
 
-# Generates op-core/nuts/state/<fork>_state.json (predecessor state + frozen <fork> bundle).
-nut-prefork-state-for fork:
-  OP_E2E_GEN_PREFORK_STATE={{fork}} go test -run TestGenerateForkState ./rust/kona/tests/proofs/
+# Generates op-core/nuts/state/<fork>_state.json (predecessor state + frozen <fork> bundle), and
+# <fork>_multichain_state.json from Lagoon onward.
+_nut-prefork-state-for fork:
+  OP_E2E_GEN_PREFORK_STATE={{fork}} go test -count=1 -run TestGenerateForkState ./rust/kona/tests/proofs/
 
+# Generates op-core/nuts/state/<fork>_state.json (predecessor state + frozen <fork> bundle), and
+# <fork>_multichain_state.json from Lagoon onward.
+nut-prefork-state-for fork: build-contracts build-superchain-go
+  just rust/build-op-reth-test-engine
+  just _nut-prefork-state-for {{fork}}
 
 # Checks that TODO comments have corresponding issues.
 todo-checker:
@@ -487,14 +538,25 @@ todo-checker:
 semgrep-test:
   semgrep scan --test --config .semgrep/rules/ .semgrep/tests/
 
-# Runs shellcheck.
-shellcheck:
-  find . -type f -name '*.sh' -not -path '*/node_modules/*' -not -path './packages/contracts-bedrock/lib/*' -not -path './packages/contracts-bedrock/kout*/*' -not -path './docs/public-docs/*' -exec sh -c 'echo "Checking $1"; shellcheck "$1"' _ {} \;
-  find . -type f -name '*.sh' -not -path '*/node_modules/*' -not -path './packages/contracts-bedrock/lib/*' -not -path './packages/contracts-bedrock/kout*/*' -not -path './docs/public-docs/*' -exec shfmt --diff {} \;
+# Lists the shell scripts that the lint recipes check.
+SHELL_SCRIPTS := "find . -type f -name '*.sh' -not -path '*/node_modules/*' -not -path './packages/contracts-bedrock/lib/*' -not -path './packages/contracts-bedrock/kout*/*' -not -path './docs/public-docs/*' -not -path './rust/*target*/*'"
+
+# Runs shellcheck and checks shell script formatting.
+shellcheck: shfmt-check
+  {{SHELL_SCRIPTS}} -print0 | xargs -0 shellcheck
+
+# Fails if any shell script is not formatted with shfmt.
+shfmt-check:
+  {{SHELL_SCRIPTS}} -print0 | xargs -0 shfmt --diff
 
 # Format shell scripts with shfmt.
 shfmt-fix:
-  find . -type f -name '*.sh' -not -path '*/node_modules/*' -not -path './packages/contracts-bedrock/lib/*' -not -path './packages/contracts-bedrock/kout*/*' -not -path './docs/public-docs/*' -exec shfmt --write {} \;
+  {{SHELL_SCRIPTS}} -exec shfmt --write {} \;
+
+# Serves a live preview of docs/public-docs at http://localhost:3000. Extra args go to `mint dev`.
+[positional-arguments]
+public-docs *args:
+  cd docs/public-docs && bun install --frozen-lockfile && bun run dev "$@"
 
 # Generates a table of contents for the README.md file.
 toc:
@@ -502,23 +564,6 @@ toc:
 
 latest-versions:
   ./ops/scripts/latest-versions.sh
-
-# Usage:
-#   just update-op-geth-ref 2f0528b
-#   just update-op-geth-ref v1.101602.4
-#   just update-op-geth-ref optimism
-[doc("Points the op-geth dependency at a hash, tag, or branch and re-tidies.")]
-[script('bash')]
-update-op-geth-ref ref:
-    set -euo pipefail
-    ref="{{ref}}"
-    if [ -z "$ref" ]; then echo "error: provide a hash/tag/branch"; exit 1; fi
-    tmpl=$(printf "\173\173.Version\175\175")
-    ver=$(go list -m -f "$tmpl" github.com/ethereum-optimism/op-geth@"$ref")
-    if [ -z "$ver" ]; then echo "error: couldn't resolve $ref"; exit 1; fi
-    go mod edit -replace=github.com/ethereum/go-ethereum=github.com/ethereum-optimism/op-geth@"$ver"
-    go mod tidy
-    echo "Updated op-geth to $ver"
 
 # Prints the latest stable semver tag for a component (excludes pre-releases).
 latest-tag component:
@@ -528,11 +573,106 @@ latest-tag component:
 latest-rc-tag component:
     @git tag -l '{{ component }}/v*' --sort=-v:refname | grep -E '^[^/]+/v[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$' | head -1
 
+# Prints the repository paths that ship in a component — the single source of
+# truth for "what belongs to <component>", defined next to the code it describes.
+# Release notes read it, and so does the proofs release tooling, so a component's
+# paths are never restated anywhere else.
+#
+# Output is one `<label><TAB><path>` pair per line. Consecutive lines sharing a
+# label form a group: a set of paths that ship as one unit — a bundled binary's
+# dependency closure, the shared infrastructure every Go component links
+# (`shared`), or another component's code this one links and whose changes reach
+# its operators (`linked`). `shared` and `linked` are not artifacts.
+# Consumers that section their output group by label, keeping a closure from
+# swamping the component's own changes; consumers that only need the path set
+# read the second column. Emitting both in one stream means a component's paths
+# and their grouping cannot disagree.
+#
+# A directory is written as a plain prefix ("cannon/"), not a glob, because the
+# two disagree: as a git pathspec, `cannon/**/*` skips files sitting directly in
+# cannon/ (README.md, Dockerfile.diff) since `**/` needs an intervening
+# directory. Consumers needing a glob append `**/*` themselves — release-notes
+# does, for git-cliff.
+#
+#   just release-paths op-challenger
+[script('bash')]
+release-paths component:
+    set -euo pipefail
+    # Shared Go infrastructure linked into every Go binary.
+    go_shared="shared=go.*,op-core/,op-service/"
+    # kona-host's local-path dependency closure per `cargo metadata`, excluding
+    # rust/kona/crates/node/ because kona-node is a separate binary. rust/Cargo.toml
+    # is included because a dependency bump reaches the binary; a bump touching only
+    # rust/Cargo.lock still appears under no path here.
+    kona_host="kona-host=rust/Cargo.toml,rust/kona/bin/host/,rust/kona/crates/proof/,rust/kona/crates/protocol/,rust/kona/crates/providers/,rust/kona/crates/utilities/,rust/alloy-op-evm/,rust/alloy-op-hardforks/,rust/op-alloy/,rust/op-revm/"
+    specs=()
+    case "{{ component }}" in
+        op-node|op-proposer|op-dispute-mon)
+            specs=("{{ component }}/" "$go_shared")
+            ;;
+        op-batcher)
+            # op-batcher builds channels with op-node's derivation code, against
+            # op-node's rollup config.
+            specs=("op-batcher/" "linked=op-node/rollup/derive/,op-node/params/,op-node/rollup/types.go,op-node/rollup/chain_spec.go,op-node/rollup/toggles.go" "$go_shared")
+            ;;
+        op-supernode)
+            # op-supernode runs op-node in-process.
+            specs=("op-supernode/" "linked=op-node/" "$go_shared")
+            ;;
+        op-challenger)
+            # The op-challenger image ships three binaries, so all three are
+            # release-relevant: op-challenger itself, the cannon VM, and kona-host
+            # built from the in-repo rust/ workspace. See the op-challenger-target
+            # stage in ops/docker/op-stack-go/Dockerfile. A kona-host-only fix has
+            # no op-challenger/ diff yet still changes what operators run.
+            # kona-client is not in the image — it ships as a prestate hash.
+            specs=("op-challenger/" "cannon/" "$kona_host" "$go_shared")
+            ;;
+        op-reth)
+            specs=("rust/{{ component }}/" "rust/Cargo.toml" "rust/op-alloy/" "rust/alloy-op-evm/" "rust/alloy-op-hardforks/")
+            ;;
+        kona-*|op-zk-proposer)
+            specs=("rust/kona/" "rust/Cargo.toml" "rust/op-alloy/" "rust/alloy-op-evm/" "rust/alloy-op-hardforks/" "rust/op-revm/")
+            ;;
+        op-deployer)
+            # op-deployer embeds the contract artifacts and runs the scripts in
+            # them, so a script change alters what op-deployer does. The scripts
+            # import a few test mocks. Contract source changes belong to the
+            # op-contracts release that the op-deployer note links to.
+            cb=packages/contracts-bedrock
+            specs=("op-deployer/" "op-chain-ops/" "contract-scripts=$cb/scripts/,$cb/test/mocks/" "$go_shared")
+            ;;
+        op-contracts)
+            specs=("packages/contracts-bedrock/")
+            ;;
+        *)
+            echo "error: component must be one of: op-node, op-batcher, op-proposer, op-challenger, op-dispute-mon, op-reth, op-deployer, op-contracts, op-supernode, kona-*, op-zk-proposer; is {{ component }}" >&2
+            exit 1
+            ;;
+    esac
+    # `label=a,b` is private to this recipe: it is expanded to labelled pairs
+    # here, so no consumer ever has to know the separators.
+    for spec in "${specs[@]}"; do
+        if [[ "$spec" == *=* ]]; then
+            label="${spec%%=*}"
+            group="${spec#*=}"
+        else
+            # A lone path is its own section; "cannon/" reads as cannon.
+            label="${spec%/}"
+            group="$spec"
+        fi
+        IFS=',' read -r -a group_paths <<< "$group"
+        for p in "${group_paths[@]}"; do
+            printf '%s\t%s\n' "$label" "$p"
+        done
+    done
+
 # Generates release notes between two tags using git-cliff.
 # <from> and <to> can be explicit tags (e.g. v1.16.5), or:
 #   'latest'    - resolves to the latest stable tag (vX.Y.Z)
 #   'latest-rc' - resolves to the latest RC tag (vX.Y.Z-rc.N)
-#   'develop'   - (only for <to>) uses the develop branch tip with --unreleased
+#   any other git ref - (only for <to>) e.g. develop, origin/develop or a commit:
+#               the range ends there, with --unreleased
 #
 # Set <mode> to 'offline' to skip GitHub API calls (faster, but no PR metadata).
 #
@@ -540,6 +680,7 @@ latest-rc-tag component:
 #   just release-notes op-node                          # latest stable -> latest RC (default)
 #   just release-notes op-node latest develop           # all unreleased changes since the latest stable release
 #   just release-notes op-node latest develop offline   # same, but without GitHub API calls
+#   just release-notes op-node latest origin/develop    # same, up to the fetched remote branch
 #   just release-notes op-node v1.16.5 v1.16.6          # explicit tags
 #
 # Requires GITHUB_TOKEN for git-cliff's GitHub integration (unless mode=offline):
@@ -562,57 +703,36 @@ release-notes component from='latest' to='latest-rc' mode='':
     }
     from_tag=$(resolve_tag "{{ from }}")
     if [ -z "$from_tag" ]; then echo "error: could not resolve from tag '{{ from }}' for {{ component }}"; exit 1; fi
+    # release-paths is the single source of truth for what ships in a component.
+    # Assigning first (rather than piping) so `set -e` aborts on an unknown one.
+    component_paths="$({{ just_executable() }} --justfile {{ justfile() }} release-paths "{{ component }}")"
     include_path_args=()
-    case "{{ component }}" in
-        op-node|op-batcher|op-proposer|op-challenger|op-supernode)
-            include_path_args=(
-                --include-path "{{ component }}/**/*"
-                --include-path "go.*"
-                --include-path "op-core/**/*"
-                --include-path "op-service/**/*"
-            )
-            ;;
-        op-reth)
-            include_path_args=(
-                --include-path "rust/{{ component }}/**/*"
-                --include-path "rust/Cargo.toml"
-                --include-path "rust/op-alloy/**/*"
-                --include-path "rust/alloy-op*/**/*"
-            )
-            ;;
-        kona-*)
-            include_path_args=(
-                --include-path "rust/kona/**/*"
-                --include-path "rust/Cargo.toml"
-                --include-path "rust/op-alloy/**/*"
-                --include-path "rust/alloy-op*/**/*"
-            )
-            ;;
-        op-deployer)
-            include_path_args=(
-                --include-path "op-deployer/**/*"
-            )
-            ;;
-        op-contracts)
-            include_path_args=(
-                --include-path "packages/contracts-bedrock/**/*"
-            )
+    # Second column only — the label just names a section, which notes don't use.
+    # Not `path`: this recipe is zsh, where $path is tied to $PATH and reading
+    # into it empties PATH, so every later command silently vanishes.
+    while IFS=$'\t' read -r _label include_path; do
+        [ -z "$include_path" ] && continue
+        # release-paths yields directories as prefixes; git-cliff wants globs.
+        case "$include_path" in */) include_path="${include_path}**/*" ;; esac
+        include_path_args+=(--include-path "$include_path")
+    done <<< "$component_paths"
+    tag_args=()
+    case "{{ to }}" in
+        latest|latest-rc|v[0-9]*)
+            to_tag=$(resolve_tag "{{ to }}")
+            if [ -z "$to_tag" ]; then echo "error: could not resolve to tag '{{ to }}' for {{ component }}"; exit 1; fi
+            tag_args=(--tag "$to_tag")
+            range_end="$to_tag"
             ;;
         *)
-            echo "error: component must be one of: op-node, op-batcher, op-proposer, op-challenger, op-reth, op-deployer, op-contracts, op-supernode, kona-*; is {{ component }}"
-            exit 1
+            if ! git rev-parse --verify --quiet "{{ to }}^{commit}" >/dev/null; then
+                echo "error: '{{ to }}' is neither 'latest', 'latest-rc', a version nor a git ref"
+                exit 1
+            fi
+            tag_args=(--unreleased)
+            range_end="{{ to }}"
             ;;
     esac
-    tag_args=()
-    if [ "{{ to }}" = "develop" ]; then
-        tag_args=(--unreleased)
-        range_end="develop"
-    else
-        to_tag=$(resolve_tag "{{ to }}")
-        if [ -z "$to_tag" ]; then echo "error: could not resolve to tag '{{ to }}' for {{ component }}"; exit 1; fi
-        tag_args=(--tag "$to_tag")
-        range_end="$to_tag"
-    fi
     echo "Generating release notes for ${from_tag}..${range_end}"
     offline_args=()
     if [ "{{ mode }}" = "offline" ]; then

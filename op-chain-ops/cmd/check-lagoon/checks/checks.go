@@ -10,12 +10,12 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/interopbridge"
 	"github.com/ethereum-optimism/optimism/op-core/predeploys"
 	"github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum-optimism/optimism/op-service/txintent"
 	"github.com/ethereum-optimism/optimism/op-service/txplan"
@@ -254,13 +254,10 @@ func randomRecipient() common.Address {
 }
 
 // interopTxRejected reports whether err is a known interop-transaction rejection
-// from op-geth, op-reth, or the interop filter.
+// from op-reth or the interop filter.
 func interopTxRejected(err error) bool {
 	msg := err.Error()
 	switch {
-	// op-geth: generic filter rejection wrapping all causes
-	case strings.Contains(msg, "transaction filtered out"):
-		return true
 	// op-interop-filter: malformed or unrecognized access list entry
 	case strings.Contains(msg, "failed to parse access entry"):
 		return true

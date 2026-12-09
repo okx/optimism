@@ -1,23 +1,24 @@
 //! Optimism payload builder implementation.
 use crate::{
-    OpAttributes, OpPayloadBuilderAttributes, OpPayloadPrimitives, config::OpBuilderConfig,
-    error::OpPayloadBuilderError, payload::OpBuiltPayload,
+    OpPayloadAttributes, OpPayloadBuilderAttributes, config::OpBuilderConfig,
+    error::OpPayloadBuilderError, payload::OpBuiltPayload, sdm_metrics,
 };
 use alloy_consensus::{BlockHeader, Sealable, Transaction, Typed2718, transaction::Recovered};
 use alloy_eips::eip2718::Encodable2718;
 use alloy_evm::Evm as AlloyEvm;
-use alloy_primitives::{Address, B256, Sealed, U256};
+use alloy_op_evm::block::is_invalid_payload_error;
+use alloy_primitives::{Address, Sealed, U256};
 use alloy_rpc_types_debug::ExecutionWitness;
 use alloy_rpc_types_engine::PayloadId;
 use op_alloy_consensus::{
-    ParsedPostExecPayload, SDMGasEntry, TxPostExec, build_post_exec_tx,
-    parse_post_exec_payload_from_transactions,
+    ParsedPostExecPayload, PostExecPayloadValidationError, SDMGasEntry, TxPostExec,
+    build_post_exec_tx, parse_post_exec_payload_from_transactions, total_gas_refund,
 };
 use op_revm::{L1BlockInfo, constants::L1_BLOCK_CONTRACT};
 use reth_basic_payload_builder::*;
-use reth_chainspec::{ChainSpecProvider, EthChainSpec};
+use reth_chainspec::ChainSpecProvider;
 use reth_evm::{
-    ConfigureEvm, Database,
+    Database,
     execute::{
         BlockBuilder, BlockBuilderOutcome, BlockExecutionError, BlockExecutor, BlockValidationError,
     },
@@ -27,11 +28,15 @@ use reth_metrics::{
     Metrics,
     metrics::{self, Counter, Gauge},
 };
+use reth_optimism_chainspec::OpChainSpec;
 use reth_optimism_evm::{
-    ConfigurePostExecEvm, PostExecExecutorExt, PostExecMode, PreRefundGasUsed,
+    ConfigurePostExecEvm, OpNextBlockEnvAttributes, PostExecExecutorExt, PostExecMode,
+    PreRefundGasUsed, RevertToCheckpointError,
 };
 use reth_optimism_forks::OpHardforks;
-use reth_optimism_primitives::{L2_TO_L1_MESSAGE_PASSER_ADDRESS, OpTransaction};
+use reth_optimism_primitives::{
+    L2_TO_L1_MESSAGE_PASSER_ADDRESS, OpPrimitives, OpTransaction, OpTransactionSigned,
+};
 use reth_optimism_txpool::{
     OpPooledTx,
     estimated_da_size::DataAvailabilitySized,
@@ -40,18 +45,16 @@ use reth_optimism_txpool::{
 use reth_payload_builder_primitives::PayloadBuilderError;
 use reth_payload_primitives::{BuildNextEnv, BuiltPayloadExecutedBlock};
 use reth_payload_util::{BestPayloadTransactions, NoopPayloadTransactions, PayloadTransactions};
-use reth_primitives_traits::{
-    HeaderTy, NodePrimitives, SealedHeader, SealedHeaderFor, SignedTransaction, TxTy,
+use reth_primitives_traits::{SealedHeader, SignedTransaction};
+use reth_revm::{database::StateProviderDatabase, db::State, witness::ExecutionWitnessRecord};
+use reth_storage_api::{
+    HeaderProvider, StateProvider, StateProviderFactory, errors::ProviderError,
 };
-use reth_revm::{
-    cancelled::CancelOnDrop, database::StateProviderDatabase, db::State,
-    witness::ExecutionWitnessRecord,
-};
-use reth_storage_api::{StateProvider, StateProviderFactory, errors::ProviderError};
+use reth_tasks::CancelOnDrop;
 use reth_transaction_pool::{BestTransactionsAttributes, PoolTransaction, TransactionPool};
-use revm::context::{Block, BlockEnv};
-use std::{marker::PhantomData, sync::Arc};
-use tracing::{debug, trace, warn};
+use revm::context::Block;
+use std::sync::Arc;
+use tracing::{debug, error, trace, warn};
 
 /// SDM/PostExec payload-builder metrics.
 #[derive(Metrics, Clone)]
@@ -68,10 +71,6 @@ impl OpPayloadBuilderMetrics {
         self.sdm_refund_gas_total.increment(gas_refund);
         self.sdm_refund_gas_per_block.set(gas_refund as f64);
     }
-}
-
-fn sdm_refund_gas(entries: &[SDMGasEntry]) -> u64 {
-    entries.iter().map(|entry| entry.gas_refund).sum()
 }
 
 fn build_post_exec_recovered_tx<Tx>(block_number: u64, entries: Vec<SDMGasEntry>) -> Recovered<Tx>
@@ -117,14 +116,8 @@ where
 }
 
 /// Optimism's payload builder
-#[derive(Debug)]
-pub struct OpPayloadBuilder<
-    Pool,
-    Client,
-    Evm,
-    Txs = (),
-    Attrs = OpPayloadBuilderAttributes<TxTy<<Evm as ConfigureEvm>::Primitives>>,
-> {
+#[derive(Debug, Clone)]
+pub struct OpPayloadBuilder<Pool, Client, Evm> {
     /// The rollup's compute pending block configuration option.
     pub compute_pending_block: bool,
     /// The type responsible for creating the evm.
@@ -135,34 +128,9 @@ pub struct OpPayloadBuilder<
     pub client: Client,
     /// Settings for the builder, e.g. DA settings.
     pub config: OpBuilderConfig,
-    /// The type responsible for yielding the best transactions for the payload if mempool
-    /// transactions are allowed.
-    pub best_transactions: Txs,
-    /// Marker for the payload attributes type.
-    _pd: PhantomData<Attrs>,
 }
 
-impl<Pool, Client, Evm, Txs, Attrs> Clone for OpPayloadBuilder<Pool, Client, Evm, Txs, Attrs>
-where
-    Pool: Clone,
-    Client: Clone,
-    Evm: ConfigureEvm,
-    Txs: Clone,
-{
-    fn clone(&self) -> Self {
-        Self {
-            evm_config: self.evm_config.clone(),
-            pool: self.pool.clone(),
-            client: self.client.clone(),
-            config: self.config.clone(),
-            best_transactions: self.best_transactions.clone(),
-            compute_pending_block: self.compute_pending_block,
-            _pd: PhantomData,
-        }
-    }
-}
-
-impl<Pool, Client, Evm, Attrs> OpPayloadBuilder<Pool, Client, Evm, (), Attrs> {
+impl<Pool, Client, Evm> OpPayloadBuilder<Pool, Client, Evm> {
     /// `OpPayloadBuilder` constructor.
     ///
     /// Configures the builder with the default settings.
@@ -177,41 +145,13 @@ impl<Pool, Client, Evm, Attrs> OpPayloadBuilder<Pool, Client, Evm, (), Attrs> {
         evm_config: Evm,
         config: OpBuilderConfig,
     ) -> Self {
-        Self {
-            pool,
-            client,
-            compute_pending_block: true,
-            evm_config,
-            config,
-            best_transactions: (),
-            _pd: PhantomData,
-        }
+        Self { pool, client, compute_pending_block: true, evm_config, config }
     }
-}
 
-impl<Pool, Client, Evm, Txs, Attrs> OpPayloadBuilder<Pool, Client, Evm, Txs, Attrs> {
     /// Sets the rollup's compute pending block configuration option.
     pub const fn set_compute_pending_block(mut self, compute_pending_block: bool) -> Self {
         self.compute_pending_block = compute_pending_block;
         self
-    }
-
-    /// Configures the type responsible for yielding the transactions that should be included in the
-    /// payload.
-    pub fn with_transactions<T>(
-        self,
-        best_transactions: T,
-    ) -> OpPayloadBuilder<Pool, Client, Evm, T, Attrs> {
-        let Self { pool, client, compute_pending_block, evm_config, config, .. } = self;
-        OpPayloadBuilder {
-            pool,
-            client,
-            compute_pending_block,
-            evm_config,
-            best_transactions,
-            config,
-            _pd: PhantomData,
-        }
     }
 
     /// Enables the rollup's compute pending block configuration option.
@@ -225,17 +165,12 @@ impl<Pool, Client, Evm, Txs, Attrs> OpPayloadBuilder<Pool, Client, Evm, Txs, Att
     }
 }
 
-impl<Pool, Client, Evm, N, T, Attrs> OpPayloadBuilder<Pool, Client, Evm, T, Attrs>
+impl<Pool, Client, Evm> OpPayloadBuilder<Pool, Client, Evm>
 where
-    Pool: TransactionPool<Transaction: OpPooledTx<Consensus = N::SignedTx>>,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: OpHardforks>,
-    N: OpPayloadPrimitives,
-    N::SignedTx: From<Sealed<TxPostExec>>,
-    Evm: ConfigurePostExecEvm<
-            Primitives = N,
-            NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, Client::ChainSpec>,
-        >,
-    Attrs: OpAttributes<Transaction = TxTy<Evm::Primitives>>,
+    Pool: TransactionPool<Transaction: OpPooledTx<Consensus = OpTransactionSigned>>,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = OpChainSpec>,
+    Evm:
+        ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>,
 {
     /// Constructs an Optimism payload from the transactions sent via the
     /// Payload attributes by the sequencer. If the `no_tx_pool` argument is passed in
@@ -247,12 +182,13 @@ where
     /// a result indicating success with the payload or an error in case of failure.
     fn build_payload<'a, Txs>(
         &self,
-        args: BuildArguments<Attrs, OpBuiltPayload<N>>,
+        args: BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>,
         best: impl FnOnce(BestTransactionsAttributes) -> Txs + Send + Sync + 'a,
-    ) -> Result<BuildOutcome<OpBuiltPayload<N>>, PayloadBuilderError>
+    ) -> Result<BuildOutcome<OpBuiltPayload>, PayloadBuilderError>
     where
-        Txs:
-            PayloadTransactions<Transaction: PoolTransaction<Consensus = N::SignedTx> + OpPooledTx>,
+        Txs: PayloadTransactions<
+            Transaction: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx,
+        >,
     {
         let BuildArguments { mut cached_reads, config, cancel, best_payload, .. } = args;
 
@@ -268,9 +204,9 @@ where
         let builder = OpBuilder::new(best);
 
         let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
-        let state = StateProviderDatabase::new(&state_provider);
+        let state = StateProviderDatabase::new((&state_provider).into_evm_state_provider());
 
-        if ctx.attributes().no_tx_pool() {
+        if ctx.attributes().no_tx_pool {
             builder.build(state, &state_provider, ctx)
         } else {
             // sequencer mode we can reuse cachedreads from previous runs
@@ -282,11 +218,15 @@ where
     /// Computes the witness for the payload.
     pub fn payload_witness(
         &self,
-        parent: SealedHeader<N::BlockHeader>,
-        attributes: Attrs::RpcPayloadAttributes,
-    ) -> Result<ExecutionWitness, PayloadBuilderError> {
-        let attributes = Attrs::try_new(parent.hash(), attributes, 3)?;
-        let payload_id = attributes.payload_id();
+        parent: SealedHeader,
+        attributes: OpPayloadAttributes,
+    ) -> Result<ExecutionWitness, PayloadBuilderError>
+    where
+        Client: HeaderProvider<Header: alloy_rlp::Encodable>,
+    {
+        let attributes = OpPayloadBuilderAttributes::try_new(parent.hash(), attributes, 3)
+            .map_err(PayloadBuilderError::other)?;
+        let payload_id = attributes.id;
 
         let config = PayloadConfig {
             parent_header: Arc::new(parent),
@@ -306,7 +246,7 @@ where
         let state_provider = self.client.state_by_block_hash(ctx.parent().hash())?;
 
         let builder = OpBuilder::new(|_| NoopPayloadTransactions::<Pool::Transaction>::default());
-        builder.witness(state_provider, &ctx)
+        builder.witness(state_provider, &self.client, &ctx)
     }
 }
 
@@ -314,34 +254,24 @@ where
 ///
 /// This impl uses [`crate::payload::OpPayloadAttrs`] (the RPC payload attributes wrapper) as the
 /// `Attributes` type, converting to [`OpPayloadBuilderAttributes`] internally for building.
-impl<Pool, Client, Evm, N, Txs> PayloadBuilder
-    for OpPayloadBuilder<Pool, Client, Evm, Txs, OpPayloadBuilderAttributes<N::SignedTx>>
+impl<Pool, Client, Evm> PayloadBuilder for OpPayloadBuilder<Pool, Client, Evm>
 where
-    N: OpPayloadPrimitives,
-    N::SignedTx: From<Sealed<TxPostExec>>,
-    Client: StateProviderFactory + ChainSpecProvider<ChainSpec: OpHardforks> + Clone,
-    Pool: TransactionPool<Transaction: OpPooledTx<Consensus = N::SignedTx>>,
-    Evm: ConfigurePostExecEvm<
-            Primitives = N,
-            NextBlockEnvCtx: BuildNextEnv<
-                OpPayloadBuilderAttributes<N::SignedTx>,
-                N::BlockHeader,
-                Client::ChainSpec,
-            >,
-        >,
-    Txs: OpPayloadTransactions<Pool::Transaction>,
+    Client: StateProviderFactory + ChainSpecProvider<ChainSpec = OpChainSpec> + Clone,
+    Pool: TransactionPool<Transaction: OpPooledTx<Consensus = OpTransactionSigned>>,
+    Evm:
+        ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>,
 {
     type Attributes = crate::payload::OpPayloadAttrs;
-    type BuiltPayload = OpBuiltPayload<N>;
+    type BuiltPayload = OpBuiltPayload;
 
     fn try_build(
         &self,
         args: BuildArguments<Self::Attributes, Self::BuiltPayload>,
     ) -> Result<BuildOutcome<Self::BuiltPayload>, PayloadBuilderError> {
         let pool = self.pool.clone();
-        let converted_args = convert_build_args::<N>(args)?;
+        let converted_args = convert_build_args(args)?;
         self.build_payload(converted_args, |attrs| {
-            self.best_transactions.best_transactions(pool, attrs)
+            BestPayloadTransactions::new(pool.best_transactions_with_attributes(attrs))
         })
     }
 
@@ -358,17 +288,17 @@ where
     // system txs, hence on_missing_payload we return [MissingPayloadBehaviour::AwaitInProgress].
     fn build_empty_payload(
         &self,
-        config: PayloadConfig<Self::Attributes, N::BlockHeader>,
+        config: PayloadConfig<Self::Attributes>,
     ) -> Result<Self::BuiltPayload, PayloadBuilderError> {
         let args = BuildArguments {
             config,
             cached_reads: Default::default(),
             execution_cache: None,
-            trie_handle: None,
+            state_root_handle: None,
             cancel: Default::default(),
             best_payload: None,
         };
-        let converted_args = convert_build_args::<N>(args)?;
+        let converted_args = convert_build_args(args)?;
         self.build_payload(converted_args, |_| {
             NoopPayloadTransactions::<Pool::Transaction>::default()
         })?
@@ -379,14 +309,20 @@ where
 
 /// Converts `BuildArguments` from [`OpPayloadAttrs`](crate::payload::OpPayloadAttrs) to
 /// [`OpPayloadBuilderAttributes`], decoding the RPC transaction bytes into typed transactions.
-fn convert_build_args<N: OpPayloadPrimitives>(
-    args: BuildArguments<crate::payload::OpPayloadAttrs, OpBuiltPayload<N>>,
-) -> Result<
-    BuildArguments<OpPayloadBuilderAttributes<N::SignedTx>, OpBuiltPayload<N>>,
-    PayloadBuilderError,
-> {
-    let BuildArguments { config, cached_reads, execution_cache, trie_handle, cancel, best_payload } =
-        args;
+///
+/// Counts a rejected post-exec transaction once per call, so a job that converts the same
+/// attributes more than once counts each conversion.
+fn convert_build_args(
+    args: BuildArguments<crate::payload::OpPayloadAttrs, OpBuiltPayload>,
+) -> Result<BuildArguments<OpPayloadBuilderAttributes, OpBuiltPayload>, PayloadBuilderError> {
+    let BuildArguments {
+        config,
+        cached_reads,
+        execution_cache,
+        state_root_handle,
+        cancel,
+        best_payload,
+    } = args;
     let parent_hash = config.parent_header.hash();
     let payload_id = config.payload_id;
     let builder_attrs =
@@ -401,7 +337,7 @@ fn convert_build_args<N: OpPayloadPrimitives>(
         },
         cached_reads,
         execution_cache,
-        trie_handle,
+        state_root_handle,
         cancel,
         best_payload,
     })
@@ -438,23 +374,20 @@ impl<'a, Txs> OpBuilder<'a, Txs> {
 
 impl<Txs> OpBuilder<'_, Txs> {
     /// Builds the payload on top of the state.
-    pub fn build<Evm, ChainSpec, N, Attrs>(
+    pub fn build<Evm>(
         self,
         db: impl Database<Error = ProviderError>,
         state_provider: impl StateProvider,
-        ctx: OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>,
-    ) -> Result<BuildOutcomeKind<OpBuiltPayload<N>>, PayloadBuilderError>
+        ctx: OpPayloadBuilderCtx<Evm>,
+    ) -> Result<BuildOutcomeKind<OpBuiltPayload>, PayloadBuilderError>
     where
         Evm: ConfigurePostExecEvm<
-                Primitives = N,
-                NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        ChainSpec: EthChainSpec + OpHardforks,
-        N: OpPayloadPrimitives,
-        N::SignedTx: From<Sealed<TxPostExec>>,
-        Txs:
-            PayloadTransactions<Transaction: PoolTransaction<Consensus = N::SignedTx> + OpPooledTx>,
-        Attrs: OpAttributes<Transaction = N::SignedTx>,
+        Txs: PayloadTransactions<
+            Transaction: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx,
+        >,
     {
         let Self { best } = self;
         debug!(target: "payload_builder", id=%ctx.payload_id(), parent_header = ?ctx.parent().hash(), parent_number = ctx.parent().number(), "building new payload");
@@ -466,26 +399,37 @@ impl<Txs> OpBuilder<'_, Txs> {
         // scalar.
         db.load_cache_account(L1_BLOCK_CONTRACT).map_err(BlockExecutionError::other)?;
 
-        // Snapshot the runtime-mutable mode so EVM setup and `0x7D` appending agree.
+        // Snapshot the post-exec mode once for the whole build. The opt-in flag behind
+        // `sdm_production_enabled` is mutable at runtime (admin RPC); reading it again when
+        // deciding whether to append the `0x7D` below could disagree with the mode the EVM
+        // was built in, yielding a block whose refunded state has no matching post-exec tx
+        // (or vice versa).
         let post_exec_mode = ctx.post_exec_mode()?;
         let produce_post_exec = matches!(post_exec_mode, PostExecMode::Produce);
 
         let mut builder = ctx.block_builder_with_mode(&mut db, post_exec_mode)?;
 
         // 1. apply pre-execution changes
-        builder.apply_pre_execution_changes().map_err(|err| {
+        // Propagated as an execution error, so that `is_invalid_derived_payload_error` classifies
+        // an invalid `0x7D`, which is rejected here, as invalid attributes.
+        builder.apply_pre_execution_changes().inspect_err(|err| {
             warn!(target: "payload_builder", %err, "failed to apply pre-execution changes");
-            PayloadBuilderError::Internal(err.into())
         })?;
 
         // 2. execute sequencer transactions
         let mut info = ctx.execute_sequencer_transactions(&mut builder, None)?;
 
         // 3. if mem pool transactions are requested we execute them
-        if !ctx.attributes().no_tx_pool() {
+        if !ctx.attributes().no_tx_pool {
             let best_txs = best(ctx.best_transaction_attributes(builder.evm_mut().block()));
             if ctx
-                .execute_best_transactions(&mut info, &mut builder, best_txs, None, None)?
+                .execute_best_transactions(
+                    &mut info,
+                    &mut builder,
+                    RethPayloadTransactions(best_txs),
+                    None,
+                    None,
+                )?
                 .is_some()
             {
                 return Ok(BuildOutcomeKind::Cancelled);
@@ -498,13 +442,18 @@ impl<Txs> OpBuilder<'_, Txs> {
             }
         }
 
-        // Only `Produce` appends `0x7D`; derived blocks verify any embedded tx instead.
+        // Only `Produce` mode appends a post-exec tx, and only locally-sequenced blocks reach it; a
+        // derived block (force_empty) is `Verify`/`Disabled` and already carries its own `0x7D`, so
+        // appending would duplicate it. See `post_exec_mode`.
         let sdm_refund_gas = if produce_post_exec {
             let block_number = builder.evm_mut().block().number().saturating_to();
             let entries = builder.executor_mut().take_post_exec_entries();
-            let refund_gas = self::sdm_refund_gas(&entries);
+            let refund_gas = total_gas_refund(&entries);
             try_include_post_exec_tx(block_number, entries, |tx| {
-                builder.execute_transaction(tx).map(|g| g.tx_gas_used())
+                builder
+                    .execute_transaction(tx)
+                    .inspect_err(|err| ctx.disable_sdm_on_refund_policy_failure(err))
+                    .map(|g| g.tx_gas_used())
             })?;
             refund_gas
         } else {
@@ -522,20 +471,20 @@ impl<Txs> OpBuilder<'_, Txs> {
         OpPayloadBuilderMetrics::default().record_sdm_refund_gas(sdm_refund_gas);
 
         let sealed_block = Arc::new(block.sealed_block().clone());
-        debug!(target: "payload_builder", id=%ctx.attributes().payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
+        debug!(target: "payload_builder", id=%ctx.payload_id(), sealed_block_header = ?sealed_block.header(), "sealed built block");
 
         let execution_outcome =
             BlockExecutionOutput { state: db.take_bundle(), result: execution_result };
 
         // create the executed block data
-        let executed: BuiltPayloadExecutedBlock<N> = BuiltPayloadExecutedBlock {
+        let executed = BuiltPayloadExecutedBlock {
             recovered_block: Arc::new(block),
             execution_output: Arc::new(execution_outcome),
             hashed_state: Arc::new(hashed_state),
             trie_updates: Arc::new(trie_updates),
         };
 
-        let no_tx_pool = ctx.attributes().no_tx_pool();
+        let no_tx_pool = ctx.attributes().no_tx_pool;
 
         let payload =
             OpBuiltPayload::new(ctx.payload_id(), sealed_block, info.total_fees, Some(executed));
@@ -551,82 +500,159 @@ impl<Txs> OpBuilder<'_, Txs> {
     }
 
     /// Builds the payload and returns its [`ExecutionWitness`] based on the state after execution.
-    pub fn witness<Evm, ChainSpec, N, Attrs>(
+    ///
+    /// If a transaction makes a derived payload invalid, the witness covers the state read up to
+    /// that transaction.
+    pub fn witness<Evm, HP>(
         self,
         state_provider: impl StateProvider,
-        ctx: &OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>,
+        headers_provider: &HP,
+        ctx: &OpPayloadBuilderCtx<Evm>,
     ) -> Result<ExecutionWitness, PayloadBuilderError>
     where
+        HP: HeaderProvider<Header: alloy_rlp::Encodable> + ?Sized,
         Evm: ConfigurePostExecEvm<
-                Primitives = N,
-                NextBlockEnvCtx: BuildNextEnv<Attrs, N::BlockHeader, ChainSpec>,
+                Primitives = OpPrimitives,
+                NextBlockEnvCtx = OpNextBlockEnvAttributes,
             >,
-        ChainSpec: EthChainSpec + OpHardforks,
-        N: OpPayloadPrimitives,
-        N::SignedTx: From<Sealed<TxPostExec>>,
-        Txs: PayloadTransactions<Transaction: PoolTransaction<Consensus = N::SignedTx>>,
-        Attrs: OpAttributes<Transaction = N::SignedTx>,
+        Txs: PayloadTransactions<Transaction: PoolTransaction<Consensus = OpTransactionSigned>>,
     {
         let mut db = State::builder()
-            .with_database(StateProviderDatabase::new(&state_provider))
+            .with_database(StateProviderDatabase::new((&state_provider).into_evm_state_provider()))
             .with_bundle_update()
             .build();
-        let mut builder = ctx.block_builder(&mut db)?;
+        let executed = (|| {
+            let mut builder = ctx.block_builder(&mut db)?;
+            builder.apply_pre_execution_changes()?;
+            ctx.execute_sequencer_transactions(&mut builder, None)?;
+            builder.into_executor().apply_post_execution_changes()?;
+            Ok::<_, PayloadBuilderError>(())
+        })();
+        match executed {
+            Ok(()) => {}
+            // The fault proof program stops executing a derived block at its first invalid
+            // transaction, so it needs the state read up to there.
+            Err(err) if is_invalid_derived_payload_error(&err) => {
+                debug!(target: "payload_builder", %err, "witness covers the payload up to its invalid transaction");
+            }
+            Err(err) => return Err(err),
+        }
 
-        builder.apply_pre_execution_changes()?;
-        ctx.execute_sequencer_transactions(&mut builder, None)?;
-        builder.into_executor().apply_post_execution_changes()?;
-
-        if ctx.chain_spec.is_isthmus_active_at_timestamp(ctx.attributes().timestamp()) {
+        if ctx.chain_spec.is_isthmus_active_at_timestamp(ctx.attributes().timestamp) {
             // force load `L2ToL1MessagePasser.sol` so l2 withdrawals root can be computed even if
             // no l2 withdrawals in block
             _ = db.load_cache_account(L2_TO_L1_MESSAGE_PASSER_ADDRESS)?;
         }
 
-        let ExecutionWitnessRecord { hashed_state, codes, keys, lowest_block_number: _ } =
-            ExecutionWitnessRecord::from_executed_state(&db, Default::default());
-        let state = state_provider.witness(Default::default(), hashed_state, Default::default())?;
-        Ok(ExecutionWitness {
-            state: state.into_iter().collect(),
-            codes,
-            keys,
-            ..Default::default()
-        })
+        Ok(ExecutionWitnessRecord::new(&db).into_execution_witness(
+            &state_provider,
+            headers_provider,
+            ctx.parent().number() + 1,
+            Default::default(),
+        )?)
     }
 }
 
-/// A type that returns a the [`PayloadTransactions`] that should be included in the pool.
-pub trait OpPayloadTransactions<Transaction>: Clone + Send + Sync + Unpin + 'static {
-    /// Returns an iterator that yields the transaction in the order they should get included in the
-    /// new payload.
-    fn best_transactions<Pool: TransactionPool<Transaction = Transaction>>(
-        &self,
-        pool: Pool,
-        attr: BestTransactionsAttributes,
-    ) -> impl PayloadTransactions<Transaction = Transaction>;
-}
-
-impl<T: PoolTransaction + MaybeInteropTransaction> OpPayloadTransactions<T> for () {
-    fn best_transactions<Pool: TransactionPool<Transaction = T>>(
-        &self,
-        pool: Pool,
-        attr: BestTransactionsAttributes,
-    ) -> impl PayloadTransactions<Transaction = T> {
-        BestPayloadTransactions::new(pool.best_transactions_with_attributes(attr))
+/// Returns whether building a derived (`noTxPool`) payload failed because of its transactions.
+///
+/// Only these failures may be reported as invalid payload attributes, which makes the rollup node
+/// replace the block with a deposits-only one. A node-local failure reported that way would derive
+/// a wrong block, so every other error must stay retryable.
+pub fn is_invalid_derived_payload_error(err: &PayloadBuilderError) -> bool {
+    match err {
+        PayloadBuilderError::EvmExecutionError(e) => {
+            e.downcast_ref::<BlockExecutionError>().is_some_and(is_invalid_payload_error)
+        }
+        // An undecodable, blob or unrecoverable transaction, or a malformed `0x7D`.
+        PayloadBuilderError::Other(e) => {
+            e.is::<alloy_rlp::Error>() ||
+                e.is::<PostExecPayloadValidationError>() ||
+                e.downcast_ref::<OpPayloadBuilderError>()
+                    .is_some_and(is_invalid_op_payload_error)
+        }
+        PayloadBuilderError::InvalidAttributes(_) => true,
+        PayloadBuilderError::MissingParentHeader(_) |
+        PayloadBuilderError::MissingParentBlock(_) |
+        PayloadBuilderError::ChannelClosed |
+        PayloadBuilderError::MissingPayload |
+        PayloadBuilderError::Internal(_) => false,
     }
 }
 
-/// Holds the state after execution
+// Exhaustive, like `is_invalid_payload_error`, so a new variant must be classified: one that
+// defaults to node-local would stall derivation on every node.
+const fn is_invalid_op_payload_error(err: &OpPayloadBuilderError) -> bool {
+    match err {
+        OpPayloadBuilderError::TransactionEcRecoverFailed |
+        OpPayloadBuilderError::BlobTransactionRejected => true,
+        OpPayloadBuilderError::L1BlockInfoParseFailed |
+        OpPayloadBuilderError::AccountLoadFailed(_) |
+        OpPayloadBuilderError::ForceCreate2DeployerFail => false,
+    }
+}
+
+/// The gas a committed transaction used, in both of the senses a block builder needs.
+///
+/// Both are reported because which one is correct depends on the question being asked:
+/// [`Self::evm_gas_used`] for anything comparing against the block gas limit, since that is
+/// what [`ExecutionInfo::is_tx_over_limits`] measures, and [`Self::canonical_gas_used`] for
+/// anything accounting in receipt-visible terms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CommittedTxGas {
+    /// Receipt-visible gas after post-exec (SDM) settlement — the block header's `gasUsed`
+    /// and the basis for what the sender pays.
+    pub canonical_gas_used: u64,
+    /// Gas the EVM burned before post-exec (SDM) settlement — the real compute performed.
+    /// Settlement only rebates today, so this is `>= canonical_gas_used`; refunds return gas
+    /// but not build time, which is why block-limit admission is gated on this figure.
+    pub evm_gas_used: u64,
+}
+
+/// A [`PayloadTransactions`] iterator that is notified of the gas used by each
+/// yielded transaction once it is actually committed to the block.
+///
+/// `next()` yields a candidate, but the iterator doesn't otherwise learn whether
+/// it was included or how much gas it used. [`Self::on_commit`] closes that loop:
+/// the payload builder calls it once per committed transaction, in commit order,
+/// so a custom iterator can maintain its own per-inclusion state. Any data the
+/// iterator needs from the transaction itself is captured at `next()` time, where
+/// it still owns the transaction; commit reports only the gas.
+///
+/// A plain [`PayloadTransactions`] that doesn't care about inclusions can be
+/// adapted with [`RethPayloadTransactions`], whose `on_commit` is a no-op.
+pub trait PayloadTransactionsWithCommitHook: PayloadTransactions {
+    /// Invoked exactly once for the transaction most recently returned by `next()`,
+    /// after it is successfully executed and committed to the block, and BEFORE any
+    /// subsequent `next()` call, with the gas that transaction used. It is NOT invoked
+    /// for transactions that are skipped or rejected — whether or not `mark_invalid`
+    /// was called for them. Implementors may therefore attribute the gas to the
+    /// most-recently-yielded transaction.
+    ///
+    /// The two figures in [`CommittedTxGas`] are not interchangeable; see its docs for
+    /// which one a given use calls for.
+    fn on_commit(&mut self, gas: CommittedTxGas);
+}
+
+/// Adapts a plain [`PayloadTransactions`] to [`PayloadTransactionsWithCommitHook`] by ignoring
+/// commit notifications. Lets the standard build path pass a stock pool iterator
+/// where a [`PayloadTransactionsWithCommitHook`] is required.
 #[derive(Debug)]
-pub struct ExecutedPayload<N: NodePrimitives> {
-    /// Tracked execution info
-    pub info: ExecutionInfo,
-    /// Withdrawal hash.
-    pub withdrawals_root: Option<B256>,
-    /// The transaction receipts.
-    pub receipts: Vec<N::Receipt>,
-    /// The block env used during execution.
-    pub block_env: BlockEnv,
+pub struct RethPayloadTransactions<T>(pub T);
+
+impl<T: PayloadTransactions> PayloadTransactions for RethPayloadTransactions<T> {
+    type Transaction = T::Transaction;
+
+    fn next(&mut self, ctx: ()) -> Option<Self::Transaction> {
+        self.0.next(ctx)
+    }
+
+    fn mark_invalid(&mut self, sender: Address, nonce: u64) {
+        self.0.mark_invalid(sender, nonce);
+    }
+}
+
+impl<T: PayloadTransactions> PayloadTransactionsWithCommitHook for RethPayloadTransactions<T> {
+    fn on_commit(&mut self, _gas: CommittedTxGas) {}
 }
 
 /// This acts as the container for executed transactions and its byproducts (receipts, gas used)
@@ -736,41 +762,33 @@ impl ExecutionInfo {
 
 /// Container type that holds all necessities to build a new payload.
 #[derive(derive_more::Debug)]
-pub struct OpPayloadBuilderCtx<
-    Evm: ConfigureEvm,
-    ChainSpec,
-    Attrs = OpPayloadBuilderAttributes<TxTy<<Evm as ConfigureEvm>::Primitives>>,
-> {
+pub struct OpPayloadBuilderCtx<Evm> {
     /// The type that knows how to perform system calls and configure the evm.
     pub evm_config: Evm,
     /// Additional config for the builder/sequencer, e.g. DA and gas limit
     pub builder_config: OpBuilderConfig,
     /// The chainspec
-    pub chain_spec: Arc<ChainSpec>,
+    pub chain_spec: Arc<OpChainSpec>,
     /// How to build the payload.
-    pub config: PayloadConfig<Attrs, HeaderTy<Evm::Primitives>>,
+    pub config: PayloadConfig<OpPayloadBuilderAttributes>,
     /// Marker to check whether the job has been cancelled.
     pub cancel: CancelOnDrop,
     /// The currently best payload.
-    pub best_payload: Option<OpBuiltPayload<Evm::Primitives>>,
+    pub best_payload: Option<OpBuiltPayload>,
 }
 
-impl<Evm, ChainSpec, Attrs> OpPayloadBuilderCtx<Evm, ChainSpec, Attrs>
+impl<Evm> OpPayloadBuilderCtx<Evm>
 where
-    Evm: ConfigurePostExecEvm<
-            Primitives: OpPayloadPrimitives,
-            NextBlockEnvCtx: BuildNextEnv<Attrs, HeaderTy<Evm::Primitives>, ChainSpec>,
-        >,
-    ChainSpec: EthChainSpec + OpHardforks,
-    Attrs: OpAttributes<Transaction = TxTy<Evm::Primitives>>,
+    Evm:
+        ConfigurePostExecEvm<Primitives = OpPrimitives, NextBlockEnvCtx = OpNextBlockEnvAttributes>,
 {
     /// Returns the parent block the payload will be build on.
-    pub fn parent(&self) -> &SealedHeaderFor<Evm::Primitives> {
+    pub fn parent(&self) -> &SealedHeader {
         self.config.parent_header.as_ref()
     }
 
     /// Returns the builder attributes.
-    pub const fn attributes(&self) -> &Attrs {
+    pub const fn attributes(&self) -> &OpPayloadBuilderAttributes {
         &self.config.attributes
     }
 
@@ -791,37 +809,60 @@ where
     pub fn sdm_production_enabled(&self) -> bool {
         let protocol_active = reth_optimism_evm::is_sdm_active_at_timestamp(
             &self.chain_spec,
-            self.attributes().timestamp(),
+            self.attributes().timestamp,
         );
-        protocol_active && self.builder_config.sdm_post_exec_opt_in.enabled()
+        protocol_active && self.builder_config.operator_sdm_opt_in.enabled()
+    }
+
+    /// Turns the operator SDM opt-in off when `err` says the refund policy could not undo a
+    /// candidate transaction. The policy's block-scoped state is unspecified from then on, so the
+    /// attempt that raised `err` aborts, and every later payload builds with legacy gas accounting
+    /// until an operator opts in again.
+    pub fn disable_sdm_on_refund_policy_failure(&self, err: &BlockExecutionError) {
+        let Some(revert_error) = RevertToCheckpointError::from_block_execution_error(err) else {
+            return;
+        };
+        error!(
+            target: "payload_builder",
+            reason = sdm_metrics::AUTO_DISABLE_REASON_REFUND_POLICY_REVERT,
+            %revert_error,
+            "refund policy cannot undo a candidate transaction, disabling SDM"
+        );
+        sdm_metrics::record_operator_opt_in_auto_disabled(
+            sdm_metrics::AUTO_DISABLE_REASON_REFUND_POLICY_REVERT,
+        );
+        self.builder_config.operator_sdm_opt_in.set(false);
     }
 
     /// Returns true when the tx pool is excluded and the block must be reproduced
     /// deterministically from forced transactions only (i.e. `no_tx_pool = true`).
     ///
     /// Mirrors op-geth's `l2ForceEmpty` / `ForcedEmpty()` concept for cross-client consistency.
-    pub fn force_empty(&self) -> bool {
-        self.attributes().no_tx_pool()
+    pub const fn force_empty(&self) -> bool {
+        self.attributes().no_tx_pool
     }
 
     /// Parses the `0x7D` post-exec tx embedded by op-node into derived payload attributes.
     ///
     /// Returns `Ok(None)` when no such tx is present; errors if the embedded payload is
     /// structurally invalid (present before SDM activation, duplicated, not last, or anchored
-    /// to the wrong block number).
+    /// to the wrong block number), logging and counting the rejection under its failed rule.
     fn parse_embedded_post_exec(
         &self,
     ) -> Result<Option<ParsedPostExecPayload>, PayloadBuilderError> {
         let sdm_active = reth_optimism_evm::is_sdm_active_at_timestamp(
             &self.chain_spec,
-            self.attributes().timestamp(),
+            self.attributes().timestamp,
         );
         let next_block_number = self.parent().number().saturating_add(1);
         parse_post_exec_payload_from_transactions(
-            self.attributes().sequencer_transactions().iter().map(|tx| tx.value()),
+            self.attributes().transactions.iter().map(|tx| tx.value()),
             next_block_number,
             sdm_active,
         )
+        .inspect_err(|error| {
+            reth_optimism_evm::report_post_exec_validation_failure(next_block_number, *error);
+        })
         .map_err(PayloadBuilderError::other)
     }
 
@@ -845,8 +886,8 @@ where
     }
 
     /// Returns the unique id for this payload job.
-    pub fn payload_id(&self) -> PayloadId {
-        self.attributes().payload_id()
+    pub const fn payload_id(&self) -> PayloadId {
+        self.attributes().id
     }
 
     /// Returns true if the fees are higher than the previous payload.
@@ -854,14 +895,18 @@ where
         is_better_payload(self.best_payload.as_ref(), total_fees)
     }
 
-    /// Prepares a [`BlockBuilder`] using this payload's current post-exec mode.
-    /// Use [`Self::block_builder_with_mode`] when the caller already snapped the mode.
+    /// Prepares a [`BlockBuilder`] for the next block, resolving the post-exec mode from this
+    /// payload's context.
+    ///
+    /// Callers that also decide whether to append the trailing `0x7D` must instead resolve
+    /// [`Self::post_exec_mode`] once and pass it to [`Self::block_builder_with_mode`], so a
+    /// concurrent opt-in toggle cannot change the mode between EVM construction and the append.
     pub fn block_builder<'a, DB: Database>(
         &'a self,
         db: &'a mut State<DB>,
     ) -> Result<
         impl BlockBuilder<
-            Primitives = Evm::Primitives,
+            Primitives = OpPrimitives,
             Executor: PostExecExecutorExt + BlockExecutor<Result: PreRefundGasUsed>,
         > + 'a,
         PayloadBuilderError,
@@ -869,14 +914,15 @@ where
         self.block_builder_with_mode(db, self.post_exec_mode()?)
     }
 
-    /// Prepares a [`BlockBuilder`] with a caller-supplied post-exec mode.
+    /// Like [`Self::block_builder`] but builds against a caller-supplied [`PostExecMode`], so a
+    /// single snapshot drives both EVM construction and any later post-exec decision.
     pub fn block_builder_with_mode<'a, DB: Database>(
         &'a self,
         db: &'a mut State<DB>,
         post_exec_mode: PostExecMode,
     ) -> Result<
         impl BlockBuilder<
-            Primitives = Evm::Primitives,
+            Primitives = OpPrimitives,
             Executor: PostExecExecutorExt + BlockExecutor<Result: PreRefundGasUsed>,
         > + 'a,
         PayloadBuilderError,
@@ -885,7 +931,7 @@ where
             .post_exec_builder_for_next_block(
                 db,
                 self.parent(),
-                Evm::NextBlockEnvCtx::build_next_env(
+                OpNextBlockEnvAttributes::build_next_env(
                     self.attributes(),
                     self.parent(),
                     self.chain_spec.as_ref(),
@@ -904,12 +950,12 @@ where
     /// capacity and lifecycle.
     pub fn execute_sequencer_transactions(
         &self,
-        builder: &mut impl BlockBuilder<Primitives = Evm::Primitives>,
-        mut committed_txs: Option<&mut Vec<Recovered<TxTy<Evm::Primitives>>>>,
+        builder: &mut impl BlockBuilder<Primitives = OpPrimitives>,
+        mut committed_txs: Option<&mut Vec<Recovered<OpTransactionSigned>>>,
     ) -> Result<ExecutionInfo, PayloadBuilderError> {
         let mut info = ExecutionInfo::new();
 
-        for sequencer_tx in self.attributes().sequencer_transactions() {
+        for sequencer_tx in &self.attributes().transactions {
             // A sequencer's block should never contain blob transactions.
             if sequencer_tx.value().is_eip4844() {
                 return Err(PayloadBuilderError::other(
@@ -927,15 +973,17 @@ where
 
             let gas_used = match builder.execute_transaction(sequencer_tx.clone()) {
                 Ok(gas_used) => gas_used,
+                // A derived block must be reproduced exactly, so an invalid transaction fails it.
                 Err(BlockExecutionError::Validation(BlockValidationError::InvalidTx {
                     error,
                     ..
-                })) => {
+                })) if !self.force_empty() => {
                     trace!(target: "payload_builder", %error, ?sequencer_tx, "Error in sequencer transaction, skipping.");
                     continue;
                 }
                 Err(err) => {
                     // this is an error that we should treat as fatal for this attempt
+                    self.disable_sdm_on_refund_policy_failure(&err);
                     return Err(PayloadBuilderError::EvmExecutionError(Box::new(err)));
                 }
             };
@@ -971,27 +1019,31 @@ where
     /// lifecycle.
     ///
     /// Returns `Ok(Some(()))` if the job was cancelled.
+    ///
+    /// `best_txs` is a [`PayloadTransactionsWithCommitHook`]: its
+    /// [`PayloadTransactionsWithCommitHook::on_commit`] is invoked once per committed
+    /// transaction, in commit order, with the gas it used, so a custom iterator can
+    /// maintain its own per-inclusion state. A plain [`PayloadTransactions`] satisfies
+    /// the trait via [`RethPayloadTransactions`], where `on_commit` is a no-op.
     pub fn execute_best_transactions<Builder>(
         &self,
         info: &mut ExecutionInfo,
         builder: &mut Builder,
-        mut best_txs: impl PayloadTransactions<
-            Transaction: PoolTransaction<Consensus = TxTy<Evm::Primitives>> + OpPooledTx,
+        mut best_txs: impl PayloadTransactionsWithCommitHook<
+            Transaction: PoolTransaction<Consensus = OpTransactionSigned> + OpPooledTx,
         >,
         gas_limit_cap: Option<u64>,
-        mut committed_txs: Option<&mut Vec<Recovered<TxTy<Evm::Primitives>>>>,
+        mut committed_txs: Option<&mut Vec<Recovered<OpTransactionSigned>>>,
     ) -> Result<Option<()>, PayloadBuilderError>
     where
-        Builder: BlockBuilder<Primitives = Evm::Primitives>,
+        Builder: BlockBuilder<Primitives = OpPrimitives>,
         <<Builder::Executor as BlockExecutor>::Evm as AlloyEvm>::DB: Database,
         <Builder::Executor as BlockExecutor>::Result: PreRefundGasUsed,
     {
-        let mut block_gas_limit = builder.evm_mut().block().gas_limit();
-        if let Some(gas_limit_config) = self.builder_config.gas_limit_config.gas_limit() {
-            // If a gas limit is configured, use that limit as target if it's smaller, otherwise use
-            // the block's actual gas limit.
-            block_gas_limit = gas_limit_config.min(block_gas_limit);
-        };
+        // If a gas limit is configured, use that limit as target if it's smaller, otherwise use the
+        // block's actual gas limit.
+        let mut block_gas_limit =
+            self.builder_config.gas_limit_config.cap(builder.evm_mut().block().gas_limit());
         if let Some(gas_limit_cap) = gas_limit_cap {
             // If a gas limit cap is provided, use that limit as target if it's smaller, otherwise
             // use the block's actual gas limit.
@@ -1025,7 +1077,7 @@ where
 
             let da_footprint_gas_scalar = self
                 .chain_spec
-                .is_jovian_active_at_timestamp(self.attributes().timestamp())
+                .is_jovian_active_at_timestamp(self.attributes().timestamp)
                 .then_some(
                     L1BlockInfo::fetch_da_footprint_gas_scalar(builder.evm_mut().db_mut()).expect(
                         "DA footprint should always be available from the database post jovian",
@@ -1064,7 +1116,7 @@ where
             // We skip invalid cross chain txs, they would be removed on the next block update in
             // the maintenance job
             if let Some(interop) = interop &&
-                !is_valid_interop(interop, self.config.attributes.timestamp())
+                !is_valid_interop(interop, self.attributes().timestamp)
             {
                 best_txs.mark_invalid(tx.signer(), tx.nonce());
                 continue;
@@ -1129,6 +1181,7 @@ where
                 }
                 Err(err) => {
                     // this is an error that we should treat as fatal for this attempt
+                    self.disable_sdm_on_refund_policy_failure(&err);
                     return Err(PayloadBuilderError::EvmExecutionError(Box::new(err)));
                 }
             };
@@ -1147,6 +1200,11 @@ where
             // update and add to total fees
             info.total_fees += U256::from(miner_fee) * U256::from(tx_gas_used);
 
+            // Report the gas used by each committed transaction so a custom
+            // `best_txs` can update its own per-inclusion state. `RethPayloadTransactions`
+            // makes this a no-op for a plain `PayloadTransactions`.
+            best_txs.on_commit(CommittedTxGas { canonical_gas_used: tx_gas_used, evm_gas_used });
+
             // Record the successfully committed transaction for callers that want per-call
             // visibility.
             if let Some(sink) = committed_txs.as_deref_mut() {
@@ -1158,5 +1216,7 @@ where
     }
 }
 
+#[cfg(test)]
+mod admission_tests;
 #[cfg(test)]
 mod tests;

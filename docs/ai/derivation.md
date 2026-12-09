@@ -45,6 +45,31 @@ Other recurring concerns:
 - **Safe head advancement**: updating the safe L2 head as derivation progresses.
 - **Reorg handling**: rewinding derivation state on L1 reorgs.
 
+## Rollup config
+
+Both clients' derivation rules are configured by consensus parameters in `rollup.Config` (Go) /
+`RollupConfig` (Rust), which can be loaded from the
+[superchain-registry](https://github.com/ethereum-optimism/superchain-registry). Adding a
+field that comes from the registry means wiring it through **every** ingestion enumeration on
+**both** clients — not just the config struct and the op-deployer/deploy-config
+(`DeployConfig.RollupConfig`) path:
+
+- **op-node (Go)**: the TOML-decoded `superchain.HardforkConfig` (`op-core/superchain`) **and**
+  the `superchain.ChainConfig` → `rollup.Config` conversion in `op-node/superchain/superchain.go`
+  (`applyHardforks` / `rollupConfigFromRegistry`).
+- **kona (Rust)**: `HardForkConfig` / `ChainConfig::as_rollup_config`
+  (`rust/kona/crates/protocol/genesis`).
+
+Two guards fail loudly on a field left unwired:
+
+- **Strict decoding** rejects registry keys that no struct field models —
+  `jsonutil.DecodeTOMLStrict` (Go, used by `op-core/superchain`) and
+  `#[serde(deny_unknown_fields)]` (kona's `ChainConfig` / `HardForkConfig`). A registry bump that
+  adds an unmodeled field fails to load until the struct consumes it.
+- **A reflection completeness test** (`TestRollupConfigFromRegistry_AllFieldsSet`) asserts every
+  `rollup.Config` field is populated from a fully-populated `ChainConfig`, catching a field that
+  is modeled but never copied in the conversion.
+
 ## Invariants
 
 - **Deterministic derivation**: the same L1 data always produces the same L2 chain.
@@ -56,6 +81,44 @@ Other recurring concerns:
 - **Channel timeout**: channel timeout is enforced to prevent memory exhaustion. Channel
   timeout values must not be modified without protocol review.
 - **Reorg unwinding**: reorg handling must correctly unwind all derived state.
+
+### Validate transactions after span decomposition
+
+For post-Holocene derivation, transaction-list validation belongs to the batch stage, after a span
+batch has been decomposed and its singular batches are streamed one at a time. In particular,
+activation-gated transaction rules must use the streamed singular batch's timestamp. Do not inspect
+transactions while decoding or constructing a `SpanBatch`, and keep post-Holocene whole-span
+processing limited to prefix and extraction checks. A span may cross a fork boundary; only singular
+batches emitted after the safe head are candidates for validation.
+
+Add new per-block transaction rules to `checkSingularBatch` (op-node) and
+`SingleBatch::check_batch` (kona), where singular batches from both wire formats converge. Rejecting
+during `DeriveSpanBatch` can discard valid later elements before the batch stage has selected the
+singular batches that actually apply. The legacy pre-Holocene batch queue has no singular-streaming
+batch stage, so it still performs its historical full-span transaction checks. Keep those legacy
+checks aligned between op-node and Kona.
+
+## Cross-client wire-format parity
+
+Both clients decode the same batcher-controlled bytes, so their decoders must accept **exactly**
+the same byte set. A byte string that one client decodes and the other rejects splits derivation on
+identical L1 data.
+
+- **The spec is the reference; op-node is the incumbent.** Decide what is correct from the
+  [specs](https://specs.optimism.io). op-node additionally defines what OP Mainnet currently does,
+  so where the spec is silent or ambiguous its behavior is the tie-breaker — but a decoder that
+  contradicts the spec, or looks outright buggy, is a finding to raise rather than something to
+  mirror into kona. Either way, take a spec/op-node disagreement to the user before encoding a
+  choice in either client.
+- **Verify a codec's accept-set, don't infer it from the format name.** Wire formats come in
+  families that differ on exactly the inputs a batcher controls. Span-batch `uvarint` is a protobuf
+  Base128 varint, whose non-minimal encodings are valid; the `unsigned-varint` crate implements the
+  minimal-only multiformats variant instead and rejects them. Span-batch fields go through
+  `read_uvarint` (`rust/kona/crates/protocol/protocol/src/batch/varint.rs`), a port of Go's
+  `binary.ReadUvarint`. Before trusting any decoder on this path, diff its accept-set against
+  op-node's over a generated corpus — a spec citation does not distinguish two families.
+- **Pin every decision in both suites.** When changing either decoder, add the same byte vector to
+  the kona and op-node tests so the pair stays locked together.
 
 ## Testing Requirements
 

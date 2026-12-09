@@ -32,7 +32,7 @@ func TestSupernodeInteropRPCGatedDuringReorg(gt *testing.T) {
 	sys.L2B.CatchUpTo(sys.L2A)
 	sys.L2A.CatchUpTo(sys.L2B)
 
-	paused := sys.Supernode.EnsureInteropPaused(sys.L2ACL, sys.L2BCL, 10)
+	paused := sys.Supernode.EnsureInteropPaused(10, sys.L2ACL, sys.L2BCL)
 	t.Logger().Info("interop paused", "paused", paused)
 
 	rng := rand.New(rand.NewSource(12345))
@@ -73,16 +73,16 @@ func TestSupernodeInteropRPCGatedDuringReorg(gt *testing.T) {
 	sys.L2ELB.ReorgTriggered(invalidRef, reorgWaitAttempts)
 
 	sys.Supernode.AwaitValidatedTimestamp(invalidBlockTimestamp)
-	sys.L2ELB.AssertTxNotInBlock(invalidBlockNumber, execMsg.Receipt.TxHash)
+	sys.L2ELB.AssertUserTxNotInBlock(invalidBlockNumber, execMsg.Receipt.TxHash)
 
 	bruce := sys.FunderB.NewFundedEOA(eth.OneEther)
 	tx := bruce.Transfer(alice.Address(), eth.OneHundredthEther)
 	txBlock := bigs.Uint64Strict(tx.Included.Value().BlockNumber)
-	sys.L2ELB.AssertTxInBlock(txBlock, tx.Included.Value().TxHash)
+	sys.L2ELB.AssertUserTxInBlock(txBlock, tx.Included.Value().TxHash)
 
 	txTimestamp := sys.L2B.TimestampForBlockNum(txBlock)
 	sys.Supernode.AwaitValidatedTimestamp(txTimestamp)
-	sys.L2ELB.AssertTxInBlock(txBlock, tx.Included.Value().TxHash)
+	sys.L2ELB.AssertUserTxInBlock(txBlock, tx.Included.Value().TxHash)
 
 	// The route must keep serving across the swap, never returning method-not-found
 	// or a route-missing 404.

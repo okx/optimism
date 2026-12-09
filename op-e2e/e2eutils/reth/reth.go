@@ -14,36 +14,30 @@ import (
 	"os/exec"
 	"path/filepath"
 
-	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/log"
 
+	opgenesis "github.com/ethereum-optimism/optimism/op-core/genesis"
 	"github.com/ethereum-optimism/optimism/op-devstack/shared/rustbin"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/services"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/wait"
 	"github.com/ethereum-optimism/optimism/op-service/endpoint"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/logpipe"
 	"github.com/ethereum-optimism/optimism/op-service/tasks"
 )
 
-const (
-	proofsHistoryVersionV1      = "v1"
-	defaultProofsHistoryVersion = "v2"
-)
-
 // Config carries the op-e2e-level EL knobs that translate onto the op-reth CLI.
 type Config struct {
+	// GenesisJSONPath identifies an existing genesis JSON file for op-reth.
+	// InitL2 does not decode or rewrite this file.
+	GenesisJSONPath string
 	// SequencerHTTP, when non-empty, wires op-reth to forward transactions to the
 	// sequencer via --rollup.sequencer-http (sentry tx-forwarding).
 	SequencerHTTP string
-	// ProofsHistoryVersion selects the proof-history storage version; defaults to v2.
-	ProofsHistoryVersion string
 	// DataDir is the base directory for the op-reth datadir/logs/proof-history.
 	// Callers should pass t.TempDir() so the test framework owns cleanup even if
 	// the test panics before Close.
 	DataDir string
-	// ExtraArgs are appended verbatim to the op-reth `node` invocation.
-	ExtraArgs []string
 }
 
 // Instance is a running op-reth process exposed through services.EthInstance.
@@ -95,13 +89,12 @@ func (i *Instance) Close() error {
 	return errors.Join(errs...)
 }
 
-// InitL2 resolves the op-reth binary, initializes a chain + proof-history DB
-// from the given genesis, starts an op-reth node, and waits for its RPCs to come
-// up. cfg.DataDir must be created with t.TempDir() by the caller.
-func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Genesis, jwtPath string, cfg Config) (*Instance, error) {
-	proofsVersion := cfg.ProofsHistoryVersion
-	if proofsVersion == "" {
-		proofsVersion = defaultProofsHistoryVersion
+// InitL2 initializes the op-reth databases, starts the node, and waits for its
+// RPC endpoints. Set exactly one genesis source: genesis or cfg.GenesisJSONPath.
+// The caller must create cfg.DataDir with t.TempDir().
+func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *opgenesis.Genesis, jwtPath string, cfg Config) (*Instance, error) {
+	if (genesis == nil) == (cfg.GenesisJSONPath == "") {
+		return nil, errors.New("set exactly one of genesis or GenesisJSONPath")
 	}
 
 	execPath, err := rustbin.Spec{
@@ -121,7 +114,7 @@ func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Gene
 	dataDir := filepath.Join(baseDir, "data")
 	logDir := filepath.Join(baseDir, "logs")
 	proofHistoryDir := filepath.Join(baseDir, "proof-history")
-	chainConfigPath := filepath.Join(baseDir, "genesis.json")
+	chainConfigPath := cfg.GenesisJSONPath
 
 	for _, dir := range []string{dataDir, logDir} {
 		if err := os.MkdirAll(dir, 0o700); err != nil {
@@ -129,12 +122,15 @@ func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Gene
 		}
 	}
 
-	genesisData, err := json.Marshal(genesis)
-	if err != nil {
-		return nil, fmt.Errorf("marshal genesis: %w", err)
-	}
-	if err := os.WriteFile(chainConfigPath, genesisData, 0o600); err != nil {
-		return nil, fmt.Errorf("write genesis: %w", err)
+	if chainConfigPath == "" {
+		chainConfigPath = filepath.Join(baseDir, "genesis.json")
+		genesisData, err := json.Marshal(genesis)
+		if err != nil {
+			return nil, fmt.Errorf("marshal genesis: %w", err)
+		}
+		if err := os.WriteFile(chainConfigPath, genesisData, 0o600); err != nil {
+			return nil, fmt.Errorf("write genesis: %w", err)
+		}
 	}
 
 	if err := runToCompletion(ctx, execPath,
@@ -150,12 +146,6 @@ func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Gene
 		"--datadir=" + dataDir,
 		"--chain=" + chainConfigPath,
 		"--proofs-history.storage-path=" + proofHistoryDir,
-		"--proofs-history.storage-version=" + proofsVersion,
-	}
-	// `proofs init` runs snapshot-accelerated backfill by default, which v1
-	// storage does not support, so opt out explicitly for v1 (mirrors sysgo).
-	if proofsVersion == proofsHistoryVersionV1 {
-		proofsInitArgs = append(proofsInitArgs, "--proofs-history.skip-backfill")
 	}
 	if err := runToCompletion(ctx, execPath, proofsInitArgs...); err != nil {
 		return nil, fmt.Errorf("op-reth proofs init: %w", err)
@@ -184,7 +174,6 @@ func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Gene
 		"--proofs-history",
 		"--proofs-history.window=10000",
 		"--proofs-history.storage-path=" + proofHistoryDir,
-		"--proofs-history.storage-version=" + proofsVersion,
 		"--with-unused-ports",
 		"--ws",
 		"--ws.api=admin,debug,eth,net,trace,txpool,web3,rpc,reth,miner",
@@ -195,7 +184,6 @@ func InitL2(ctx context.Context, lgr log.Logger, name string, genesis *core.Gene
 	if cfg.SequencerHTTP != "" {
 		args = append(args, "--rollup.sequencer-http="+cfg.SequencerHTTP)
 	}
-	args = append(args, cfg.ExtraArgs...)
 
 	inst := &Instance{
 		logger: lgr,

@@ -1,26 +1,22 @@
 //! Command that prunes the OP proofs storage.
 
+use crate::chainspec::OpChainSpecParser;
 use clap::Parser;
-use reth_cli::chainspec::ChainSpecParser;
 use reth_cli_commands::common::{AccessRights, CliNodeTypes, Environment, EnvironmentArgs};
 use reth_node_core::version::version_metadata;
 use reth_optimism_chainspec::OpChainSpec;
-use reth_optimism_node::args::{
-    ProofsHistoryStorageArgs, ProofsHistoryWindowArg, ProofsStorageVersion,
-};
-use reth_optimism_primitives::OpPrimitives;
+use reth_optimism_node::args::{ProofsHistoryStorageArgs, ProofsHistoryWindowArg};
 use reth_optimism_trie::{
-    OpProofStoragePruner, OpProofsProviderRO, OpProofsStore,
-    db::{MdbxProofsStorage, MdbxProofsStorageV2},
+    OpProofStoragePruner, OpProofsProviderRO, OpProofsStore, db::MdbxProofsStorage,
 };
 use std::sync::Arc;
 use tracing::info;
 
 /// Prunes the proofs storage by removing old proof history and state updates.
 #[derive(Debug, Parser)]
-pub struct PruneCommand<C: ChainSpecParser> {
+pub struct PruneCommand {
     #[command(flatten)]
-    env: EnvironmentArgs<C>,
+    env: EnvironmentArgs<OpChainSpecParser>,
 
     /// Shared proofs-history storage flags (storage path + version).
     #[command(flatten)]
@@ -39,9 +35,9 @@ pub struct PruneCommand<C: ChainSpecParser> {
     pub proofs_history_prune_batch_size: u64,
 }
 
-impl<C: ChainSpecParser<ChainSpec = OpChainSpec>> PruneCommand<C> {
+impl PruneCommand {
     /// Execute [`PruneCommand`].
-    pub async fn execute<N: CliNodeTypes<ChainSpec = C::ChainSpec, Primitives = OpPrimitives>>(
+    pub async fn execute<N: CliNodeTypes<ChainSpec = OpChainSpec>>(
         self,
         runtime: reth_tasks::Runtime,
     ) -> eyre::Result<()> {
@@ -54,32 +50,16 @@ impl<C: ChainSpecParser<ChainSpec = OpChainSpec>> PruneCommand<C> {
         let storage_path = self.history.resolve_storage_path(data_dir.as_ref());
         info!(target: "reth::cli", "Pruning OP proofs storage at: {:?}", storage_path);
 
-        match self.history.storage_version {
-            ProofsStorageVersion::V1 => {
-                let storage: Arc<MdbxProofsStorage> = Arc::new(
-                    MdbxProofsStorage::new(&storage_path)
-                        .map_err(|e| eyre::eyre!("Failed to create MdbxProofsStorage: {e}"))?,
-                );
-                Self::run_prune(
-                    storage,
-                    provider_factory,
-                    self.proofs_history_window.window,
-                    self.proofs_history_prune_batch_size,
-                )?;
-            }
-            ProofsStorageVersion::V2 => {
-                let storage: Arc<MdbxProofsStorageV2> = Arc::new(
-                    MdbxProofsStorageV2::new(&storage_path)
-                        .map_err(|e| eyre::eyre!("Failed to create MdbxProofsStorageV2: {e}"))?,
-                );
-                Self::run_prune(
-                    storage,
-                    provider_factory,
-                    self.proofs_history_window.window,
-                    self.proofs_history_prune_batch_size,
-                )?;
-            }
-        }
+        let storage: Arc<MdbxProofsStorage> = Arc::new(
+            MdbxProofsStorage::new(&storage_path)
+                .map_err(|e| eyre::eyre!("Failed to create MdbxProofsStorage: {e}"))?,
+        );
+        Self::run_prune(
+            storage,
+            provider_factory,
+            self.proofs_history_window.window,
+            self.proofs_history_prune_batch_size,
+        )?;
 
         Ok(())
     }
@@ -87,7 +67,7 @@ impl<C: ChainSpecParser<ChainSpec = OpChainSpec>> PruneCommand<C> {
     /// Run the pruner against the given proofs storage.
     fn run_prune(
         storage: impl OpProofsStore,
-        block_hash_reader: impl reth_provider::BlockHashReader,
+        block_hash_reader: impl reth_provider::BlockHashReader + reth_provider::StageCheckpointReader,
         proofs_history_window: u64,
         prune_batch_size: u64,
     ) -> eyre::Result<()> {
@@ -104,11 +84,9 @@ impl<C: ChainSpecParser<ChainSpec = OpChainSpec>> PruneCommand<C> {
         pruner.run();
         Ok(())
     }
-}
 
-impl<C: ChainSpecParser> PruneCommand<C> {
     /// Returns the underlying chain being used to run this command
-    pub const fn chain_spec(&self) -> Option<&Arc<C::ChainSpec>> {
+    pub const fn chain_spec(&self) -> Option<&Arc<OpChainSpec>> {
         Some(&self.env.chain)
     }
 }

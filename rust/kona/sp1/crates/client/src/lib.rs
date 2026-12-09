@@ -1,18 +1,19 @@
 //! This crate contains the core logic for the sp1 proof.
 
-pub mod boot;
-
 mod oracle;
 pub use oracle::BlobStore;
 
+pub mod log_commitment;
+
 pub mod precompiles;
 
-pub mod range;
+pub mod super_root;
 
-pub mod types;
+#[cfg(any(test, feature = "aggregation-test-utils"))]
+pub mod test_utils;
 
 extern crate alloc;
 
-pub mod client;
+pub mod metrics;
 
 pub mod witness;

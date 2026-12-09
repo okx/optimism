@@ -9,7 +9,7 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-node/chaincfg"
 	opservice "github.com/ethereum-optimism/optimism/op-service"
-	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log/logcli"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 )
@@ -48,15 +48,21 @@ var (
 	}
 	BackfillDurationFlag = &cli.DurationFlag{
 		Name:    "backfill-duration",
-		Usage:   "Duration to backfill on startup (e.g., 24h, 30m, 1h30m)",
+		Usage:   "Duration to backfill on startup, at least message-expiry-window (e.g., 168h)",
 		EnvVars: prefixEnvVars("BACKFILL_DURATION"),
-		Value:   24 * time.Hour,
+		Value:   168 * time.Hour,
 	}
 	MessageExpiryWindowFlag = &cli.DurationFlag{
 		Name:    "message-expiry-window",
-		Usage:   "Message expiry window duration (e.g., 168h for 7 days). Messages older than this are considered expired.",
+		Usage:   "Message expiry window duration, at most 168h (7 days). Messages older than this are considered expired.",
 		EnvVars: prefixEnvVars("MESSAGE_EXPIRY_WINDOW"),
 		Value:   168 * time.Hour, // 7 days default for interop message expiry
+	}
+	AssumeValidBeforeFlag = &cli.DurationFlag{
+		Name:    "assume-valid-before",
+		Usage:   "On startup, history older than this duration before now is assumed valid. Newer history is cross-validated before it counts as cross-unsafe (e.g., 1h, 30m)",
+		EnvVars: prefixEnvVars("ASSUME_VALID_BEFORE"),
+		Value:   30 * time.Minute,
 	}
 	JWTSecretFlag = &cli.StringFlag{
 		Name: "admin.jwt-secret",
@@ -109,6 +115,11 @@ var (
 		Usage:   "Automatically resolve reorg-triggered failsafe by rewinding logs DBs to finalized.",
 		EnvVars: prefixEnvVars("REORG_RECOVERY_ENABLED"),
 	}
+	FailsafeEnabledFlag = &cli.BoolFlag{
+		Name:    "failsafe-enabled",
+		Usage:   "Enable the manual failsafe at start and ignore the stored failsafe state file. The admin RPC can clear it, but the next start enables it again.",
+		EnvVars: prefixEnvVars("FAILSAFE_ENABLED"),
+	}
 	FailsafeLogIntervalFlag = &cli.DurationFlag{
 		Name:    "failsafe-log-interval",
 		Usage:   "Interval at which the active failsafe reason is re-logged while failsafe is enabled (e.g., 1m, 30s)",
@@ -149,6 +160,7 @@ var optionalFlags = []cli.Flag{
 	DataDirFlag,
 	BackfillDurationFlag,
 	MessageExpiryWindowFlag,
+	AssumeValidBeforeFlag,
 	JWTSecretFlag,
 	AdminRPCAddrFlag,
 	AdminRPCPortFlag,
@@ -157,6 +169,7 @@ var optionalFlags = []cli.Flag{
 	PollIntervalFlag,
 	ValidationIntervalFlag,
 	ReorgRecoveryEnabledFlag,
+	FailsafeEnabledFlag,
 	FailsafeLogIntervalFlag,
 	RPCConcurrencyFlag,
 	FetchConcurrencyFlag,
@@ -165,7 +178,7 @@ var optionalFlags = []cli.Flag{
 }
 
 func init() {
-	optionalFlags = append(optionalFlags, oplog.CLIFlags(EnvVarPrefix)...)
+	optionalFlags = append(optionalFlags, logcli.CLIFlags(EnvVarPrefix)...)
 	optionalFlags = append(optionalFlags, opmetrics.CLIFlags(EnvVarPrefix)...)
 	optionalFlags = append(optionalFlags, oppprof.CLIFlags(EnvVarPrefix)...)
 

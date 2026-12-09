@@ -8,10 +8,10 @@ import (
 	"github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	"github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/dial"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 type Provider struct {
@@ -73,7 +73,7 @@ func (c *Provider) L2HeaderSource() (*ethclient.Client, error) {
 		return nil, fmt.Errorf("incorrect number of L2 RPCs configured, expected 1 but got %d", len(c.cfg.L2Rpcs))
 	}
 
-	l2Client, err := ethclient.DialContext(c.ctx, c.cfg.L2Rpcs[0])
+	l2Client, err := dial.DialEthClientWithTimeout(c.ctx, dial.DefaultDialTimeout, c.logger, c.cfg.L2Rpcs[0])
 	if err != nil {
 		return nil, fmt.Errorf("dial l2 client %v: %w", c.cfg.L2Rpcs[0], err)
 	}
@@ -100,9 +100,9 @@ func (c *Provider) SuperchainClients() (*sources.SuperNodeClient, types.SyncVali
 	if c.superNodeClient != nil {
 		return c.superNodeClient, c.superSyncValidator, nil
 	}
-	superNodeClient, err := dial.DialSuperNodeClientWithTimeout(c.ctx, c.logger, c.cfg.SuperRPC)
+	superNodeClient, err := dial.DialSuperNodeClientWithTimeout(c.ctx, c.logger, c.cfg.SuperRootRPC)
 	if err != nil {
-		return nil, nil, fmt.Errorf("failed to dial supernode: %w", err)
+		return nil, nil, fmt.Errorf("failed to dial super root RPC client: %w", err)
 	}
 	c.superNodeClient = superNodeClient
 	c.superSyncValidator = &NoopSyncStatusValidator{}

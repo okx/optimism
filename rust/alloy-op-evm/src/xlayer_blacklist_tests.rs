@@ -67,7 +67,11 @@ fn blacklist_deposit_tx_from(
         // Unlike `OpTransaction::default()` (which carries a one-byte placeholder), model a deposit
         // whose encoded bytes are unavailable.
         enveloped_tx: None,
-        deposit: DepositTransactionParts { source_hash, mint: Some(mint), is_system_transaction },
+        deposit: DepositTransactionParts {
+            source_hash,
+            mint: Some(U256::from(mint)),
+            is_system_transaction,
+        },
         ..Default::default()
     })
 }
@@ -299,7 +303,7 @@ fn hit_restores_original_tx_before_catch_error() {
     let (run, events) = capture_events(|| run_deposit(RETURN_TRUE, 10, OpSpecId::REGOLITH, false));
     assert_eq!(run.context_tx.caller(), BLACKLIST_TEST_CALLER);
     assert_eq!(run.context_tx.source_hash(), Some(BLACKLIST_TEST_SOURCE));
-    assert_eq!(run.context_tx.mint(), Some(10));
+    assert_eq!(run.context_tx.mint(), Some(U256::from(10)));
     assert_eq!(run.context_tx.gas_limit(), BLACKLIST_TEST_GAS_LIMIT);
     assert_single_alert(&events, &ExpectedAlert::without_enveloped_tx(10));
 }
@@ -380,7 +384,7 @@ fn hit_with_enveloped_deposit_logs_deposit_hash() {
         source_hash: BLACKLIST_TEST_SOURCE,
         from: BLACKLIST_TEST_CALLER,
         to: TxKind::Call(BLACKLIST_TEST_TARGET),
-        mint: 10,
+        mint: U256::from(10),
         value: U256::from(7),
         gas_limit: BLACKLIST_TEST_GAS_LIMIT,
         is_system_transaction: false,
@@ -531,7 +535,7 @@ fn non_blacklist_failed_deposit_emits_no_alert() {
         },
         deposit: DepositTransactionParts {
             source_hash: BLACKLIST_TEST_SOURCE,
-            mint: Some(10),
+            mint: Some(U256::from(10)),
             is_system_transaction: false,
         },
         ..Default::default()

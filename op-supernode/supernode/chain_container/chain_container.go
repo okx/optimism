@@ -10,12 +10,14 @@ import (
 	"sync/atomic"
 	"time"
 
+	optypes "github.com/ethereum-optimism/optimism/op-core/types"
 	opnodecfg "github.com/ethereum-optimism/optimism/op-node/config"
 	rollupNode "github.com/ethereum-optimism/optimism/op-node/node"
 	"github.com/ethereum-optimism/optimism/op-node/node/safedb"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	oplog "github.com/ethereum-optimism/optimism/op-service/log"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum-optimism/optimism/op-supernode/config"
@@ -25,12 +27,8 @@ import (
 	"github.com/ethereum-optimism/optimism/op-supernode/supernode/resources"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
-	gethlog "github.com/ethereum/go-ethereum/log"
 	"github.com/prometheus/client_golang/prometheus"
 )
-
-const virtualNodeVersion = "0.1.0"
 
 const (
 	// defaultWaitReadyPoll is the polling interval used by
@@ -94,7 +92,7 @@ type ChainContainer interface {
 	VerifierCurrentL1() (eth.BlockID, bool)
 	// FetchReceipts fetches the receipts for a given block by hash.
 	// Returns block info and receipts, or an error if the block or receipts cannot be fetched.
-	FetchReceipts(ctx context.Context, blockHash eth.BlockID) (eth.BlockInfo, types.Receipts, error)
+	FetchReceipts(ctx context.Context, blockHash eth.BlockID) (eth.BlockInfo, optypes.Receipts, error)
 	// BlockTime returns the block time in seconds for this chain.
 	BlockTime() uint64
 	// PruneDeniedAtOrAfterTimestamp removes deny-list entries with DecisionTimestamp >= timestamp.
@@ -150,7 +148,7 @@ type InteropChain interface {
 	WaitReady(ctx context.Context) error
 }
 
-type virtualNodeFactory func(cfg *opnodecfg.Config, log gethlog.Logger, initOverrides *rollupNode.InitializationOverrides, appVersion string, superAuthority rollup.SuperAuthority) virtual_node.VirtualNode
+type virtualNodeFactory func(cfg *opnodecfg.Config, log oplog.Logger, initOverrides *rollupNode.InitializationOverrides, appVersion string, superAuthority rollup.SuperAuthority) virtual_node.VirtualNode
 
 // RPCRouterGate is the chain container's narrow view of the shared RPC router.
 // It lets containers swap per-chain handlers while also controlling when the
@@ -182,7 +180,7 @@ type simpleChainContainer struct {
 	stop               atomic.Bool
 	resetting          atomic.Bool
 	stopped            chan struct{}
-	log                gethlog.Logger
+	log                oplog.Logger
 	chainID            eth.ChainID
 	initOverload       *rollupNode.InitializationOverrides     // Base shared resources for all virtual nodes
 	rpcHandler         *oprpc.Handler                          // Current per-chain RPC handler instance
@@ -209,13 +207,14 @@ var _ InteropChain = (*simpleChainContainer)(nil)
 func NewChainContainer(
 	chainID eth.ChainID,
 	vncfg *opnodecfg.Config,
-	log gethlog.Logger,
+	log oplog.Logger,
 	cfg config.CLIConfig,
 	initOverload *rollupNode.InitializationOverrides,
 	rpcHandler *oprpc.Handler,
 	rpcRouter RPCRouterGate,
 	addMetricsRegistry func(key string, g prometheus.Gatherer),
 	metrics *resources.SupernodeMetrics,
+	appVersion string,
 ) (InteropChain, error) {
 	if metrics == nil {
 		metrics = resources.NewSupernodeMetrics()
@@ -230,7 +229,7 @@ func NewChainContainer(
 		rpcHandler:         rpcHandler,
 		rpcRouter:          rpcRouter,
 		addMetricsRegistry: addMetricsRegistry,
-		appVersion:         virtualNodeVersion,
+		appVersion:         appVersion,
 		virtualNodeFactory: defaultVirtualNodeFactory,
 		metrics:            metrics,
 	}
@@ -243,12 +242,11 @@ func NewChainContainer(
 		}
 	}
 	// Initialize the deny list for block invalidation
-	denyListPath := c.subPath("denylist")
-	if denyList, err := OpenDenyList(denyListPath); err != nil {
-		log.Error("failed to open deny list", "err", err)
-	} else {
-		c.denyList = denyList
+	denyList, err := OpenDenyList(c.subPath("denylist"))
+	if err != nil {
+		return nil, fmt.Errorf("failed to open deny list for chain %s: %w", chainID, err)
 	}
+	c.denyList = denyList
 	// Set up the interop engine controller. The connection is dialed lazily, so setup never
 	// blocks on or fails because of an unreachable L2 engine at startup -- the client connects
 	// on first use and reconnects on demand. This is what lets interop recover once the EL comes
@@ -301,7 +299,7 @@ func (c *simpleChainContainer) registeredVerifier() activity.VerificationActivit
 }
 
 // defaultVirtualNodeFactory is the default factory that creates a real VirtualNode
-func defaultVirtualNodeFactory(cfg *opnodecfg.Config, log gethlog.Logger, initOverload *rollupNode.InitializationOverrides, appVersion string, superAuthority rollup.SuperAuthority) virtual_node.VirtualNode {
+func defaultVirtualNodeFactory(cfg *opnodecfg.Config, log oplog.Logger, initOverload *rollupNode.InitializationOverrides, appVersion string, superAuthority rollup.SuperAuthority) virtual_node.VirtualNode {
 	initOverload.SuperAuthority = superAuthority
 	return virtual_node.NewVirtualNode(cfg, log, initOverload, appVersion)
 }
@@ -664,16 +662,23 @@ func (c *simpleChainContainer) OptimisticAt(ctx context.Context, ts uint64) (l2,
 }
 
 // OptimisticOutputAtTimestamp returns the OutputV0 for the "optimistic" L2 block at the given timestamp.
-// If the block at this height has been denied (invalidated and replaced), the optimistic output
-// is the original (pre-replacement) block's output from the deny list — because optimistically
-// the block would not have been replaced. Otherwise it returns the current local safe block's output.
+// If the block at this height has been denied (invalidated and replaced) and was produced at exactly
+// this timestamp, the optimistic output is the original (pre-replacement) block's output from the deny
+// list — because optimistically the block would not have been replaced. Otherwise it returns the
+// current local safe block's output.
 func (c *simpleChainContainer) OptimisticOutputAtTimestamp(ctx context.Context, ts uint64) (*eth.OutputV0, error) {
 	blockNum, err := c.TimestampToBlockNumber(ctx, ts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to convert timestamp to block number: %w", err)
 	}
+	blockTs, err := c.BlockNumberToTimestamp(ctx, blockNum)
+	if err != nil {
+		return nil, fmt.Errorf("failed to convert block number to timestamp: %w", err)
+	}
 
-	if c.denyList != nil {
+	// Optimistic means the block as originally built, at the timestamp it was produced. Between a
+	// slower chain's blocks (blockTs < ts), the chain has no new block, so use the canonical state.
+	if c.denyList != nil && blockTs == ts {
 		outV0, err := c.denyList.LastDeniedOutputV0(blockNum)
 		if err != nil {
 			return nil, fmt.Errorf("failed to query deny list at height %d: %w", blockNum, err)
@@ -701,7 +706,7 @@ func (c *simpleChainContainer) PayloadByNumber(ctx context.Context, number uint6
 	return c.engine.PayloadByNumber(ctx, number)
 }
 
-func (c *simpleChainContainer) FetchReceipts(ctx context.Context, blockID eth.BlockID) (eth.BlockInfo, types.Receipts, error) {
+func (c *simpleChainContainer) FetchReceipts(ctx context.Context, blockID eth.BlockID) (eth.BlockInfo, optypes.Receipts, error) {
 	if c.engine == nil {
 		return nil, nil, engine_controller.ErrNoEngineClient
 	}
@@ -752,23 +757,38 @@ func (c *simpleChainContainer) RewindEngine(ctx context.Context, target *eth.Exe
 	if target == nil || target.ExecutionPayload == nil {
 		return engine_controller.ErrRewindNilTarget
 	}
+	start := time.Now()
+	if c.metrics != nil {
+		defer func() {
+			c.metrics.ChainRewindDuration.WithLabelValues(c.chainID.String()).Observe(time.Since(start).Seconds())
+		}()
+	}
+	recordFailure := func(stage string) {
+		if c.metrics != nil {
+			c.metrics.ChainRewindFailures.WithLabelValues(c.chainID.String(), stage).Inc()
+		}
+	}
 	timestamp := uint64(target.ExecutionPayload.Timestamp)
 	if !c.resetting.CompareAndSwap(false, true) {
+		recordFailure("setup")
 		return fmt.Errorf("reset already in progress")
 	}
 	defer c.resetting.Store(false)
 
 	vn := c.getVN()
 	if vn == nil {
+		recordFailure("setup")
 		return fmt.Errorf("virtual node not initialized")
 	}
 	if c.engine == nil {
+		recordFailure("setup")
 		return fmt.Errorf("engine not initialized")
 	}
 
 	// Pause the container to stop it restarting the vn when we kill it
 	err := c.Pause(ctx)
 	if err != nil {
+		recordFailure("pause")
 		return err
 	}
 	// Always resume the container on return, even if we exit early due to context cancellation
@@ -780,6 +800,7 @@ func (c *simpleChainContainer) RewindEngine(ctx context.Context, target *eth.Exe
 	// stop the vn
 	err = vn.Stop(ctx)
 	if err != nil {
+		recordFailure("stop_vn")
 		return err
 	}
 	c.log.Info("chain_container/RewindEngine: stopped vn")
@@ -789,6 +810,7 @@ retryLoop:
 		err = c.engine.Rewind(ctx, target)
 		switch {
 		case isCriticalRewindError(err):
+			recordFailure("engine_rewind")
 			c.log.Error("chain_container/RewindEngine: critical error", "err", err)
 			return err
 		case err == nil:
@@ -805,6 +827,7 @@ retryLoop:
 			c.log.Error("chain_container/RewindEngine: temporary error", "err", err)
 			select {
 			case <-ctx.Done():
+				recordFailure("engine_rewind")
 				return ctx.Err()
 			case <-time.After(time.Second):
 			}
@@ -819,6 +842,7 @@ retryLoop:
 	// resume the chain container to trigger a new vn to be started
 	err = c.Resume(ctx)
 	if err != nil {
+		recordFailure("resume")
 		return err
 	}
 
@@ -828,6 +852,7 @@ retryLoop:
 	// that window 503s on the router gate. Symmetric with the post-Resume
 	// barrier in interop.applyPendingTransition.
 	if err := c.WaitReady(ctx); err != nil {
+		recordFailure("wait_ready")
 		return fmt.Errorf("RewindEngine: VN not ready after resume: %w", err)
 	}
 	c.log.Info("chain_container/RewindEngine: resumed container, VN ready")

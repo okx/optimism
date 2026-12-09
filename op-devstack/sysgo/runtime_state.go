@@ -2,17 +2,16 @@ package sysgo
 
 import (
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
-	"github.com/ethereum-optimism/optimism/op-chain-ops/interopgen/config"
 	challengerconfig "github.com/ethereum-optimism/optimism/op-challenger/config"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/vm"
 	coredepset "github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-devstack/shared/rustbin"
-	"github.com/ethereum-optimism/optimism/op-faucet/faucet"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-test-sequencer/sequencer"
@@ -59,15 +58,22 @@ type SyncTesterRuntime struct {
 	CL L2CLNode
 }
 
-type FlashblocksRuntimeSupport struct {
-	Builder     *OPRBuilderNode
-	RollupBoost *RollupBoostNode
+// SingleChainInteropSupport is set on a single-chain runtime whose chain runs interop at genesis
+// (PresetConfig.InteropAtGenesis, or a no-supernode interop runtime).
+type SingleChainInteropSupport struct {
+	Migration *interopMigrationState
+	// DependencySet is the chain's interop dependency set, which every CL of the chain needs.
+	DependencySet *coredepset.StaticConfigDependencySet
 }
 
-type SingleChainInteropSupport struct {
-	Migration     *interopMigrationState
-	FullConfigSet config.FullConfigSetMerged
-	DependencySet coredepset.DependencySet
+// dependencySet returns the dependency set a CL of the chain starts with: nil when s is nil, as
+// on a chain without interop. op-deployer generates a dependency set either way, but a chain
+// without interop starts its CLs without one.
+func (s *SingleChainInteropSupport) dependencySet() coredepset.DependencySet {
+	if s == nil {
+		return nil
+	}
+	return s.DependencySet
 }
 
 type SingleChainRuntime struct {
@@ -85,17 +91,17 @@ type SingleChainRuntime struct {
 	L2Batcher    *L2Batcher
 	L2Proposer   *L2Proposer
 	L2Challenger *L2Challenger
+	// ZKChallengerSuperRootRPCProxy is set when the runtime starts a ZK challenger.
+	ZKChallengerSuperRootRPCProxy *StallableProxy
 
-	FaucetService *faucet.Service
 	TimeTravel    *clock.AdvancingClock
 	TestSequencer *TestSequencerRuntime
 
-	Nodes       map[string]*SingleChainNodeRuntime
-	SyncTester  *SyncTesterRuntime
-	Conductors  map[string]*Conductor
-	Flashblocks *FlashblocksRuntimeSupport
-	Interop     *SingleChainInteropSupport
-	P2PEnabled  bool
+	Nodes      map[string]*SingleChainNodeRuntime
+	SyncTester *SyncTesterRuntime
+	Conductors map[string]*Conductor
+	Interop    *SingleChainInteropSupport
+	P2PEnabled bool
 }
 
 func (r *SingleChainRuntime) VMConfig(t devtest.T, dir string) *vm.Config {
@@ -147,7 +153,6 @@ type MultiChainNodeRuntime struct {
 type MultiChainRuntime struct {
 	Keys          devkeys.Keys
 	Migration     *interopMigrationState
-	FullConfigSet config.FullConfigSetMerged
 	DependencySet coredepset.DependencySet
 
 	L1Network *L1Network
@@ -158,11 +163,34 @@ type MultiChainRuntime struct {
 
 	Supernode *SuperNode
 
-	FaucetService      *faucet.Service
 	TimeTravel         *clock.AdvancingClock
 	TestSequencer      *TestSequencerRuntime
 	L2ChallengerConfig *challengerconfig.Config
+	startZKProposerFn  func() *ZKProposerRuntime
+	zkProposer         *ZKProposerRuntime
 	DelaySeconds       uint64
 	InteropFilter      *InteropFilter // nil if not using interop filter
 	SyncTester         *SyncTesterRuntime
+}
+
+// StartZKProposer starts the configured op-zk-proposer. It is intended for
+// tests that seed dispute games with WithoutHonestProposer before allowing the
+// proposer to observe them.
+func (r *MultiChainRuntime) StartZKProposer(t devtest.T) *ZKProposerRuntime {
+	proposer, err := r.startZKProposerRuntime()
+	t.Require().NoError(err)
+	return proposer
+}
+
+func (r *MultiChainRuntime) startZKProposerRuntime() (*ZKProposerRuntime, error) {
+	if r.startZKProposerFn == nil {
+		if r.zkProposer != nil {
+			return nil, errors.New("ZK proposer is already started")
+		}
+		return nil, errors.New("ZK proposer is not configured")
+	}
+	start := r.startZKProposerFn
+	r.startZKProposerFn = nil
+	r.zkProposer = start()
+	return r.zkProposer, nil
 }

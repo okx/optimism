@@ -8,7 +8,7 @@ coverage.json
 **/lcov-all.info
 
 # Rust files
-**/target
+rust/**/target*
 
 yarn-error.log
 .yarn/*
@@ -90,12 +90,9 @@ test-pp-op/fakemainnet.env
 
 .tool-versions
 
-# Rust files
-**/target
-
 # Locally-built superchain bundles, generated from the superchain-registry submodule.
 # The binary archives are gitignored; only their .sha256 (and generated text) are committed.
-op-core/superchain/superchain-configs.zip
+op-core/**/superchain-configs.zip
 
 .cargo/config.toml
 rust/op-reth/crates/chainspec/res/superchain-configs.tar
@@ -113,3 +110,5 @@ go.kms.sum
 /op-rbuilder/
 /rollup-boost/
 /packages/contracts-bedrock/lib/superchain-registry/
+# Local Zed editor settings.
+.zed/

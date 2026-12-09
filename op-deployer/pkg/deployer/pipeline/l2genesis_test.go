@@ -7,6 +7,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-core/devfeatures"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/artifacts"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard"
+	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/standard/registry"
 	"github.com/ethereum-optimism/optimism/op-deployer/pkg/deployer/state"
 	op_service "github.com/ethereum-optimism/optimism/op-service"
 	"github.com/ethereum/go-ethereum/common"
@@ -15,71 +16,25 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestBuildDevFeatureBitmap(t *testing.T) {
-	interopBit := devfeatures.OptimismPortalInteropFlag
+func TestDevFeatureBitmapOverride(t *testing.T) {
+	bitmap := devfeatures.OPPrivateFlag
 
 	tests := []struct {
 		name       string
-		useInterop bool
-		bitmap     any
-		wantError  bool
+		override   any
 		wantBitmap common.Hash
 	}{
-		{
-			name:       "UseInterop=true, interop bit set: interop enabled",
-			useInterop: true,
-			bitmap:     interopBit,
-			wantError:  false,
-			wantBitmap: interopBit,
-		},
-		{
-			name:       "UseInterop=true, interop bit not set: interop not enabled",
-			useInterop: true,
-			bitmap:     common.Hash{},
-			wantError:  true,
-		},
-		{
-			name:       "UseInterop=false, interop bit set: interop not enabled",
-			useInterop: false,
-			bitmap:     interopBit,
-			wantError:  true,
-		},
-		{
-			name:       "UseInterop=false, interop bit not set: no-op",
-			useInterop: false,
-			bitmap:     common.Hash{},
-			wantError:  false,
-			wantBitmap: common.Hash{},
-		},
-		{
-			name:       "UseInterop=true, interop bit set (using hex string): interop enabled",
-			useInterop: true,
-			bitmap:     interopBit.Hex(),
-			wantError:  false,
-			wantBitmap: interopBit,
-		},
-		{
-			name:       "UseInterop=false, interop bit not set (using hex string): no-op",
-			useInterop: false,
-			bitmap:     common.Hash{}.Hex(),
-			wantError:  false,
-			wantBitmap: common.Hash{},
-		},
+		{name: "hash", override: bitmap, wantBitmap: bitmap},
+		{name: "hex string", override: bitmap.Hex(), wantBitmap: bitmap},
+		{name: "not set", override: nil, wantBitmap: common.Hash{}},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			intent := &state.Intent{
 				L1ContractsLocator:    &artifacts.Locator{},
-				UseInterop:            tt.useInterop,
-				GlobalDeployOverrides: map[string]any{"devFeatureBitmap": tt.bitmap},
+				GlobalDeployOverrides: map[string]any{"devFeatureBitmap": tt.override},
 			}
-			result, err := buildDevFeatureBitmap(intent)
-			if tt.wantError {
-				require.Error(t, err)
-			} else {
-				require.NoError(t, err)
-				require.Equal(t, tt.wantBitmap, result)
-			}
+			require.Equal(t, tt.wantBitmap, devFeatureBitmapOverride(intent))
 		})
 	}
 }
@@ -102,7 +57,7 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 			expectError:       false,
 			expectedOverrides: defaultOverrides(),
 			expectedSchedule: func() *genesis.UpgradeScheduleDeployConfig {
-				return standard.DefaultHardforkSchedule()
+				return registry.DefaultHardforkSchedule()
 			},
 		},
 		{
@@ -119,7 +74,7 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 				return defaults
 			}(),
 			expectedSchedule: func() *genesis.UpgradeScheduleDeployConfig {
-				return standard.DefaultHardforkSchedule()
+				return registry.DefaultHardforkSchedule()
 			},
 		},
 		{
@@ -157,7 +112,7 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 				GovernanceTokenOwner:                     common.HexToAddress("0x1111111111111111111111111111111111111111"),
 			},
 			expectedSchedule: func() *genesis.UpgradeScheduleDeployConfig {
-				sched := standard.DefaultHardforkSchedule()
+				sched := registry.DefaultHardforkSchedule()
 				sched.L2GenesisLagoonTimeOffset = op_service.U64UtilPtr(0x1234)
 				return sched
 			},
@@ -200,7 +155,7 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 				GovernanceTokenOwner:                     common.HexToAddress("0x1111111111111111111111111111111111111111"),
 			},
 			expectedSchedule: func() *genesis.UpgradeScheduleDeployConfig {
-				sched := standard.DefaultHardforkSchedule()
+				sched := registry.DefaultHardforkSchedule()
 				sched.L2GenesisLagoonTimeOffset = op_service.U64UtilPtr(0x1234)
 				return sched
 			},
@@ -217,7 +172,7 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 			expectError:       false,
 			expectedOverrides: defaultOverrides(),
 			expectedSchedule: func() *genesis.UpgradeScheduleDeployConfig {
-				schedule := standard.DefaultHardforkSchedule()
+				schedule := registry.DefaultHardforkSchedule()
 				schedule.L2GenesisLagoonTimeOffset = op_service.U64UtilPtr(0)
 				return schedule
 			},
@@ -236,4 +191,17 @@ func TestCalculateL2GenesisOverrides(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSettlementChainIDOverride(t *testing.T) {
+	intent := &state.Intent{L1ContractsLocator: &artifacts.Locator{}}
+	chainIntent := &state.ChainIntent{DeployOverrides: map[string]any{"settlementChainId": 1337}}
+	overrides, _, err := calculateL2GenesisOverrides(intent, chainIntent)
+	require.NoError(t, err)
+	require.Equal(t, uint64(1337), overrides.SettlementChainID, "a chain override sets the settlement chain ID")
+
+	opPrivate := devfeatures.EnableDevFeature(common.Hash{}, devfeatures.OPPrivateFlag)
+	require.NoError(t, checkSettlementChainIDOverride(opPrivate, 1337))
+	require.NoError(t, checkSettlementChainIDOverride(common.Hash{}, 0), "a public chain needs no dev feature")
+	require.ErrorContains(t, checkSettlementChainIDOverride(common.Hash{}, 1337), "needs the OP_PRIVATE dev feature")
 }

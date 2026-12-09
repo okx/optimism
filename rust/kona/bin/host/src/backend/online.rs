@@ -8,18 +8,31 @@ use kona_preimage::{
     errors::{PreimageOracleError, PreimageOracleResult},
 };
 use kona_proof::{Hint, errors::HintParsingError};
-use std::{collections::HashSet, hash::Hash, str::FromStr, sync::Arc};
+use std::{hash::Hash, str::FromStr, sync::Arc, time::Duration};
 use tokio::sync::RwLock;
 use tracing::{debug, error, trace};
+
+const INITIAL_RETRY_DELAY: Duration = Duration::from_millis(100);
+const MAX_RETRY_DELAY: Duration = Duration::from_secs(5);
 
 /// The [`OnlineHostBackendCfg`] trait is used to define the type configuration for the
 /// [`OnlineHostBackend`].
 pub trait OnlineHostBackendCfg {
     /// The hint type describing the range of hints that can be received.
-    type HintType: FromStr<Err = HintParsingError> + Hash + Eq + PartialEq + Clone + Send + Sync;
+    type HintType: FromStr<Err = HintParsingError>
+        + Hash
+        + Eq
+        + PartialEq
+        + Clone
+        + Send
+        + Sync
+        + 'static;
 
     /// The providers that are used to fetch data in response to hints.
     type Providers: Send + Sync;
+
+    /// Hint types treated as high-level (see `OnlineHostBackend::last_high_level_hint`).
+    const HIGH_LEVEL_HINTS: &'static [Self::HintType];
 }
 
 /// A [`HintHandler`] is an interface for receiving hints, fetching remote data, and storing it in
@@ -54,8 +67,6 @@ where
     kv: SharedKeyValueStore,
     /// The providers that are used to fetch data in response to hints.
     providers: C::Providers,
-    /// Hint types treated as "high-level" (see [`Self::last_high_level_hint`]).
-    high_level_hint_types: HashSet<C::HintType>,
     /// The latest high-level hint. High-level hints bulk-populate the key-value store, so rather
     /// than being fetched once on receipt the latest is retained and tried before
     /// [`Self::last_hint`] on every [`Self::get_preimage`] attempt: cleared once it succeeds (its
@@ -80,18 +91,10 @@ where
             cfg,
             kv,
             providers,
-            high_level_hint_types: HashSet::default(),
             last_high_level_hint: Arc::new(RwLock::new(None)),
             last_hint: Arc::new(RwLock::new(None)),
             _hint_handler: std::marker::PhantomData,
         }
-    }
-
-    /// Registers a hint type as "high-level": rather than being fetched once and discarded, the
-    /// latest hint of this type is retained and tried first by the `get_preimage` retry loop.
-    pub fn with_high_level_hint(mut self, hint_type: C::HintType) -> Self {
-        self.high_level_hint_types.insert(hint_type);
-        self
     }
 }
 
@@ -108,7 +111,7 @@ where
         let parsed_hint = hint
             .parse::<Hint<C::HintType>>()
             .map_err(|e| PreimageOracleError::HintParseFailed(e.to_string()))?;
-        if self.high_level_hint_types.contains(&parsed_hint.ty) {
+        if C::HIGH_LEVEL_HINTS.contains(&parsed_hint.ty) {
             debug!(target: "host_backend", "High-level hint received; retaining {hint}");
             self.last_high_level_hint.write().await.replace(parsed_hint);
         } else {
@@ -137,6 +140,7 @@ where
         drop(kv_lock);
 
         // Use a loop to keep retrying the prefetch as long as the key is not found
+        let mut retry_delay = INITIAL_RETRY_DELAY;
         while preimage.is_none() {
             // Try the retained high-level hint first (see `last_high_level_hint`).
             let high_level_hint = self.last_high_level_hint.read().await.clone();
@@ -153,7 +157,7 @@ where
                         }
                     }
                     Err(e) => {
-                        error!(target: "host_backend", "Failed to prefetch high-level hint: {e}");
+                        error!(target: "host_backend", "Failed to prefetch high-level hint: {e:#}");
                     }
                 }
             }
@@ -163,12 +167,17 @@ where
                 if let Err(e) =
                     H::fetch_hint(hint, &self.cfg, &self.providers, self.kv.clone()).await
                 {
-                    error!(target: "host_backend", "Failed to prefetch hint: {e}");
-                    continue;
+                    error!(target: "host_backend", "Failed to prefetch hint: {e:#}");
+                } else {
+                    preimage = self.kv.read().await.get(key.into());
+                    if preimage.is_some() {
+                        break;
+                    }
                 }
-
-                preimage = self.kv.read().await.get(key.into());
             }
+
+            tokio::time::sleep(retry_delay).await;
+            retry_delay = retry_delay.saturating_mul(2).min(MAX_RETRY_DELAY);
         }
 
         preimage.ok_or(PreimageOracleError::KeyNotFound)
@@ -206,6 +215,8 @@ mod tests {
     impl OnlineHostBackendCfg for TestCfg {
         type HintType = TestHint;
         type Providers = TestProviders;
+
+        const HIGH_LEVEL_HINTS: &'static [TestHint] = &[TestHint::HighLevel];
     }
 
     /// Configures the mock [`HintHandler`]. The attempt counters are behind `Arc`s so a test can
@@ -233,6 +244,7 @@ mod tests {
     impl HintHandler for TestHintHandler {
         type Cfg = TestCfg;
 
+        #[allow(clippy::branches_sharing_code)]
         async fn fetch_hint(
             hint: Hint<TestHint>,
             _cfg: &TestCfg,
@@ -270,14 +282,14 @@ mod tests {
     fn new_backend(providers: TestProviders) -> OnlineHostBackend<TestCfg, TestHintHandler> {
         let kv: SharedKeyValueStore = Arc::new(RwLock::new(MemoryKeyValueStore::new()));
         OnlineHostBackend::new(TestCfg, kv, providers, TestHintHandler)
-            .with_high_level_hint(TestHint::HighLevel)
     }
 
     /// The core regression: a transient high-level (witness) fetch failure is retried by the
     /// `get_preimage` loop until it succeeds, rather than being surfaced as a permanent error that
     /// forces a fall-through to the unsupported `debug_dbGet`.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn high_level_hint_retried_until_success_then_cleared() {
+        let start = tokio::time::Instant::now();
         let (key, target) = target_key();
         let high_level_attempts = Arc::new(AtomicUsize::new(0));
         let backend = new_backend(TestProviders {
@@ -299,6 +311,7 @@ mod tests {
             3,
             "should fail twice then succeed on the third attempt"
         );
+        assert_eq!(start.elapsed(), Duration::from_millis(300));
         assert!(
             backend.last_high_level_hint.read().await.is_none(),
             "high-level hint should be cleared once it succeeds"
@@ -368,8 +381,9 @@ mod tests {
 
     /// A high-level hint that keeps failing (e.g. an unimplemented `debug_executePayload`) is
     /// retried and kept, but never blocks the fine-grained fallback that still serves the key.
-    #[tokio::test]
+    #[tokio::test(start_paused = true)]
     async fn fine_grained_fallback_survives_failing_high_level_hint() {
+        let start = tokio::time::Instant::now();
         let (key, target) = target_key();
         let high_level_attempts = Arc::new(AtomicUsize::new(0));
         let low_level_attempts = Arc::new(AtomicUsize::new(0));
@@ -388,6 +402,7 @@ mod tests {
         let preimage = backend.get_preimage(key).await.unwrap();
 
         assert_eq!(preimage, b"node".to_vec());
+        assert_eq!(start.elapsed(), Duration::ZERO);
         assert!(high_level_attempts.load(Ordering::SeqCst) >= 1);
         assert!(low_level_attempts.load(Ordering::SeqCst) >= 1);
         assert!(

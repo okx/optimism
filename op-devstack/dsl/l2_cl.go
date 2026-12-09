@@ -19,7 +19,13 @@ import (
 
 	safety "github.com/ethereum-optimism/optimism/op-service/eth/safety"
 	"github.com/ethereum/go-ethereum/common"
+	"github.com/libp2p/go-libp2p/core/peer"
 )
+
+// errNoChainHeadForLevel is returned for safety levels that name no chain head, either
+// because the level classifies individual messages (safety.CrossUnsafe) or because it is
+// not a level at all.
+var errNoChainHeadForLevel = errors.New("no chain head for safety level")
 
 // L2CLNode wraps a stack.L2CLNode interface for DSL operations
 type L2CLNode struct {
@@ -139,6 +145,62 @@ func (cl *L2CLNode) SetSequencerRecoverMode(b bool) error {
 	return cl.inner.RollupAPI().SetRecoverMode(cl.ctx, b)
 }
 
+// OverrideLeader disables the node's conductor interactions so its sequencer
+// can run in non-HA mode during disaster recovery. The override cannot be
+// cleared through the node's admin API.
+func (cl *L2CLNode) OverrideLeader() {
+	err := cl.inner.RollupAPI().OverrideLeader(cl.ctx)
+	cl.require.NoError(err, "Expected to be able to override conductor leadership on the node")
+	cl.log.Info("Overrode conductor leadership on node", "chain", cl.ChainID())
+}
+
+// StartSequencerAt starts sequencing from the given unsafe-head hash.
+func (cl *L2CLNode) StartSequencerAt(head common.Hash) error {
+	return cl.inner.RollupAPI().StartSequencer(cl.ctx, head)
+}
+
+// sequencerActive fetches the sequencer active-state and returns the RPC
+// error, if any. Internal callers in retry/eventually loops use this so a
+// transient RPC timeout counts as a retry rather than an instant FailNow.
+func (cl *L2CLNode) sequencerActive() (bool, error) {
+	ctx, cancel := context.WithTimeout(cl.ctx, DefaultTimeout)
+	defer cancel()
+	return cl.inner.RollupAPI().SequencerActive(ctx)
+}
+
+// SequencerActive reports whether this node's sequencer is active.
+func (cl *L2CLNode) SequencerActive() bool {
+	active, err := cl.sequencerActive()
+	cl.require.NoError(err, "Failed to fetch sequencer active status")
+	return active
+}
+
+// AwaitSequencerActive waits until this node's sequencer is active.
+func (cl *L2CLNode) AwaitSequencerActive() {
+	cl.awaitSequencerActive(true)
+}
+
+// AwaitSequencerInactive waits until this node's sequencer is inactive.
+func (cl *L2CLNode) AwaitSequencerInactive() {
+	cl.awaitSequencerActive(false)
+}
+
+func (cl *L2CLNode) awaitSequencerActive(want bool) {
+	err := retry.Do0(cl.ctx, conductorSettleAttempts, retry.Fixed(2*time.Second), func() error {
+		active, err := cl.sequencerActive()
+		if err != nil {
+			return err
+		}
+		if active != want {
+			cl.log.Info("Waiting for sequencer active-state", "node", cl, "want", want, "current", active)
+			return fmt.Errorf("sequencer of %s active is %v, want %v", cl, active, want)
+		}
+		return nil
+	})
+	cl.require.NoErrorf(err, "sequencer of %s never reached active=%v", cl, want)
+	cl.log.Info("Sequencer reached active-state", "node", cl, "active", want)
+}
+
 // syncStatus fetches the L2CL sync status and returns the RPC error, if any.
 // Internal callers in retry/eventually loops use this so a transient RPC timeout
 // counts as a retry rather than an instant FailNow.
@@ -154,6 +216,13 @@ func (cl *L2CLNode) SyncStatus() *eth.SyncStatus {
 	return syncStatus
 }
 
+// OutputAtBlock returns the output response for a block number.
+func (cl *L2CLNode) OutputAtBlock(blockNumber uint64) *eth.OutputResponse {
+	output, err := cl.inner.RollupAPI().OutputAtBlock(cl.ctx, blockNumber)
+	cl.require.NoError(err, "failed to fetch output at block %d", blockNumber)
+	return output
+}
+
 // headBlockRef is the error-returning variant of HeadBlockRef, for use inside
 // retry/eventually loops.
 func (cl *L2CLNode) headBlockRef(lvl safety.Level) (eth.L2BlockRef, error) {
@@ -161,6 +230,12 @@ func (cl *L2CLNode) headBlockRef(lvl safety.Level) (eth.L2BlockRef, error) {
 	if err != nil {
 		return eth.L2BlockRef{}, err
 	}
+	return syncStatusHead(syncStatus, lvl)
+}
+
+// syncStatusHead picks the chain head of the given safety level out of a sync status.
+// Levels that do not label a chain head are rejected.
+func syncStatusHead(syncStatus *eth.SyncStatus, lvl safety.Level) (eth.L2BlockRef, error) {
 	switch lvl {
 	case safety.Finalized:
 		return syncStatus.FinalizedL2, nil
@@ -168,12 +243,10 @@ func (cl *L2CLNode) headBlockRef(lvl safety.Level) (eth.L2BlockRef, error) {
 		return syncStatus.SafeL2, nil
 	case safety.LocalSafe:
 		return syncStatus.LocalSafeL2, nil
-	case safety.CrossUnsafe:
-		return syncStatus.CrossUnsafeL2, nil
 	case safety.LocalUnsafe:
 		return syncStatus.UnsafeL2, nil
 	default:
-		return eth.L2BlockRef{}, fmt.Errorf("invalid safety level: %v", lvl)
+		return eth.L2BlockRef{}, fmt.Errorf("%w: %v", errNoChainHeadForLevel, lvl)
 	}
 }
 
@@ -302,6 +375,34 @@ func (cl *L2CLNode) ReachedFn(lvl safety.Level, target uint64, attempts int) Che
 				logger.Info("Chain sync status", "current", head.Number)
 				return fmt.Errorf("expected head to advance: %s", lvl)
 			})
+	}
+}
+
+// ReachedWithProgressFn waits for the head at lvl to reach target, but instead
+// of a fixed attempt budget it distinguishes a self-recovering slowdown from a
+// genuinely stuck pipeline. It succeeds as soon as lvl reaches target. It fails
+// when either:
+//   - progressLvl (a strictly more-live head, e.g. LocalUnsafe) has not advanced
+//     for stallTimeout — the node is genuinely wedged, not merely slow; or
+//   - the overall maxWait elapses.
+//
+// This is the "reach a target" analogue of MatchedWithProgressFn. Use it for a
+// catch-up wait whose target head is gated by a pipeline that can transiently
+// stall under load (e.g. CrossSafe catching up after interop resumes, where the
+// EL can be briefly starved) without masking a permanent hang: as long as the
+// chain keeps producing blocks the budget stays generous, but a chain that stops
+// advancing entirely fails fast. Polls every 2s.
+func (cl *L2CLNode) ReachedWithProgressFn(lvl, progressLvl safety.Level, target uint64, maxWait, stallTimeout time.Duration) CheckFunc {
+	return func() error {
+		logger := cl.log.With("name", cl.inner.Name(), "chain", cl.ChainID(), "label", lvl, "progress_label", progressLvl, "target", target)
+		headNum := func(l safety.Level) func() (uint64, error) {
+			return func() (uint64, error) {
+				ref, err := cl.headBlockRef(l)
+				return ref.Number, err
+			}
+		}
+		return awaitHeadWithProgress(cl.ctx, logger, headNum(lvl), headNum(progressLvl), target, maxWait, stallTimeout,
+			fmt.Sprintf("expected head to advance: %s", lvl), progressLvl.String())
 	}
 }
 
@@ -454,8 +555,22 @@ func (cl *L2CLNode) ChainBlockID(chainID eth.ChainID, number uint64) (eth.BlockI
 	return ref.ID(), nil
 }
 
+// SafeHeadAtL1Block asks the node which L2 safe head it had reached as of the given L1 block. A
+// "not found" answer is returned as safedb.ErrNotFound; any other error is returned as is.
+func (cl *L2CLNode) SafeHeadAtL1Block(l1BlockNum uint64) (*eth.SafeHeadResponse, error) {
+	ctx, cancel := context.WithTimeout(cl.ctx, DefaultTimeout)
+	defer cancel()
+	return cl.inner.RollupAPI().SafeHeadAtL1Block(ctx, l1BlockNum)
+}
+
+// SafeHeadRecordAtL1Block returns the safe head recorded at or before the given L1 block, or nil
+// when the SafeDB has no record there. Any other error fails the test.
+func (cl *L2CLNode) SafeHeadRecordAtL1Block(l1BlockNum uint64) *eth.SafeHeadResponse {
+	return cl.safeHeadAtL1Block(l1BlockNum)
+}
+
 func (cl *L2CLNode) safeHeadAtL1Block(l1BlockNum uint64) *eth.SafeHeadResponse {
-	resp, err := cl.inner.RollupAPI().SafeHeadAtL1Block(cl.ctx, l1BlockNum)
+	resp, err := cl.SafeHeadAtL1Block(l1BlockNum)
 	if errors.Is(err, safedb.ErrNotFound) {
 		return nil
 	}
@@ -564,12 +679,19 @@ func (cl *L2CLNode) IsP2PConnected(peer *L2CLNode) {
 	cl.require.NoError(err, "peer not connected")
 }
 
+// WaitForPeerDisconnected waits until peer no longer lists cl among its peers.
 func (cl *L2CLNode) WaitForPeerDisconnected(peer *L2CLNode) {
-	myInfo := cl.PeerInfo()
-	strategy := &retry.ExponentialStrategy{Min: 10 * time.Second, Max: 30 * time.Second, MaxJitter: 250 * time.Millisecond}
+	peer.WaitForPeerIDDropped(cl.PeerInfo().PeerID)
+}
+
+// WaitForPeerIDDropped waits until cl no longer lists id among its peers.
+// Unlike WaitForPeerDisconnected, it queries only cl, so it works after the peer has stopped.
+func (cl *L2CLNode) WaitForPeerIDDropped(id peer.ID) {
+	// A disconnection shows up in the peer list within moments, so poll it quickly.
+	strategy := &retry.ExponentialStrategy{Min: 1 * time.Second, Max: 10 * time.Second, MaxJitter: 250 * time.Millisecond}
 	err := retry.Do0(cl.ctx, 5, strategy, func() error {
-		for _, p := range peer.Peers().Peers {
-			if p.PeerID == myInfo.PeerID {
+		for _, p := range cl.Peers().Peers {
+			if p.PeerID == id {
 				return errors.New("peer still connected")
 			}
 		}
@@ -586,6 +708,16 @@ func WithMinRequiredL2Block(blockNum uint64) func(opts *safeHeadDbMatchOpts) {
 	return func(opts *safeHeadDbMatchOpts) {
 		opts.minRequiredL2Block = &blockNum
 	}
+}
+
+// SafeHeadDBFloor returns the oldest L2 safe-head block number recorded in this node's safe head
+// db. Prefer this over the live safe head when capturing a no-truncation baseline: the live safe
+// head advances per L2 block while the db resolves per L1 origin, so a live sample may not be
+// satisfiable by the db even without truncation.
+func (cl *L2CLNode) SafeHeadDBFloor() uint64 {
+	l1Block := cl.SyncStatus().CurrentL1.Number
+	cl.AwaitMinL1Processed(l1Block) // Ensure this block is fully processed before reading the safe head db
+	return safeHeadDBFloor(cl.t, l1Block, cl)
 }
 
 func (cl *L2CLNode) VerifySafeHeadDatabaseMatches(sourceOfTruth *L2CLNode, args ...func(opts *safeHeadDbMatchOpts)) {

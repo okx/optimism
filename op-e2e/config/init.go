@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
-	"maps"
 	"math/big"
 	"os"
 	"path"
@@ -25,13 +24,13 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-e2e/config/secrets"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/addresses"
 	"github.com/ethereum-optimism/optimism/op-chain-ops/foundry"
 	"github.com/ethereum-optimism/optimism/op-chain-ops/genesis"
 	op_service "github.com/ethereum-optimism/optimism/op-service"
-	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log/logcli"
 
 	_ "embed"
 )
@@ -105,8 +104,7 @@ var (
 	// genesis data. Each alloc type runs a full op-deployer genesis pipeline
 	// across every L2 hardfork mode, which is several minutes of CPU work.
 	// Generating only the alloc types a test binary actually requests keeps a
-	// binary that uses a single alloc type (e.g. the opgeth fuzz targets) from
-	// paying for all of them up front.
+	// binary that uses a single alloc type from paying for all of them up front.
 	allocTypeOnce = make(map[AllocType]*sync.Once)
 )
 
@@ -127,8 +125,8 @@ func ensureAllocType(allocType AllocType) {
 	}
 	once.Do(func() {
 		if errorLogHandler != nil {
-			oplog.SetGlobalLogHandler(errorLogHandler)
-			defer oplog.SetGlobalLogHandler(regularLogHandler)
+			logcli.SetGlobalLogHandler(errorLogHandler)
+			defer logcli.SetGlobalLogHandler(regularLogHandler)
 		}
 		initAllocType(monorepoRoot, allocType)
 	})
@@ -224,16 +222,16 @@ func init() {
 		// We cannot attach a testlog logger,
 		// because the global logger is shared between different independent parallel tests.
 		// Tests that write to a testlogger of another finished test fail.
-		handler = oplog.NewLogHandler(os.Stdout, oplog.CLIConfig{
+		handler = logcli.NewLogHandler(os.Stdout, logcli.CLIConfig{
 			Level:  lvl,
 			Color:  false, // some CI logs do not handle colors well
-			Format: oplog.FormatTerminal,
+			Format: log.FormatTerminal,
 		})
 
-		errHandler = oplog.NewLogHandler(os.Stderr, oplog.CLIConfig{
+		errHandler = logcli.NewLogHandler(os.Stderr, logcli.CLIConfig{
 			Level:  log.LevelError,
 			Color:  false,
-			Format: oplog.FormatTerminal,
+			Format: log.FormatTerminal,
 		})
 	}
 
@@ -243,7 +241,7 @@ func init() {
 	// level to error only while generating.
 	regularLogHandler = handler
 	errorLogHandler = errHandler
-	oplog.SetGlobalLogHandler(handler)
+	logcli.SetGlobalLogHandler(handler)
 }
 
 func initAllocType(root string, allocType AllocType) {
@@ -315,30 +313,13 @@ func initAllocType(root string, allocType AllocType) {
 				}
 			}
 
-			baseUpgradeSchedule := map[string]any{
-				"l2GenesisRegolithTimeOffset": nil,
-				"l2GenesisCanyonTimeOffset":   nil,
-				"l2GenesisDeltaTimeOffset":    nil,
-				"l2GenesisEcotoneTimeOffset":  nil,
-				"l2GenesisFjordTimeOffset":    nil,
-				"l2GenesisGraniteTimeOffset":  nil,
-				"l2GenesisHoloceneTimeOffset": nil,
-				"l2GenesisIsthmusTimeOffset":  nil,
-				"l2GenesisJovianTimeOffset":   nil,
-			}
-
-			upgradeSchedule := new(genesis.UpgradeScheduleDeployConfig)
-			upgradeSchedule.ActivateForkAtGenesis(forks.Name(mode))
-			upgradeOverridesJSON, err := json.Marshal(upgradeSchedule)
+			forkOverrides, err := genesis.ForkOverridesAtGenesis(forks.Name(mode))
 			if err != nil {
-				panic(fmt.Errorf("failed to marshal upgrade schedule: %w", err))
+				panic(fmt.Errorf("failed to configure fork overrides: %w", err))
 			}
-			var upgradeOverrides map[string]any
-			if err := json.Unmarshal(upgradeOverridesJSON, &upgradeOverrides); err != nil {
-				panic(fmt.Errorf("failed to unmarshal upgrade schedule: %w", err))
+			for k, v := range forkOverrides {
+				intent.GlobalDeployOverrides[k] = v
 			}
-			maps.Copy(baseUpgradeSchedule, upgradeOverrides)
-			maps.Copy(intent.GlobalDeployOverrides, baseUpgradeSchedule)
 
 			st := &state.State{
 				Version: 1,
@@ -347,13 +328,14 @@ func initAllocType(root string, allocType AllocType) {
 			if err := deployer.ApplyPipeline(
 				context.Background(),
 				deployer.ApplyPipelineOpts{
-					DeploymentTarget:   deployer.DeploymentTargetGenesis,
-					L1RPCUrl:           "",
-					DeployerPrivateKey: pk,
-					Intent:             intent,
-					State:              st,
-					Logger:             lgr,
-					StateWriter:        pipeline.NoopStateWriter(),
+					DeploymentTarget:      deployer.DeploymentTargetGenesis,
+					L1RPCUrl:              "",
+					DeployerPrivateKey:    pk,
+					Intent:                intent,
+					State:                 st,
+					Logger:                lgr,
+					StateWriter:           pipeline.NoopStateWriter(),
+					DeployMockSP1Verifier: true,
 				},
 			); err != nil {
 				panic(fmt.Errorf("failed to apply pipeline: %w", err))
@@ -458,6 +440,9 @@ func defaultIntent(root string, loc *artifacts.Locator, deployer common.Address,
 			"preimageOracleChallengePeriod":            120,
 			"proofMaturityDelaySeconds":                12,
 			"disputeGameFinalityDelaySeconds":          6,
+			// The implementation bounds must admit the short per-chain delays above.
+			"minProofMaturityDelaySeconds":       1,
+			"minDisputeGameFinalityDelaySeconds": 1,
 		},
 		Chains: []*state.ChainIntent{
 			{

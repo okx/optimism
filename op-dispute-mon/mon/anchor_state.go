@@ -7,9 +7,9 @@ import (
 
 	"github.com/ethereum-optimism/optimism/op-dispute-mon/mon/types"
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching/rpcblock"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 )
 
 type AnchorStateMetrics interface {
@@ -39,7 +39,7 @@ func NewAnchorStateMonitor(logger log.Logger, metrics AnchorStateMetrics, newCon
 
 // CheckAnchorState reads the current anchor state L2 sequence number for every distinct
 // AnchorStateRegistry referenced by the monitored games and records it as a metric.
-func (m *AnchorStateMonitor) CheckAnchorState(ctx context.Context, blockHash common.Hash, games []*types.EnrichedGameData) {
+func (m *AnchorStateMonitor) CheckAnchorState(ctx context.Context, blockHash common.Hash, games []*types.CommonGameData) {
 	seen := make(map[common.Address]bool)
 	for _, game := range games {
 		asr := game.AnchorStateRegistry

@@ -1,10 +1,11 @@
 package proposer
 
 import (
+	"fmt"
 	"testing"
 
 	proposerFlags "github.com/ethereum-optimism/optimism/op-proposer/flags"
-	oplog "github.com/ethereum-optimism/optimism/op-service/log"
+	"github.com/ethereum-optimism/optimism/op-service/log/logcli"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
@@ -19,110 +20,154 @@ func TestValidConfigIsValid(t *testing.T) {
 	require.NoError(t, cfg.Check())
 }
 
-func TestNewConfigReadsSuperNodeRpcs(t *testing.T) {
-	var cfg *CLIConfig
-	app := cli.NewApp()
-	app.Flags = proposerFlags.Flags
-	app.Action = func(ctx *cli.Context) error {
-		cfg = NewConfig(ctx)
-		return nil
+// TestRejectsUnsupportedGameTypes covers the deprecated or unused game types.
+// The ZK game (10) has its own proposer, op-zk-proposer.
+// X Layer: CANNON (0) stays supported, see TestXLayerAcceptsCannonGameType.
+func TestRejectsUnsupportedGameTypes(t *testing.T) {
+	for _, gameType := range []uint32{2, 3, 4, 6, 7, 10, 255, 1337} {
+		t.Run(fmt.Sprintf("GameType%d", gameType), func(t *testing.T) {
+			cfg := validConfig()
+			cfg.DisputeGameType = gameType
+			require.ErrorIs(t, cfg.Check(), ErrUnsupportedGameType)
+		})
 	}
-	err := app.Run([]string{
-		"op-proposer",
-		"--supernode-rpcs", "http://localhost:8882/supernode-a",
-		"--supernode-rpcs", "http://localhost:8883/supernode-b",
-	})
-	require.NoError(t, err)
-	require.Equal(t, []string{
-		"http://localhost:8882/supernode-a",
-		"http://localhost:8883/supernode-b",
-	}, cfg.SuperNodeRpcs)
+}
+
+// X Layer: proposers may target CANNON (0) with a rollup RPC, as they could before the
+// upstream game-type allowlist.
+func TestXLayerAcceptsCannonGameType(t *testing.T) {
+	cfg := validConfig()
+	cfg.DisputeGameType = 0
+	require.NoError(t, cfg.Check())
+
+	cfg.RollupRpc = ""
+	cfg.SuperRootRpcs = []string{"http://localhost:8882/superroot"}
+	require.ErrorIs(t, cfg.Check(), ErrMissingRollupRpc)
+}
+
+func TestNewConfigReadsSuperRootRpcs(t *testing.T) {
+	testCases := []struct {
+		name     string
+		args     []string
+		envName  string
+		expected []string
+	}{
+		{
+			name: "PrimaryFlag",
+			args: []string{
+				"--superroot-rpcs", "http://localhost:8882/superroot-a",
+				"--superroot-rpcs", "http://localhost:8883/superroot-b",
+			},
+			expected: []string{
+				"http://localhost:8882/superroot-a",
+				"http://localhost:8883/superroot-b",
+			},
+		},
+		{
+			name: "LegacyFlagAlias",
+			args: []string{
+				"--supernode-rpcs", "http://localhost:8882/supernode-a",
+				"--supernode-rpcs", "http://localhost:8883/supernode-b",
+			},
+			expected: []string{
+				"http://localhost:8882/supernode-a",
+				"http://localhost:8883/supernode-b",
+			},
+		},
+		{
+			name:     "PrimaryEnvVar",
+			envName:  "OP_PROPOSER_SUPERROOT_RPCS",
+			expected: []string{"http://localhost:8882/superroot"},
+		},
+		{
+			name:     "LegacyEnvVarAlias",
+			envName:  "OP_PROPOSER_SUPERNODE_RPCS",
+			expected: []string{"http://localhost:8882/superroot"},
+		},
+	}
+
+	for _, testCase := range testCases {
+		t.Run(testCase.name, func(t *testing.T) {
+			if testCase.envName != "" {
+				t.Setenv(testCase.envName, testCase.expected[0])
+			}
+
+			var cfg *CLIConfig
+			app := cli.NewApp()
+			app.Flags = proposerFlags.Flags
+			app.Action = func(ctx *cli.Context) error {
+				cfg = NewConfig(ctx)
+				return nil
+			}
+			err := app.Run(append([]string{"op-proposer"}, testCase.args...))
+			require.NoError(t, err)
+			require.Equal(t, testCase.expected, cfg.SuperRootRpcs)
+		})
+	}
 }
 
 func TestRollupRpc(t *testing.T) {
-	// For xlayer: only game types 0 and 1 are supported; higher preInterop types are rejected first.
-	for _, gameType := range []uint32{0, 1} {
-		t.Run("RequiredWithPreInteropGame", func(t *testing.T) {
+	for _, gameType := range outputRootGameTypes {
+		t.Run(fmt.Sprintf("RequiredWithGameType%d", gameType), func(t *testing.T) {
 			cfg := validConfig()
-			cfg.DGFAddress = common.Address{0xaa}.Hex()
-			cfg.ProposalInterval = 20
 			cfg.RollupRpc = ""
-			cfg.SuperNodeRpcs = []string{"http://localhost:8882/supernode"}
+			cfg.SuperRootRpcs = []string{"http://localhost:8882/superroot"}
 			cfg.DisputeGameType = gameType
 			require.ErrorIs(t, cfg.Check(), ErrMissingRollupRpc)
 		})
-	}
 
-	t.Run("UnsupportedForOtherGameTypes", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.DGFAddress = common.Address{0xaa}.Hex()
-		cfg.ProposalInterval = 20
-		cfg.RollupRpc = ""
-		cfg.SuperNodeRpcs = []string{"http://localhost:8882/supernode"}
-		cfg.DisputeGameType = 492743
-		require.ErrorIs(t, cfg.Check(), ErrUnsupportedDisputeGameType)
-	})
-}
-
-func TestSuperNodeRpc(t *testing.T) {
-	// For xlayer: postInterop game types (>1) are rejected by ErrUnsupportedDisputeGameType
-	// before the supernode source check is reached.
-	for _, gameType := range postInteropGameTypes {
-		t.Run("UnsupportedPostInteropGame", func(t *testing.T) {
+		t.Run(fmt.Sprintf("AllowedWithGameType%d", gameType), func(t *testing.T) {
 			cfg := validConfig()
-			cfg.DGFAddress = common.Address{0xaa}.Hex()
-			cfg.ProposalInterval = 20
-			cfg.RollupRpc = ""
-			cfg.SuperNodeRpcs = []string{"http://localhost:8882/supernode"}
+			cfg.RollupRpc = "http://localhost:8882/rollup"
+			cfg.SuperRootRpcs = nil
 			cfg.DisputeGameType = gameType
-			require.ErrorIs(t, cfg.Check(), ErrUnsupportedDisputeGameType)
+			require.NoError(t, cfg.Check())
 		})
 	}
-
-	t.Run("UnsupportedForOtherGameTypes", func(t *testing.T) {
-		cfg := validConfig()
-		cfg.DGFAddress = common.Address{0xaa}.Hex()
-		cfg.ProposalInterval = 20
-		cfg.RollupRpc = ""
-		cfg.SuperNodeRpcs = []string{"http://localhost:8882/supernode"}
-		cfg.DisputeGameType = 492743
-		require.ErrorIs(t, cfg.Check(), ErrUnsupportedDisputeGameType)
-	})
 }
 
-func TestDisallowRollupAndSuperNodeRPC(t *testing.T) {
+func TestSuperRootRpc(t *testing.T) {
+	for _, gameType := range superRootGameTypes {
+		t.Run(fmt.Sprintf("RequiredWithGameType%d", gameType), func(t *testing.T) {
+			cfg := validConfig()
+			cfg.RollupRpc = "http://localhost:8882/rollup"
+			cfg.SuperRootRpcs = nil
+			cfg.DisputeGameType = gameType
+			require.ErrorIs(t, cfg.Check(), ErrMissingSuperRootRpc)
+		})
+
+		t.Run(fmt.Sprintf("AllowedWithGameType%d", gameType), func(t *testing.T) {
+			cfg := validConfig()
+			cfg.RollupRpc = ""
+			cfg.SuperRootRpcs = []string{"http://localhost:8882/superroot"}
+			cfg.DisputeGameType = gameType
+			require.NoError(t, cfg.Check())
+		})
+	}
+}
+
+func TestDisallowRollupAndSuperRootRPC(t *testing.T) {
 	cfg := validConfig()
-	cfg.ProposalInterval = 20
 	cfg.RollupRpc = "http://localhost:8882/rollup"
-	cfg.SuperNodeRpcs = []string{"http://localhost:8882/supernode"}
-	cfg.DisputeGameType = 492743
+	cfg.SuperRootRpcs = []string{"http://localhost:8882/superroot"}
 	require.ErrorIs(t, cfg.Check(), ErrConflictingSource)
-}
-
-func TestRequireSomeRPCSourceForUnknownGameTypes(t *testing.T) {
-	cfg := validConfig()
-	cfg.RollupRpc = ""
-	cfg.SuperNodeRpcs = nil
-	cfg.DisputeGameType = 492743
-	// For xlayer: unknown game types are rejected before the missing source check.
-	require.ErrorIs(t, cfg.Check(), ErrUnsupportedDisputeGameType)
 }
 
 func validConfig() *CLIConfig {
 	return &CLIConfig{
 		L1EthRpc:                     "http://localhost:8888/l1",
 		RollupRpc:                    "http://localhost:8888/l2",
-		SuperNodeRpcs:                nil,
+		SuperRootRpcs:                nil,
 		PollInterval:                 100,
 		AllowNonFinalized:            false,
 		TxMgrConfig:                  txmgr.NewCLIConfig("http://localhost:8888/l1", txmgr.DefaultBatcherFlagValues),
 		RPCConfig:                    oprpc.DefaultCLIConfig(),
-		LogConfig:                    oplog.DefaultCLIConfig(),
+		LogConfig:                    logcli.DefaultCLIConfig(),
 		MetricsConfig:                opmetrics.DefaultCLIConfig(),
 		PprofConfig:                  oppprof.DefaultCLIConfig(),
 		DGFAddress:                   common.Address{0xaa, 0xbb, 0xcc}.Hex(),
 		ProposalInterval:             50,
-		DisputeGameType:              0,
+		DisputeGameType:              8,
 		ActiveSequencerCheckDuration: 0,
 		WaitNodeSync:                 false,
 	}

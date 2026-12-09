@@ -10,8 +10,13 @@ import { ExecuteNUTBundle } from "scripts/upgrade/ExecuteNUTBundle.s.sol";
 import { GenerateNUTBundle } from "scripts/upgrade/GenerateNUTBundle.s.sol";
 
 // Libraries
-import { DevFeatures } from "src/libraries/DevFeatures.sol";
 import { Features } from "src/libraries/Features.sol";
+import { Constants } from "src/libraries/Constants.sol";
+import { Predeploys } from "src/libraries/Predeploys.sol";
+import { EIP1967Helper } from "test/mocks/EIP1967Helper.sol";
+
+// Interfaces
+import { IL2ToL2CrossDomainMessenger } from "interfaces/L2/IL2ToL2CrossDomainMessenger.sol";
 
 // Reuse all test logic from L2ForkUpgrade — only setUp differs
 import {
@@ -37,9 +42,6 @@ abstract contract L2GenesisForkUpgrade_TestInit is L2ForkUpgrade_TestInit {
         // Skip if running against any fork — this test targets local genesis state only
         skipIfForkTest("genesis upgrade test, not for L1 fork");
 
-        // Skip if L2CM dev feature is not enabled
-        skipIfDevFeatureDisabled(DevFeatures.L2CM);
-
         // Skip if running with an unoptimized Foundry profile
         skipIfUnoptimized();
 
@@ -55,10 +57,7 @@ abstract contract L2GenesisForkUpgrade_TestInit is L2ForkUpgrade_TestInit {
         }
 
         // Capture feature flags from deploy config.
-        // Interop predeploys are upgraded only when BOTH the INTEROP sys feature (useInterop) AND
-        // the OPTIMISM_PORTAL_INTEROP dev feature are enabled — mirroring the L2CM gating logic.
-        commonState.isInteropEnabled = deploy.cfg().useInterop()
-            && DevFeatures.isDevFeatureEnabled(deploy.cfg().devFeatureBitmap(), DevFeatures.OPTIMISM_PORTAL_INTEROP);
+        commonState.isInteropEnabled = deploy.cfg().useInterop();
         console.log("L2GenesisForkUpgrade isInteropEnabled", commonState.isInteropEnabled);
 
         commonState.isCustomGasToken = deploy.cfg().useCustomGasToken();
@@ -85,10 +84,7 @@ contract L2GenesisForkUpgrade_Versions_Test is L2GenesisForkUpgrade_TestInit, L2
 
 /// @title L2GenesisForkUpgrade_Initialization_Test
 /// @notice Tests that all initialization configurations are preserved after the upgrade from genesis.
-contract L2GenesisForkUpgrade_Initialization_Test is
-    L2GenesisForkUpgrade_TestInit,
-    L2ForkUpgrade_Initialization_Test
-{
+contract L2GenesisForkUpgrade_Initialization_Test is L2GenesisForkUpgrade_TestInit, L2ForkUpgrade_Initialization_Test {
     function setUp() public override(L2GenesisForkUpgrade_TestInit, L2ForkUpgrade_TestInit) {
         L2GenesisForkUpgrade_TestInit.setUp();
     }
@@ -201,10 +197,7 @@ contract L2GenesisForkUpgrade_Interop_Implementations_Test is
 }
 
 /// @title L2GenesisForkUpgrade_Interop_Events_Test
-contract L2GenesisForkUpgrade_Interop_Events_Test is
-    L2GenesisForkUpgrade_Interop_TestInit,
-    L2ForkUpgrade_Events_Test
-{
+contract L2GenesisForkUpgrade_Interop_Events_Test is L2GenesisForkUpgrade_Interop_TestInit, L2ForkUpgrade_Events_Test {
     function setUp() public override(L2GenesisForkUpgrade_Interop_TestInit, L2ForkUpgrade_TestInit) {
         L2GenesisForkUpgrade_Interop_TestInit.setUp();
     }
@@ -294,15 +287,39 @@ contract L2GenesisForkUpgrade_CGT_Events_Test is L2GenesisForkUpgrade_CGT_TestIn
 }
 
 /// @title L2GenesisForkUpgrade_CGT_GasProfile_Test
-contract L2GenesisForkUpgrade_CGT_GasProfile_Test is
-    L2GenesisForkUpgrade_CGT_TestInit,
-    L2ForkUpgrade_GasProfile_Test
-{
+contract L2GenesisForkUpgrade_CGT_GasProfile_Test is L2GenesisForkUpgrade_CGT_TestInit, L2ForkUpgrade_GasProfile_Test {
     function setUp() public override(L2GenesisForkUpgrade_CGT_TestInit, L2ForkUpgrade_TestInit) {
         L2GenesisForkUpgrade_CGT_TestInit.setUp();
     }
 
     function _executeCurrentBundle() internal override(L2GenesisForkUpgrade_TestInit, L2ForkUpgrade_TestInit) {
         L2GenesisForkUpgrade_TestInit._executeCurrentBundle();
+    }
+}
+
+/// @title L2GenesisForkUpgrade_Interop_ExpiryPeriod_Test
+/// @notice Tests that the current bundle keeps the L2ToL2CrossDomainMessenger's expiry period.
+contract L2GenesisForkUpgrade_Interop_ExpiryPeriod_Test is L2GenesisForkUpgrade_Interop_TestInit {
+    /// @notice Tests that after the bundle runs, the messenger runs the implementation the bundle
+    ///         deployed and keeps the expiry period it had before.
+    function test_l2ForkUpgrade_messengerExpiryPeriod_succeeds() public {
+        address genesisImpl = EIP1967Helper.getImplementation(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER);
+        vm.store(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER, bytes32(uint256(5)), bytes32(uint256(1 days)));
+        assertEq(IL2ToL2CrossDomainMessenger(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER).expiryPeriod(), 1 days);
+        _executeCurrentBundle();
+        address impl = EIP1967Helper.getImplementation(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER);
+        assertTrue(impl != genesisImpl, "the bundle must install its own messenger implementation");
+        assertEq(IL2ToL2CrossDomainMessenger(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER).expiryPeriod(), 1 days);
+    }
+
+    /// @notice Tests that after the bundle runs, a messenger with the production expiry period of
+    ///         8 days keeps it.
+    function test_l2ForkUpgrade_messengerProductionExpiryPeriod_succeeds() public {
+        assertEq(
+            IL2ToL2CrossDomainMessenger(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER).expiryPeriod(),
+            Constants.L2_TO_L2_MESSAGE_EXPIRY_PERIOD
+        );
+        _executeCurrentBundle();
+        assertEq(IL2ToL2CrossDomainMessenger(Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER).expiryPeriod(), 691200);
     }
 }

@@ -47,7 +47,8 @@ abstract contract Predeploys_TestInit is CommonTest {
     ///         These contracts store _initialized in a namespaced slot, not in the regular storage layout.
     function _isInitializableV5(address _addr) internal pure returns (bool) {
         return _addr == Predeploys.SEQUENCER_FEE_WALLET || _addr == Predeploys.BASE_FEE_VAULT
-            || _addr == Predeploys.L1_FEE_VAULT || _addr == Predeploys.OPERATOR_FEE_VAULT;
+            || _addr == Predeploys.L1_FEE_VAULT || _addr == Predeploys.OPERATOR_FEE_VAULT
+            || _addr == Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER;
     }
 
     /// @notice Returns true if the predeploy uses immutables.
@@ -71,7 +72,7 @@ abstract contract Predeploys_TestInit is CommonTest {
             return false;
         }
         if (_r.isInterop) {
-            return _isInterop && uint256(_fork) >= uint256(Fork.INTEROP);
+            return _isInterop && uint256(_fork) >= uint256(Fork.LAGOON);
         }
         if (_r.isCustomGasToken) return _isCustomGasToken;
         return true;
@@ -200,13 +201,6 @@ contract Predeploys_Uncategorized_Test is Predeploys_TestInit {
         skipIfSysFeatureDisabled(Features.CUSTOM_GAS_TOKEN);
         _test_predeploys(Fork.ISTHMUS, true, false);
     }
-
-    /// @notice Tests that the predeploy addresses are set correctly. They have code
-    ///         and the proxied accounts have the correct admin. Using l2cm.
-    function test_predeploys_l2cm_succeeds() external {
-        skipIfDevFeatureDisabled(DevFeatures.L2CM);
-        _test_predeploys(Fork.ISTHMUS, false, false);
-    }
 }
 
 /// @title Predeploys_GetAllRecords_Test
@@ -247,6 +241,45 @@ contract Predeploys_GetAllRecords_Test is Predeploys_TestInit {
     }
 }
 
+/// @title Predeploys_IsUpgradeable_Test
+/// @notice Tests the `isUpgradeable` function of the `Predeploys` library.
+contract Predeploys_IsUpgradeable_Test is Predeploys_TestInit {
+    /// @notice Tests that `isUpgradeable` matches the `isProxied` flag of every record, so that a
+    ///         non-proxied predeploy cannot be added to `getAllRecords` without also being excluded
+    ///         in `isUpgradeable`.
+    function test_isUpgradeable_matchesRecords_succeeds() external pure {
+        Predeploys.PredeployRecord[] memory records = Predeploys.getAllRecords();
+        for (uint256 i = 0; i < records.length; i++) {
+            assertEq(
+                Predeploys.isUpgradeable(records[i].proxy),
+                records[i].isProxied,
+                string.concat(Predeploys.implName(records[i]), ": isUpgradeable does not match isProxied")
+            );
+        }
+    }
+
+    /// @notice Tests that every predeploy namespace address without a record is upgradeable.
+    function test_isUpgradeable_unlistedNamespaceAddress_succeeds() external pure {
+        Predeploys.PredeployRecord[] memory records = Predeploys.getAllRecords();
+        uint160 prefix = uint160(0x420) << 148;
+        for (uint256 i = 0; i < Predeploys.PREDEPLOY_COUNT; i++) {
+            address addr = address(prefix | uint160(i));
+            bool listed = false;
+            for (uint256 j = 0; j < records.length; j++) {
+                if (records[j].proxy == addr) listed = true;
+            }
+            if (listed) continue;
+            assertTrue(Predeploys.isUpgradeable(addr), vm.toString(addr));
+        }
+    }
+
+    /// @notice Tests that an address outside the predeploy namespace is not upgradeable.
+    function testFuzz_isUpgradeable_outsideNamespace_succeeds(address _addr) external pure {
+        vm.assume(!Predeploys.isPredeployNamespace(_addr));
+        assertFalse(Predeploys.isUpgradeable(_addr));
+    }
+}
+
 /// @title Predeploys_Interop_Uncategorized_Test
 /// @notice General tests that are not testing any function directly of the `Predeploys` contract
 ///         or are testing multiple functions at once, using interop mode.
@@ -260,13 +293,13 @@ contract Predeploys_UncategorizedInterop_Test is Predeploys_TestInit {
     /// @notice Tests that the predeploy addresses are set correctly. They have code and the
     ///         proxied accounts have the correct admin. Using interop.
     function test_predeploys_succeeds() external {
-        _test_predeploys(Fork.INTEROP, false, true);
+        _test_predeploys(Fork.LAGOON, false, true);
     }
 
     /// @notice Tests that the predeploy addresses are set correctly. They have code and the
     ///         proxied accounts have the correct admin. Using interop with custom gas token.
     function test_predeploys_customGasToken_succeeds() external {
         skipIfSysFeatureDisabled(Features.CUSTOM_GAS_TOKEN);
-        _test_predeploys(Fork.INTEROP, true, true);
+        _test_predeploys(Fork.LAGOON, true, true);
     }
 }

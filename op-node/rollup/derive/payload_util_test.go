@@ -8,15 +8,15 @@ import (
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/ethereum/go-ethereum/consensus/misc/eip1559"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/params"
 	"github.com/stretchr/testify/require"
 
+	"github.com/ethereum-optimism/optimism/op-core/eip1559"
 	"github.com/ethereum-optimism/optimism/op-core/forks"
+	optypes "github.com/ethereum-optimism/optimism/op-core/types"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
-	"github.com/ethereum-optimism/optimism/op-service/ptr"
 	"github.com/ethereum-optimism/optimism/op-service/testutils"
 )
 
@@ -76,7 +76,7 @@ func TestPayloadToSystemConfigUpgradeGas(t *testing.T) {
 			GasLimit:    hexutil.Uint64(gasLimit),
 			// Jovian is active, so extra data carries the EIP-1559 params plus a min base fee
 			// (value irrelevant; the test only asserts the gas limit).
-			ExtraData:    eip1559.EncodeOptimismExtraData(cfg, blockTimestamp, 250, 6, ptr.New(uint64(1))),
+			ExtraData:    eip1559.EncodeJovianExtraData(250, 6, 1),
 			Transactions: []eth.Data{l1InfoTx},
 		}
 	}
@@ -164,7 +164,9 @@ func TestPayloadToSystemConfigUpgradeGas(t *testing.T) {
 				Data: logData,
 			}},
 		}}
-		l1Fetcher.ExpectFetchReceipts(epoch.Hash, l1Info, receipts, nil)
+		opReceipts, err := optypes.FromGethReceipts(receipts)
+		require.NoError(t, err)
+		l1Fetcher.ExpectFetchReceipts(epoch.Hash, l1Info, opReceipts, nil)
 
 		attrBuilder := NewFetchingAttributesBuilder(cfg, params.MergedTestChainConfig, nil, l1Fetcher, l1CfgFetcher)
 		attrs, err := attrBuilder.PreparePayloadAttributes(context.Background(), l2Parent, epoch)
@@ -218,4 +220,89 @@ func TestUpgradeGasToStrip(t *testing.T) {
 		require.Equalf(t, want, upgradeGasToStrip(cfg, ts),
 			"with KeepKarstUpgradeGas set, only Karst opts out (checking %s)", fork)
 	}
+}
+
+// TestPayloadToBlockRef covers the L1-info extraction from a payload's opaque
+// first transaction. Payload transactions carry raw encodings, so the L1-info
+// deposit must decode without go-ethereum's typed-transaction support.
+func TestPayloadToBlockRef(t *testing.T) {
+	cfg := &rollup.Config{
+		BlockTime:              2,
+		L1ChainID:              big.NewInt(101),
+		L2ChainID:              big.NewInt(102),
+		DepositContractAddress: common.Address{0xbb},
+		L1SystemConfigAddress:  common.Address{0xcc},
+		Genesis: rollup.Genesis{
+			L1: eth.BlockID{Hash: common.Hash{0xaa}, Number: 9},
+			L2: eth.BlockID{Hash: common.Hash{0xbb}, Number: 90},
+		},
+	}
+	cfg.ActivateAtGenesis(forks.Jovian)
+	const blockTimestamp = uint64(1000)
+	const seqNumber = uint64(7)
+
+	rng := rand.New(rand.NewSource(42))
+	l1Info := testutils.RandomBlockInfo(rng)
+	sysCfg := eth.SystemConfig{BatcherAddr: common.Address{0x42}}
+	l1InfoTx, err := L1InfoDepositBytes(cfg, params.MergedTestChainConfig, sysCfg, seqNumber, l1Info, blockTimestamp)
+	require.NoError(t, err)
+
+	payload := &eth.ExecutionPayload{
+		BlockHash:    common.Hash{0x01},
+		ParentHash:   common.Hash{0x02},
+		BlockNumber:  hexutil.Uint64(91),
+		Timestamp:    hexutil.Uint64(blockTimestamp),
+		Transactions: []eth.Data{l1InfoTx},
+	}
+
+	t.Run("deposit payload", func(t *testing.T) {
+		ref, err := PayloadToBlockRef(cfg, payload)
+		require.NoError(t, err)
+		require.Equal(t, eth.L2BlockRef{
+			Hash:           payload.BlockHash,
+			Number:         uint64(payload.BlockNumber),
+			ParentHash:     payload.ParentHash,
+			Time:           blockTimestamp,
+			L1Origin:       eth.BlockID{Hash: l1Info.Hash(), Number: l1Info.NumberU64()},
+			SequenceNumber: seqNumber,
+		}, ref)
+	})
+
+	t.Run("genesis payload", func(t *testing.T) {
+		genesisPayload := &eth.ExecutionPayload{
+			BlockHash:   cfg.Genesis.L2.Hash,
+			BlockNumber: hexutil.Uint64(cfg.Genesis.L2.Number),
+		}
+		ref, err := PayloadToBlockRef(cfg, genesisPayload)
+		require.NoError(t, err)
+		require.Equal(t, cfg.Genesis.L1, ref.L1Origin)
+		require.Zero(t, ref.SequenceNumber)
+
+		genesisPayload.BlockHash = common.Hash{0xde, 0xad}
+		_, err = PayloadToBlockRef(cfg, genesisPayload)
+		require.ErrorContains(t, err, "expected L2 genesis hash")
+	})
+
+	t.Run("errors", func(t *testing.T) {
+		mut := func(mut func(p *eth.ExecutionPayload)) *eth.ExecutionPayload {
+			p := *payload
+			mut(&p)
+			return &p
+		}
+		for _, tc := range []struct {
+			name    string
+			payload *eth.ExecutionPayload
+			errStr  string
+		}{
+			{"no txs", mut(func(p *eth.ExecutionPayload) { p.Transactions = nil }), "missing L1 info deposit"},
+			{"empty first tx", mut(func(p *eth.ExecutionPayload) { p.Transactions = []eth.Data{{}} }), "failed to decode L1 info deposit"},
+			{"non-deposit first tx", mut(func(p *eth.ExecutionPayload) { p.Transactions = []eth.Data{{0x02, 0xc0}} }), "failed to decode L1 info deposit"},
+			{"truncated deposit", mut(func(p *eth.ExecutionPayload) { p.Transactions = []eth.Data{{optypes.DepositTxType}} }), "failed to decode L1 info deposit"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, err := PayloadToBlockRef(cfg, tc.payload)
+				require.ErrorContains(t, err, tc.errStr)
+			})
+		}
+	})
 }

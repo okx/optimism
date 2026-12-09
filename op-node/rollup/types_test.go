@@ -1,12 +1,14 @@
 package rollup
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math/big"
 	"math/rand"
+	"os"
 	"reflect"
 	"strings"
 	"testing"
@@ -17,11 +19,13 @@ import (
 
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 
+	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	"github.com/ethereum-optimism/optimism/op-core/forks"
+	opparams "github.com/ethereum-optimism/optimism/op-core/params"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/ptr"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 )
@@ -57,6 +61,11 @@ func randConfig() *Config {
 		BatchInboxAddress:      randAddr(),
 		DepositContractAddress: randAddr(),
 		L1SystemConfigAddress:  randAddr(),
+		ChainOpConfig: &opparams.OptimismConfig{
+			EIP1559Elasticity:        6,
+			EIP1559Denominator:       50,
+			EIP1559DenominatorCanyon: ptr.New(uint64(250)),
+		},
 	}
 }
 
@@ -67,6 +76,76 @@ func TestConfigJSON(t *testing.T) {
 	var roundTripped Config
 	assert.NoError(t, json.Unmarshal(data, &roundTripped))
 	assert.Equal(t, &roundTripped, config)
+}
+
+func TestConfigSettlementChainIDJSON(t *testing.T) {
+	config := randConfig()
+	data, err := json.Marshal(config)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "settlement_chain_id", "omitted on a public chain")
+
+	config.SettlementChainID = 1337
+	data, err = json.Marshal(config)
+	require.NoError(t, err)
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	var decoded Config
+	require.NoError(t, dec.Decode(&decoded))
+	require.Equal(t, uint64(1337), decoded.SettlementChainID)
+}
+
+func TestAltDAConfigMaxInputSize(t *testing.T) {
+	custom := uint64(1_000_000)
+
+	require.Equal(t, uint64(altda.MaxInputSize), (*AltDAConfig)(nil).MaxInputSizeOrDefault())
+	require.Equal(t, uint64(altda.MaxInputSize), (&AltDAConfig{}).MaxInputSizeOrDefault())
+	require.Equal(t, custom, (&AltDAConfig{MaxInputSize: &custom}).MaxInputSizeOrDefault())
+
+	cfg := randConfig()
+	cfg.AltDAConfig = &AltDAConfig{
+		DAChallengeAddress: common.Address{1},
+		CommitmentType:     altda.KeccakCommitmentString,
+		MaxInputSize:       ptr.Zero64,
+	}
+	require.EqualError(t, cfg.Check(), "altDA max input size must be greater than zero")
+
+	cfg.AltDAConfig = &AltDAConfig{
+		CommitmentType: altda.GenericCommitmentString,
+		MaxInputSize:   &custom,
+	}
+	require.EqualError(t, cfg.Check(), "altDA max input size must be omitted for generic commitments")
+
+	cfg.AltDAConfig.MaxInputSize = nil
+	require.NoError(t, cfg.Check())
+}
+
+// TestConfigChainOpConfigJSONWireFormat pins the on-the-wire serialization of the
+// ChainOpConfig field. Rollup-config readers in other implementations parse these field
+// names, so the JSON must not change.
+func TestConfigChainOpConfigJSONWireFormat(t *testing.T) {
+	config := randConfig()
+	config.ChainOpConfig = &opparams.OptimismConfig{
+		EIP1559Elasticity:        6,
+		EIP1559Denominator:       50,
+		EIP1559DenominatorCanyon: ptr.New(uint64(250)),
+	}
+	data, err := json.Marshal(config)
+	require.NoError(t, err)
+	require.Contains(t, string(data),
+		`"chain_op_config":{"eip1559Elasticity":6,"eip1559Denominator":50,"eip1559DenominatorCanyon":250}`)
+
+	// The optional canyon denominator is omitted when unset (omitempty).
+	config.ChainOpConfig.EIP1559DenominatorCanyon = nil
+	data, err = json.Marshal(config)
+	require.NoError(t, err)
+	require.Contains(t, string(data),
+		`"chain_op_config":{"eip1559Elasticity":6,"eip1559Denominator":50}`)
+
+	// The field is dropped entirely when nil (omitempty).
+	config.ChainOpConfig = nil
+	data, err = json.Marshal(config)
+	require.NoError(t, err)
+	require.NotContains(t, string(data), "chain_op_config")
 }
 
 type mockL1Client struct {
@@ -95,7 +174,7 @@ func TestValidateL1Config(t *testing.T) {
 	config.Genesis.L1.Number = 100
 	config.Genesis.L1.Hash = [32]byte{0x01}
 	mockClient := mockL1Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.ValidateL1Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err := config.ValidateL1Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.NoError(t, err)
 }
 
@@ -105,7 +184,7 @@ func TestValidateL1ConfigInvalidChainIdFails(t *testing.T) {
 	config.Genesis.L1.Number = 100
 	config.Genesis.L1.Hash = [32]byte{0x01}
 	mockClient := mockL1Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	logger := testlog.Logger(t, log.LvlInfo)
+	logger := testlog.Logger(t, log.LevelInfo)
 	err := config.ValidateL1Config(context.TODO(), logger, &mockClient)
 	assert.Error(t, err)
 	config.L1ChainID = big.NewInt(99)
@@ -119,7 +198,7 @@ func TestValidateL1ConfigInvalidGenesisHashFails(t *testing.T) {
 	config.Genesis.L1.Number = 100
 	config.Genesis.L1.Hash = [32]byte{0x00}
 	mockClient := mockL1Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	logger := testlog.Logger(t, log.LvlInfo)
+	logger := testlog.Logger(t, log.LevelInfo)
 	err := config.ValidateL1Config(context.TODO(), logger, &mockClient)
 	assert.Error(t, err)
 	config.Genesis.L1.Hash = [32]byte{0x02}
@@ -139,7 +218,7 @@ func TestCheckL1ChainID(t *testing.T) {
 }
 
 func TestCheckL1BlockRefByNumber(t *testing.T) {
-	logger := testlog.Logger(t, log.LvlInfo)
+	logger := testlog.Logger(t, log.LevelInfo)
 	config := randConfig()
 	config.Genesis.L1.Number = 100
 	config.Genesis.L1.Hash = [32]byte{0x01}
@@ -156,9 +235,41 @@ func TestCheckL1BlockRefByNumber(t *testing.T) {
 	mockClient.err = errors.New("block not found")
 	err = config.CheckL1GenesisBlockHash(context.Background(), logger, &mockClient)
 	assert.NoError(t, err)
+
+	// A history-pruned execution engine can no longer serve the genesis block; the configured
+	// genesis hash is authoritative, so the check is skipped rather than failing.
+	mockClient.err = historyPrunedRPCError{}
+	err = config.CheckL1GenesisBlockHash(context.Background(), logger, &mockClient)
+	assert.NoError(t, err)
+
+	// Any other fetch error still fails the check.
+	mockClient.err = errors.New("connection refused")
+	err = config.CheckL1GenesisBlockHash(context.Background(), logger, &mockClient)
+	assert.Error(t, err)
 }
 
 // TestRandomConfigDescription tests that the description works for different variations of a random rollup config.
+func TestLogDescription(t *testing.T) {
+	config := randConfig()
+
+	t.Run("named L2", func(t *testing.T) {
+		lgr, logs := testlog.CaptureLogger(t, log.LevelInfo)
+		config.LogDescription(lgr, map[string]string{config.L2ChainID.String(): "foobar chain"})
+		rec := logs.FindLog(testlog.NewMessageFilter("Rollup Config"))
+		require.NotNil(t, rec)
+		require.Equal(t, "foobar chain", rec.AttrValue("l2_network"))
+	})
+
+	t.Run("unnamed L2", func(t *testing.T) {
+		lgr, logs := testlog.CaptureLogger(t, log.LevelInfo)
+		config.LogDescription(lgr, nil)
+		rec := logs.FindLog(testlog.NewMessageFilter("Rollup Config"))
+		require.NotNil(t, rec)
+		require.Nil(t, rec.AttrValue("l2_network"), "l2_network is omitted when no name is known")
+		require.Equal(t, "unknown L1", rec.AttrValue("l1_network"))
+	})
+}
+
 func TestRandomConfigDescription(t *testing.T) {
 	t.Run("named L2", func(t *testing.T) {
 		config := randConfig()
@@ -409,7 +520,7 @@ func TestValidateL2Config(t *testing.T) {
 	config.Genesis.L2.Number = 100
 	config.Genesis.L2.Hash = [32]byte{0x01}
 	mockClient := mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, false)
+	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, false)
 	assert.NoError(t, err)
 }
 
@@ -419,10 +530,10 @@ func TestValidateL2ConfigInvalidChainIdFails(t *testing.T) {
 	config.Genesis.L2.Number = 100
 	config.Genesis.L2.Hash = [32]byte{0x01}
 	mockClient := mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, false)
+	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, false)
 	assert.Error(t, err)
 	config.L2ChainID = big.NewInt(99)
-	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, false)
+	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, false)
 	assert.Error(t, err)
 }
 
@@ -432,10 +543,10 @@ func TestValidateL2ConfigInvalidGenesisHashFails(t *testing.T) {
 	config.Genesis.L2.Number = 100
 	config.Genesis.L2.Hash = [32]byte{0x00}
 	mockClient := mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, false)
+	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, false)
 	assert.Error(t, err)
 	config.Genesis.L2.Hash = [32]byte{0x02}
-	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, false)
+	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, false)
 	assert.Error(t, err)
 }
 
@@ -445,10 +556,10 @@ func TestValidateL2ConfigInvalidGenesisHashSkippedWhenRequested(t *testing.T) {
 	config.Genesis.L2.Number = 100
 	config.Genesis.L2.Hash = [32]byte{0x00}
 	mockClient := mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, true)
+	err := config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, true)
 	assert.NoError(t, err)
 	config.Genesis.L2.Hash = [32]byte{0x02}
-	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient, true)
+	err = config.ValidateL2Config(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient, true)
 	assert.NoError(t, err)
 }
 
@@ -468,29 +579,29 @@ func TestCheckL2BlockRefByNumber(t *testing.T) {
 	config.Genesis.L2.Number = 100
 	config.Genesis.L2.Hash = [32]byte{0x01}
 	mockClient := mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}}
-	err := config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err := config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.NoError(t, err)
 	mockClient.Hash = common.Hash{0x02}
-	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.Error(t, err)
 	mockClient.Hash = common.Hash{0x00}
-	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.Error(t, err)
 
 	// A history-pruned execution engine can no longer serve the genesis block; the configured
 	// genesis hash is authoritative, so the check is skipped rather than failing.
 	mockClient = mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}, err: historyPrunedRPCError{}}
-	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.NoError(t, err)
 
 	// A NotFound result is likewise tolerated.
 	mockClient = mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}, err: ethereum.NotFound}
-	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.NoError(t, err)
 
 	// Any other fetch error still fails the check.
 	mockClient = mockL2Client{chainID: big.NewInt(100), Hash: common.Hash{0x01}, err: errors.New("connection refused")}
-	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LvlInfo), &mockClient)
+	err = config.CheckL2GenesisBlockHash(context.TODO(), testlog.Logger(t, log.LevelInfo), &mockClient)
 	assert.Error(t, err)
 }
 
@@ -624,6 +735,13 @@ func TestConfig_Check(t *testing.T) {
 			expectedErr: fmt.Errorf("fork ecotone set (to 1), but prior fork delta missing"),
 		},
 		{
+			name: "PriorForkMissingPastIsthmus",
+			modifier: func(cfg *Config) {
+				cfg.KarstTime = ptr.New(uint64(1))
+			},
+			expectedErr: fmt.Errorf("fork karst set (to 1), but prior fork jovian missing"),
+		},
+		{
 			name: "PriorForkHasHigherOffset",
 			modifier: func(cfg *Config) {
 				regolithTime := uint64(2)
@@ -671,6 +789,53 @@ func TestConfig_Check(t *testing.T) {
 			assert.Equal(t, err, test.expectedErr)
 		})
 	}
+}
+
+// TestConfigCheckSimultaneousForkActivation checks that two forks may only share an activation
+// time when they activate at or before genesis.
+func TestConfigCheckSimultaneousForkActivation(t *testing.T) {
+	scheduleAll := func(cfg *Config, activation uint64) {
+		for _, fork := range forks.From(forks.Regolith) {
+			cfg.SetActivationTime(fork, ptr.New(activation))
+		}
+	}
+
+	t.Run("AtGenesis", func(t *testing.T) {
+		cfg := randConfig()
+		scheduleAll(cfg, cfg.Genesis.L2Time)
+		require.NoError(t, cfg.Check())
+	})
+
+	t.Run("BeforeGenesis", func(t *testing.T) {
+		cfg := randConfig()
+		scheduleAll(cfg, 0)
+		require.NoError(t, cfg.Check())
+	})
+
+	t.Run("AfterGenesis", func(t *testing.T) {
+		cfg := randConfig()
+		scheduleAll(cfg, 0)
+		activation := cfg.Genesis.L2Time + cfg.BlockTime
+		cfg.SetActivationTime(forks.Karst, ptr.New(activation))
+		cfg.SetActivationTime(forks.Lagoon, ptr.New(activation))
+		require.EqualError(t, cfg.Check(), fmt.Sprintf(
+			"fork lagoon and prior fork karst both set to %d, but activating multiple forks at the same time after genesis is not supported",
+			activation))
+	})
+
+	// Chains that shared an activation timestamp before strictActivationOrderFrom must keep
+	// loading — Celo mainnet activated Holocene and Isthmus in the same block.
+	t.Run("AfterGenesisBeforeStrictFork", func(t *testing.T) {
+		cfg := randConfig()
+		scheduleAll(cfg, 0)
+		activation := cfg.Genesis.L2Time + cfg.BlockTime
+		cfg.SetActivationTime(forks.Holocene, ptr.New(activation))
+		cfg.SetActivationTime(forks.Isthmus, ptr.New(activation))
+		cfg.SetActivationTime(forks.Jovian, ptr.New(activation+cfg.BlockTime))
+		cfg.SetActivationTime(forks.Karst, ptr.New(activation+2*cfg.BlockTime))
+		cfg.SetActivationTime(forks.Lagoon, ptr.New(activation+3*cfg.BlockTime))
+		require.NoError(t, cfg.Check())
+	})
 }
 
 func TestTimestampForBlock(t *testing.T) {
@@ -942,7 +1107,7 @@ func TestConfigImplementsBlockType(t *testing.T) {
 }
 
 func TestConfig_ProbablyMissingPectraBlobSchedule(t *testing.T) {
-	hol, sep := params.HoleskyChainConfig, params.SepoliaChainConfig
+	sep := params.SepoliaChainConfig
 
 	for _, tt := range []struct {
 		name                   string
@@ -958,21 +1123,9 @@ func TestConfig_ProbablyMissingPectraBlobSchedule(t *testing.T) {
 			l1chainID:              sep.ChainID,
 		},
 		{
-			name:                   "holesky-ok",
-			pectraBlobScheduleTime: u64ptr(1742486400), // sepolia superchain
-			l2genesisTime:          1691802540,         // op-sepolia
-			l1chainID:              hol.ChainID,
-		},
-		{
 			name:          "sepolia-missing",
 			l2genesisTime: 1691802540, // op-sepolia
 			l1chainID:     sep.ChainID,
-			expMissing:    true,
-		},
-		{
-			name:          "holesky-missing",
-			l2genesisTime: 1691802540, // op-sepolia
-			l1chainID:     hol.ChainID,
 			expMissing:    true,
 		},
 		{
@@ -981,9 +1134,9 @@ func TestConfig_ProbablyMissingPectraBlobSchedule(t *testing.T) {
 			l1chainID:     sep.ChainID,
 		},
 		{
-			name:          "holesky-young-genesis",
-			l2genesisTime: *hol.PragueTime + 1,
-			l1chainID:     hol.ChainID,
+			name:          "holesky-missing-ok",
+			l2genesisTime: 1691802540,
+			l1chainID:     big.NewInt(17000),
 		},
 		{
 			name:          "other-missing-ok",
@@ -1141,5 +1294,127 @@ func TestConfig_ActivateAtGenesis(t *testing.T) {
 			require.Nil(t, cfg.ActivationTime(f))
 		}
 		require.Zero(t, cfg)
+	})
+}
+
+// konaRollupConfigFixture is kona's serialization of a rollup config with every field set, pinned on
+// the kona side by test_cross_language_rollup_config_golden
+// (rust/kona/crates/protocol/genesis/src/rollup.rs). Its values are distinct and non-zero, so a
+// field that either side drops or names differently changes what decodes here. The check runs one
+// way only: a new op-node field must also be added to kona's serializer and to the fixture.
+const konaRollupConfigFixture = "../../rust/kona/crates/protocol/genesis/tests/fixtures/rollup_config_cross_language.json"
+
+// konaRollupConfigGaps lists, as JSON paths, the keys that kona writes and op-node does not read.
+// Go clients of kona-node's optimism_rollupConfig silently drop these values.
+var konaRollupConfigGaps = [][]string{
+	// op-node has no field for these.
+	{"granite_channel_timeout"},
+	{"superchain_config_address"},
+	{"blobs_data"},
+	{"da_challenge_address"},
+	// op-node reads da_challenge_contract_address.
+	{"alt_da", "da_challenge_address"},
+	// op-node reads these packed into scalar.
+	{"genesis", "system_config", "baseFeeScalar"},
+	{"genesis", "system_config", "blobBaseFeeScalar"},
+	// op-node reads these packed into eip1559Params and operatorFeeParams.
+	{"genesis", "system_config", "eip1559Denominator"},
+	{"genesis", "system_config", "eip1559Elasticity"},
+	{"genesis", "system_config", "operatorFeeScalar"},
+	{"genesis", "system_config", "operatorFeeConstant"},
+}
+
+// TestDecodeKonaRollupConfig decodes kona-node's optimism_rollupConfig serialization, as
+// RollupClient.RollupConfig does, and checks it the way op-batcher does at startup. The fixture's
+// L2 chain ID is OP Mainnet's, which alloy names "optimism"; L2ChainID accepts only the number.
+func TestDecodeKonaRollupConfig(t *testing.T) {
+	data, err := os.ReadFile(konaRollupConfigFixture)
+	require.NoError(t, err)
+
+	var cfg Config
+	require.NoError(t, json.Unmarshal(data, &cfg))
+	require.NoError(t, cfg.Check())
+
+	want := Config{
+		Genesis: Genesis{
+			L1:     eth.BlockID{Hash: common.HexToHash("0x438335a20d98863a4c0c97999eb2481921ccd28553eac6f913af7c12aec04108"), Number: 17_422_590},
+			L2:     eth.BlockID{Hash: common.HexToHash("0xdbf6a80fef073de06add9b0d14026d6e5a86c85f6d102c36d3d8e9cf89c2afd3"), Number: 105_235_063},
+			L2Time: 1_686_068_903,
+			SystemConfig: eth.SystemConfig{
+				BatcherAddr: common.HexToAddress("0x6887246668a3b87f54deb3b94ba47a6f63f32985"),
+				Overhead:    eth.Bytes32(common.HexToHash("0xbc")),
+				Scalar:      eth.Bytes32(common.HexToHash("0xa6fe0")),
+				GasLimit:    30_000_000,
+				// EIP1559Params and OperatorFeeParams decode to zero: kona writes their parts as
+				// separate keys (see konaRollupConfigGaps).
+				MinBaseFee:           23,
+				DAFootprintGasScalar: 29,
+			},
+		},
+		BlockTime:              2,
+		MaxSequencerDrift:      600,
+		SeqWindowSize:          3600,
+		ChannelTimeoutBedrock:  300,
+		L1ChainID:              big.NewInt(1),
+		L2ChainID:              big.NewInt(10),
+		RegolithTime:           ptr.New(uint64(1_686_068_904)),
+		CanyonTime:             ptr.New(uint64(1_704_992_401)),
+		DeltaTime:              ptr.New(uint64(1_708_560_001)),
+		EcotoneTime:            ptr.New(uint64(1_710_374_401)),
+		FjordTime:              ptr.New(uint64(1_720_627_201)),
+		GraniteTime:            ptr.New(uint64(1_726_070_401)),
+		HoloceneTime:           ptr.New(uint64(1_736_445_601)),
+		IsthmusTime:            ptr.New(uint64(1_746_806_401)),
+		JovianTime:             ptr.New(uint64(1_764_691_201)),
+		KarstTime:              ptr.New(uint64(1_780_000_001)),
+		KeepKarstUpgradeGas:    true,
+		LagoonTime:             ptr.New(uint64(1_790_000_001)),
+		BatchInboxAddress:      common.HexToAddress("0xff00000000000000000000000000000000000010"),
+		DepositContractAddress: common.HexToAddress("0xbeb5fc579115071764c7423a4f12edde41f106ed"),
+		L1SystemConfigAddress:  common.HexToAddress("0x229047fed2591dbec1ef1118d64f7af3db9eb290"),
+		ChainOpConfig: &opparams.OptimismConfig{
+			EIP1559Elasticity:        8,
+			EIP1559Denominator:       60,
+			EIP1559DenominatorCanyon: ptr.New(uint64(260)),
+		},
+		AltDAConfig: &AltDAConfig{
+			// DAChallengeAddress decodes to zero: kona writes it under another key (see
+			// konaRollupConfigGaps). A generic commitment keeps Check() passing despite that, and
+			// requires MaxInputSize to be unset.
+			CommitmentType:    altda.GenericCommitmentString,
+			DAChallengeWindow: 160,
+			DAResolveWindow:   161,
+		},
+		PectraBlobScheduleTime: ptr.New(uint64(1_742_486_401)),
+		SettlementChainID:      424,
+	}
+	require.Equal(t, want, cfg)
+
+	t.Run("NoUnknownGaps", func(t *testing.T) {
+		// Remove the known gaps, then decode strictly: any other key that kona writes must be one
+		// that op-node reads.
+		dec := json.NewDecoder(bytes.NewReader(data))
+		dec.UseNumber()
+		var raw map[string]any
+		require.NoError(t, dec.Decode(&raw))
+		for _, path := range konaRollupConfigGaps {
+			obj := raw
+			for _, key := range path[:len(path)-1] {
+				next, ok := obj[key].(map[string]any)
+				require.True(t, ok, "fixture has no object at %v", path)
+				obj = next
+			}
+			key := path[len(path)-1]
+			require.Contains(t, obj, key, "known gap %v is gone from the fixture; remove it from konaRollupConfigGaps", path)
+			delete(obj, key)
+		}
+		stripped, err := json.Marshal(raw)
+		require.NoError(t, err)
+
+		dec = json.NewDecoder(bytes.NewReader(stripped))
+		dec.DisallowUnknownFields()
+		var strict Config
+		require.NoError(t, dec.Decode(&strict), "kona writes a key that op-node does not read")
+		require.Equal(t, cfg, strict)
 	})
 }

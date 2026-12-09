@@ -1,8 +1,7 @@
 // Package fees implements the OP-Stack L1 data-availability cost and operator-fee
-// calculations. It is pure arithmetic over byte counts and big integers and depends only on
-// the standard library and go-ethereum's core/types (for [TxRollupCostData]) and params (for
-// the EIP-2028 gas schedule); it has no dependency on op-core/types, so the two packages
-// remain cycle-free siblings.
+// calculations. It is pure arithmetic over byte counts and big integers. It depends on
+// go-ethereum's core/types and params for the transaction envelope and EIP-2028 gas schedule,
+// and on op-core/types to classify OP Stack transaction types.
 //
 // It covers the L1 cost functions from Bedrock through Fjord and the Isthmus and Jovian
 // operator-fee formulas. Consumers import the package as opfees.
@@ -63,13 +62,9 @@ func NewRollupCostData(data []byte) (out RollupCostData) {
 	return out
 }
 
-// TxRollupCostData computes the RollupCostData for a transaction. It replaces op-geth's
-// (*types.Transaction).RollupCostData() method: deposits incur no DA cost, and the cost
-// data is derived from the full binary-encoded transaction, not just its calldata.
+// TxRollupCostData computes the RollupCostData for a standard Ethereum transaction. The
+// cost data is derived from the full binary-encoded transaction, not just its calldata.
 func TxRollupCostData(tx *types.Transaction) RollupCostData {
-	if tx.Type() == types.DepositTxType {
-		return RollupCostData{}
-	}
 	data, err := tx.MarshalBinary()
 	if err != nil {
 		// A value that exists as a *types.Transaction was decoded or constructed

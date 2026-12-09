@@ -13,16 +13,14 @@ import (
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/log"
 
 	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-node/version"
-	"github.com/ethereum-optimism/optimism/op-service/apis"
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
 	rpcclient "github.com/ethereum-optimism/optimism/op-service/client"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
-	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum-optimism/optimism/op-service/testutils"
@@ -106,8 +104,7 @@ func TestOutputAtBlock(t *testing.T) {
 	safeReader := &mockSafeDBReader{}
 	status := randomSyncStatus(rand.New(rand.NewSource(123)))
 	drClient.ExpectBlockRefWithStatus(0xdcdc89, ref, status, nil)
-	m := &opmetrics.NoopRPCMetrics{}
-	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, m, "0.0")
+	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, "0.0")
 	require.NoError(t, server.Start())
 	defer func() {
 		require.NoError(t, server.Stop())
@@ -142,8 +139,7 @@ func TestVersion(t *testing.T) {
 	rollupCfg := &rollup.Config{
 		// ignore other rollup config info in this test
 	}
-	m := &opmetrics.NoopRPCMetrics{}
-	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, m, "0.0")
+	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, "0.0")
 	assert.NoError(t, server.Start())
 	defer func() {
 		require.NoError(t, server.Stop())
@@ -170,13 +166,12 @@ func TestDependencySet(t *testing.T) {
 	rollupCfg := &rollup.Config{
 		// ignore other rollup config info in this test
 	}
-	m := &opmetrics.NoopRPCMetrics{}
 	depSet, err := depset.NewStaticConfigDependencySet(map[eth.ChainID]*depset.StaticConfigDependency{
 		eth.ChainIDFromUInt64(1): {},
 		eth.ChainIDFromUInt64(2): {},
 	})
 	require.NoError(t, err)
-	server := newRPCServer(rpcCfg, rollupCfg, depSet, l2Client, drClient, safeReader, log, m, "0.0")
+	server := newRPCServer(rpcCfg, rollupCfg, depSet, l2Client, drClient, safeReader, log, "0.0")
 	assert.NoError(t, server.Start())
 	defer func() {
 		require.NoError(t, server.Stop())
@@ -221,8 +216,7 @@ func TestSyncStatus(t *testing.T) {
 	rollupCfg := &rollup.Config{
 		// ignore other rollup config info in this test
 	}
-	m := &opmetrics.NoopRPCMetrics{}
-	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, m, "0.0")
+	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, "0.0")
 	assert.NoError(t, server.Start())
 	defer func() {
 		require.NoError(t, server.Stop())
@@ -264,8 +258,7 @@ func TestSafeHeadAtL1Block(t *testing.T) {
 	rollupCfg := &rollup.Config{
 		// ignore other rollup config info in this test
 	}
-	m := &opmetrics.NoopRPCMetrics{}
-	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, m, "0.0")
+	server := newRPCServer(rpcCfg, rollupCfg, nil, l2Client, drClient, safeReader, log, "0.0")
 	require.NoError(t, server.Start())
 	defer func() {
 		require.NoError(t, server.Stop())
@@ -281,21 +274,6 @@ func TestSafeHeadAtL1Block(t *testing.T) {
 	l2Client.Mock.AssertExpectations(t)
 	drClient.Mock.AssertExpectations(t)
 	safeReader.Mock.AssertExpectations(t)
-}
-
-func TestAdminAPISdm(t *testing.T) {
-	dr := &mockDriverClient{}
-	api := NewAdminAPI(dr, testlog.Logger(t, log.LevelError))
-
-	dr.On("SetSdmPostExecOptIn", true).Once().Return(nil)
-	require.NoError(t, api.SetSdmPostExecOptIn(context.Background(), true))
-
-	expected := apis.SdmStatus{PostExecOptIn: true, ProtocolActive: false, Effective: false}
-	dr.On("SdmStatus").Once().Return(expected)
-	actual, err := api.SdmStatus(context.Background())
-	require.NoError(t, err)
-	require.Equal(t, expected, actual)
-	dr.AssertExpectations(t)
 }
 
 type mockDriverClient struct {
@@ -329,18 +307,6 @@ func (c *mockDriverClient) StopSequencer(ctx context.Context) (common.Hash, erro
 
 func (c *mockDriverClient) SequencerActive(ctx context.Context) (bool, error) {
 	return c.Mock.MethodCalled("SequencerActive").Get(0).(bool), nil
-}
-
-func (c *mockDriverClient) SetSdmPostExecOptIn(ctx context.Context, enabled bool) error {
-	out := c.Mock.MethodCalled("SetSdmPostExecOptIn", enabled).Get(0)
-	if out == nil {
-		return nil
-	}
-	return out.(error)
-}
-
-func (c *mockDriverClient) SdmStatus(ctx context.Context) (apis.SdmStatus, error) {
-	return c.Mock.MethodCalled("SdmStatus").Get(0).(apis.SdmStatus), nil
 }
 
 func (c *mockDriverClient) OnUnsafeL2Payload(ctx context.Context, payload *eth.ExecutionPayloadEnvelope) {

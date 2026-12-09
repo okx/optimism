@@ -5,7 +5,6 @@ import (
 	"time"
 
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
@@ -15,6 +14,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/eth/safety"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/txplan"
 )
 
@@ -37,6 +37,7 @@ type TwoL2 struct {
 // NewTwoL2Supernode creates a fresh TwoL2 target backed by a shared supernode for the
 // current test.
 func NewTwoL2Supernode(t devtest.T, opts ...Option) *TwoL2 {
+	skipOpNodeOnlyPresetOnKonaNode(t)
 	presetCfg, _ := collectSupportedPresetConfig(t, "NewTwoL2Supernode", opts, twoL2SupernodePresetSupportedOptionKinds)
 	return twoL2SupernodeFromRuntime(t, sysgo.NewTwoL2SupernodeRuntimeWithConfig(t, presetCfg))
 }
@@ -77,16 +78,12 @@ type TwoL2SupernodeInterop struct {
 	L2BatcherA *dsl.L2Batcher
 	L2BatcherB *dsl.L2Batcher
 
-	// Faucets for funding test accounts
-	FaucetA *dsl.Faucet
-	FaucetB *dsl.Faucet
-
 	// Wallet for test account management
 	Wallet *dsl.HDWallet
 
-	// Funders for creating funded EOAs
-	FunderA *dsl.Funder
-	FunderB *dsl.Funder
+	// Prefunded funders for creating funded EOAs (one per chain)
+	FunderA *dsl.FunderEOA
+	FunderB *dsl.FunderEOA
 
 	// GenesisTime is the genesis timestamp of the L2 chains
 	GenesisTime uint64
@@ -113,7 +110,7 @@ func (s *TwoL2SupernodeInterop) L2UserRPCURLs() []string {
 // AdvanceTime advances the time-travel clock if enabled.
 func (s *TwoL2SupernodeInterop) AdvanceTime(amount time.Duration) {
 	s.T.Require().NotNil(s.timeTravel, "attempting to advance time on incompatible system")
-	s.timeTravel.AdvanceTime(amount)
+	s.L1EL.AdvanceTime(s.timeTravel, amount, s.L1CL.BlockTime())
 }
 
 // SuperNodeClient returns an API for calling supernode-specific RPC methods
@@ -170,24 +167,17 @@ func (s *TwoL2SupernodeInterop) BootstrapLightSequencersViaVNHandoff() {
 
 // NewTwoL2SupernodeInterop creates a fresh TwoL2SupernodeInterop target for the current
 // test.
-//
-// When WithInteropFilter() is set the test is skipped on op-geth: the interop filter
-// is only supported with op-reth, since op-geth does not call the interop_ namespace.
 func NewTwoL2SupernodeInterop(t devtest.T, delaySeconds uint64, opts ...Option) *TwoL2SupernodeInterop {
+	skipOpNodeOnlyPresetOnKonaNode(t)
 	presetCfg, _ := collectSupportedPresetConfig(t, "NewTwoL2SupernodeInterop", opts, twoL2SupernodeInteropPresetSupportedOptionKinds)
-	if presetCfg.UseInteropFilter {
-		sysgo.SkipOnOpGeth(t, "interop filter is only supported with op-reth")
-	}
 	return twoL2SupernodeInteropFromRuntime(t, sysgo.NewTwoL2SupernodeInteropRuntimeWithConfig(t, delaySeconds, presetCfg))
 }
 
 // NewTwoL2SupernodeLightSequencerInterop creates a two-L2 interop setup where
 // light op-node CLs sequence blocks and the shared supernode derives safe heads.
 func NewTwoL2SupernodeLightSequencerInterop(t devtest.T, delaySeconds uint64, opts ...Option) *TwoL2SupernodeInterop {
-	presetCfg, _ := collectSupportedPresetConfig(t, "NewTwoL2SupernodeLightSequencerInterop", opts, twoL2SupernodeInteropPresetSupportedOptionKinds)
-	if presetCfg.UseInteropFilter {
-		sysgo.SkipOnOpGeth(t, "interop filter is only supported with op-reth")
-	}
+	skipOpNodeOnlyPresetOnKonaNode(t)
+	presetCfg, _ := collectSupportedPresetConfig(t, "NewTwoL2SupernodeLightSequencerInterop", opts, twoL2SupernodeLightSequencerPresetSupportedOptionKinds)
 	return twoL2SupernodeInteropFromRuntime(t, sysgo.NewTwoL2SupernodeLightSequencerInteropRuntimeWithConfig(t, delaySeconds, presetCfg))
 }
 
@@ -235,7 +225,7 @@ func (s *TwoL2SupernodeInterop) ForSameTimestampTesting(t devtest.T) *SameTimest
 	// Sync chains and pause interop
 	s.L2B.CatchUpTo(s.L2A)
 	s.L2A.CatchUpTo(s.L2B)
-	s.Supernode.EnsureInteropPaused(s.L2ACL, s.L2BCL, 10)
+	s.Supernode.EnsureInteropPaused(10, s.L2ACL, s.L2BCL)
 
 	// Stop sequencers
 	s.L2ACL.StopSequencer()
@@ -282,8 +272,8 @@ func (s *SameTimestampTestSetup) IncludeAndValidate(txsA, txsB []*txplan.Planned
 	require.NotNil(s.t, s.TestSequencer, "TestSequencer is required for deterministic timestamp tests")
 
 	// Assign nonces deterministically within each same-timestamp block. Relying on
-	// mempool-visible pending nonces is racy across clients, and op-reth is stricter
-	// about underpriced replacement transactions than op-geth.
+	// mempool-visible pending nonces is racy, and op-reth rejects underpriced
+	// replacement transactions.
 	baseNonceA := s.Alice.PendingNonce()
 	for i, ptx := range txsA {
 		txplan.WithStaticNonce(baseNonceA + uint64(i))(ptx)

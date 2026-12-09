@@ -7,14 +7,15 @@ import (
 	"time"
 
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
+	monTypes "github.com/ethereum-optimism/optimism/op-dispute-mon/mon/types"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching/rpcblock"
 	batchingTest "github.com/ethereum-optimism/optimism/op-service/sources/batching/test"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
 	"github.com/ethereum-optimism/optimism/packages/contracts-bedrock/snapshots"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -42,27 +43,30 @@ func TestExtractorChecksSuperPermissionedGame(t *testing.T) {
 			},
 		}, nil
 	}
-	superNode := &stubSuperNodeClient{
+	provider := &stubSuperRootProvider{
 		derivedFromL1BlockNum: l1HeadNum,
 		superRoot:             mockRootClaim,
 	}
 	metrics := &stubOutputMetrics{}
-	logger := testlog.Logger(t, log.LvlInfo)
+	logger := testlog.Logger(t, log.LevelInfo)
 	creator := NewGameCallerCreator(&mockCacheMetrics{}, caller)
 	extractor := NewExtractor(
 		logger,
 		clock.NewDeterministicClock(time.Unix(48294294, 58)),
+		new(stubGamesWaitingForRootSourceMetrics),
 		creator.CreateContract,
 		fetchGames,
 		nil,
+		nil,
 		1,
-		NewClaimEnricher(),
-		NewRecipientEnricher(),
-		NewWithdrawalsEnricher(),
-		NewBondEnricher(),
-		NewBalanceEnricher(),
-		NewL1HeadBlockNumEnricher(&stubBlockFetcher{num: l1HeadNum}),
-		NewSuperAgreementEnricher(logger, metrics, []SuperRootProvider{superNode}, clock.NewDeterministicClock(time.Unix(9824924, 499))),
+		[]CommonEnricher{
+			NewL1HeadBlockNumEnricher(&stubBlockFetcher{num: l1HeadNum}),
+			NewSuperAgreementEnricher(logger, metrics, []SuperRootProvider{provider}, clock.NewDeterministicClock(time.Unix(9824924, 499))),
+		},
+		nil,
+		nil,
+		nil,
+		nil,
 	)
 
 	games, ignored, failed, err := extractor.Extract(context.Background(), blockHash, 0)
@@ -71,17 +75,15 @@ func TestExtractorChecksSuperPermissionedGame(t *testing.T) {
 	require.Zero(t, failed)
 	require.Len(t, games, 1)
 
-	game := games[0]
+	game, ok := games[0].(*monTypes.SuperPermissionedGameData)
+	require.True(t, ok)
 	require.Equal(t, uint32(gameTypes.SuperPermissionedGameType), game.GameType)
 	require.Equal(t, l1Head, game.L1Head)
 	require.Equal(t, l1HeadNum, game.L1HeadNum)
 	require.Equal(t, l2SequenceNumber, game.L2SequenceNumber)
 	require.Equal(t, gameTypes.GameStatusDefenderWon, game.Status)
-	require.Empty(t, game.Claims)
 	require.True(t, game.AgreeWithClaim)
 	require.Equal(t, mockRootClaim, game.ExpectedRootClaim)
-	require.Equal(t, l2SequenceNumber, superNode.requestedTimestamp)
+	require.Equal(t, l2SequenceNumber, provider.requestedTimestamp)
 	require.NotZero(t, metrics.fetchTime)
-	require.Nil(t, game.ETHCollateral)
-	require.Equal(t, common.Address{}, game.WETHContract)
 }

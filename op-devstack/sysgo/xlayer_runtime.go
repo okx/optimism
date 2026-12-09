@@ -165,31 +165,21 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 // IDs, non-zero L2 genesis height). The local deploy scripts call vm.isContext,
 // which the op-deployer Go script host now implements (see cheatcodes host), so
 // genesis runs against the in-repo contracts rather than a downloaded bundle.
-func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleChainRuntimeWorld {
-	wb := &worldBuilder{
-		p:       t,
-		logger:  t.Logger(),
-		require: t.Require(),
-		keys:    keys,
-		builder: intentbuilder.New(),
-	}
+func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig, startL1 func(*L1Network) (*L1Geth, *L1CLNode)) singleChainRuntimeWorld {
+	wb := newWorldBuilder(t, keys)
 
 	applyConfigLocalContractSources(t, keys, wb.builder, cfg.LocalContractArtifactsPath)
 	applyConfigCommons(t, keys, DefaultL1ID, wb.builder)
 	applyConfigPrefundedL2(t, keys, DefaultL1ID, eth.ChainIDFromUInt64(XLayerDefaultL2ChainID), wb.builder)
-	applyConfigDeployerOptions(t, keys, wb.builder, cfg.DeployerOptions)
-	wb.Build()
+	applyConfigDeployerOptions(t, keys, wb.builder,
+		append([]DeployerOption{WithL1BlockTime(XLayerDefaultL1BlockTime)}, cfg.DeployerOptions...))
+	// Build deploys to a live L1 started through startL1, so L1 is up once it returns.
+	l1Net := wb.Build(startL1)
 
 	t.Require().Len(wb.l2Chains, 1, "expected exactly one XLayer L2 chain")
 	l2ID := wb.l2Chains[0]
-	l1ID := eth.ChainIDFromUInt64(wb.output.AppliedIntent.L1ChainID)
+	l1ID := l1Net.ChainID()
 
-	l1Net := &L1Network{
-		name:      "l1",
-		chainID:   l1ID,
-		genesis:   wb.outL1Genesis,
-		blockTime: XLayerDefaultL1BlockTime,
-	}
 	l2Net := &L2Network{
 		name:       "l2a",
 		chainID:    l2ID,
@@ -209,7 +199,7 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	injectXLayerTxBlacklist(t, l2Net, cfg.LocalContractArtifactsPath)       // blacklist only, no re-pin
 	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after both
 
-	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
+	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net, DependencySet: wb.output.InteropDepSet}
 }
 
 // repinXLayerGenesisL2Hash finalizes the XLayer L2 genesis after all predeploys are written.
@@ -234,11 +224,11 @@ func repinXLayerGenesisL2Hash(l2 *L2Network) {
 // arguments are supplied through cfg.OpRethOptions (e.g. OpRethWithBinary set by
 // the preset from XLAYER_RETH_BIN); seqExtraOpts carries topology-specific args
 // such as enabling the built-in flashblocks builder on the producer.
-func xlayerSequencerPrimary(seqExtraOpts ...OpRethOption) func(devtest.T, devkeys.Keys, singleChainRuntimeWorld, *L1Geth, *L1CLNode, string, [32]byte, PresetConfig) singleChainPrimaryRuntime {
-	return func(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth, l1CL *L1CLNode, jwtPath string, jwtSecret [32]byte, cfg PresetConfig) singleChainPrimaryRuntime {
+func xlayerSequencerPrimary(seqExtraOpts ...OpRethOption) singleChainPrimaryStartFunc {
+	return func(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth, l1CL *L1CLNode, jwtPath string, jwtSecret [32]byte, cfg PresetConfig, sequencerCLKind MixedL2CLKind) singleChainPrimaryRuntime {
 		elOpts := append(append([]OpRethOption{}, cfg.OpRethOptions...), seqExtraOpts...)
-		l2EL := startL2ELForKey(t, world.L2Network, jwtPath, jwtSecret, XLayerSequencerNodeName, NewELNodeIdentity(0), elOpts...)
-		l2CL := startL2CLForKey(t, keys, world.L1Network, world.L2Network, l1EL, l1CL, l2EL, jwtSecret, XLayerSequencerNodeName, XLayerSequencerNodeName, true, "", cfg.GlobalL2CLOptions)
+		l2EL := startMixedOpRethNode(t, world.L2Network, XLayerSequencerNodeName, jwtPath, jwtSecret, nil, elOpts...)
+		l2CL := startL2CLForKey(t, keys, world.L1Network, world.L2Network, l1EL, l1CL, l2EL, jwtSecret, sequencerCLKind, XLayerSequencerNodeName, XLayerSequencerNodeName, true, "", world.Interop.dependencySet(), cfg.GlobalL2CLOptions)
 		return singleChainPrimaryRuntime{EL: l2EL, CL: l2CL}
 	}
 }
@@ -251,8 +241,8 @@ func xlayerSequencerPrimary(seqExtraOpts ...OpRethOption) func(devtest.T, devkey
 func addXLayerFollowerNode(t devtest.T, runtime *SingleChainRuntime, name string, elOpts []OpRethOption, clOpts []L2CLOption) *SingleChainNodeRuntime {
 	jwtPath := runtime.L2EL.JWTPath()
 	jwtSecret := readJWTSecretFromPath(t, jwtPath)
-	l2EL := startL2ELForKey(t, runtime.L2Network, jwtPath, jwtSecret, name, NewELNodeIdentity(0), elOpts...)
-	l2CL := startL2CLForKey(t, runtime.Keys, runtime.L1Network, runtime.L2Network, runtime.L1EL, runtime.L1CL, l2EL, jwtSecret, name, name, false, "", clOpts)
+	l2EL := startMixedOpRethNode(t, runtime.L2Network, name, jwtPath, jwtSecret, nil, elOpts...)
+	l2CL := startL2CLForKey(t, runtime.Keys, runtime.L1Network, runtime.L2Network, runtime.L1EL, runtime.L1CL, l2EL, jwtSecret, MixedL2CLOpNode, name, name, false, "", nil, clOpts)
 	node := newSingleChainNodeRuntime(name, false, l2EL, l2CL)
 	runtime.Nodes[name] = node
 	return node
@@ -287,6 +277,7 @@ func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRunti
 
 	runtime := newSingleChainRuntimeWithConfig(t, cfg, singleChainRuntimeSpec{
 		BuildWorld:      buildXLayerWorld,
+		SequencerCLKind: MixedL2CLOpNode,
 		ConfigureL1:     configureXLayerSystemConfig,
 		StartPrimary:    xlayerSequencerPrimary(producerOpts),
 		StartBatcher:    true,

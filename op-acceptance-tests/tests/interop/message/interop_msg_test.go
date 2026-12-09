@@ -19,7 +19,6 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/testutils"
 	"github.com/ethereum-optimism/optimism/op-service/txintent"
 	"github.com/ethereum-optimism/optimism/op-service/txintent/bindings"
-	"github.com/ethereum-optimism/optimism/op-service/txintent/contractio"
 	"github.com/ethereum-optimism/optimism/op-service/txplan"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -105,14 +104,7 @@ func TestInitExecMsgWithDSL(gt *testing.T) {
 
 	call := crossL2Inbox.ValidateMessage(identifier, msgHash)
 
-	// Read not using the DSL. Therefore you need to manually error handle and also set context
-	_, err = contractio.Read(call, t.Ctx())
-	// Will revert because access list not provided
-	require.Error(err)
-	// Provide access list using txplan
-	_, err = contractio.Read(call, t.Ctx(), txplan.WithAccessList(accessList))
-	// Success because access list made storage slot warm
-	require.NoError(err)
+	sys.L2ELB.ValidateExecMessageRequiresAccessList(msg)
 
 	// Read: Trigger executing message
 	contract.Read(call, txplan.WithAccessList(accessList))
@@ -156,7 +148,7 @@ func TestRandomDirectedGraph(gt *testing.T) {
 
 	// fund EOAs per chain
 	eoasPerChain := make([][]*dsl.EOA, l2ChainNum)
-	for chainIdx, funder := range []*dsl.Funder{sys.FunderA, sys.FunderB} {
+	for chainIdx, funder := range []*dsl.FunderEOA{sys.FunderA, sys.FunderB} {
 		eoas := funder.NewFundedEOAs(pubSubPairCnt, fundAmount)
 		eoasPerChain[chainIdx] = eoas
 	}
@@ -602,8 +594,10 @@ func TestExecMessageInvalidAttributes(gt *testing.T) {
 
 	for _, faults := range faultsLists {
 		logger.Info("Attempt to validate message with invalid attribute", "faults", faults)
-		// Intent to validate message on chain B
-		txC := txintent.NewIntent[*txintent.ExecTrigger, *txintent.InteropOutput](chuck.Plan())
+		// Intent to validate message on chain B.
+		// The identifiers are fabricated, so their timestamps name blocks chain A will never build.
+		txC := txintent.NewIntent[*txintent.ExecTrigger, *txintent.InteropOutput](
+			chuck.Plan(), txintent.WithoutInteropDependencyWait())
 		txC.Content.DependOn(&txA.Result)
 
 		// Random select event index in tx for injecting faults

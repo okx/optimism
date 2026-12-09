@@ -13,6 +13,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/outputs"
 	"github.com/ethereum-optimism/optimism/op-challenger/game/fault/trace/super"
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
+	opgenesis "github.com/ethereum-optimism/optimism/op-core/genesis"
 	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	"github.com/ethereum-optimism/optimism/op-e2e/bindings"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/challenger"
@@ -23,6 +24,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/endpoint"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum-optimism/optimism/op-service/sources/batching"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
@@ -32,7 +34,6 @@ import (
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -104,7 +105,7 @@ type DisputeSystem interface {
 	RollupCfgs() []*rollup.Config
 	DependencySet() *depset.StaticConfigDependencySet
 	L1Genesis() *core.Genesis
-	L2Geneses() []*core.Genesis
+	L2Geneses() []*opgenesis.Genesis
 
 	AdvanceTime(time.Duration)
 }
@@ -192,6 +193,19 @@ func (h *FactoryHelper) StartOutputCannonGame(ctx context.Context, l2Node string
 	return h.startOutputCannonGameOfType(ctx, l2Node, l2BlockNumber, rootClaim, cannonKonaGameType, opts...)
 }
 
+// SkipIfPermissionedGameNotRegistered skips the test unless the DisputeGameFactory has an
+// implementation for the legacy permissioned game type. Super root games replace it, so it is only
+// registered while the super root games migration is disabled.
+// TODO(#21662): Remove along with the permissioned game tests when super root games can no longer
+// be disabled.
+func (h *FactoryHelper) SkipIfPermissionedGameNotRegistered(ctx context.Context) {
+	impl, err := h.Factory.GameImpls(&bind.CallOpts{Context: ctx}, permissionedGameType)
+	h.Require.NoError(err, "failed to load permissioned game implementation")
+	if impl == (common.Address{}) {
+		h.T.Skip("permissioned game type is not registered, super root games are enabled")
+	}
+}
+
 func (h *FactoryHelper) StartPermissionedGame(ctx context.Context, l2Node string, l2BlockNumber uint64, rootClaim common.Hash, opts ...GameOpt) *OutputCannonGameHelper {
 	return h.startOutputCannonGameOfType(ctx, l2Node, l2BlockNumber, rootClaim, permissionedGameType, opts...)
 }
@@ -240,7 +254,7 @@ func (h *FactoryHelper) StartSuperCannonGameWithCorrectRoot(ctx context.Context,
 	cfg := NewGameCfg(opts...)
 	b, err := wait.ForNextSafeBlock(ctx, h.Client)
 	require.NoError(h.T, err)
-	l2Timestamp := b.Time()
+	l2Timestamp := b.Time
 	h.WaitForSuperTimestamp(l2Timestamp, cfg)
 	return h.startSuperCannonGameOfType(ctx, l2Timestamp, superCannonKonaGameType, opts...)
 }
@@ -254,9 +268,9 @@ func (h *FactoryHelper) StartSuperCannonGameWithCorrectRootAtTimestamp(ctx conte
 func (h *FactoryHelper) StartSuperCannonGame(ctx context.Context, opts ...GameOpt) *SuperCannonGameHelper {
 	// Can't create a game at L1 genesis!
 	require.NoError(h.T, wait.ForBlock(ctx, h.Client, 1))
-	b, err := h.Client.BlockByNumber(ctx, nil)
+	b, err := h.Client.HeaderByNumber(ctx, nil)
 	require.NoError(h.T, err)
-	return h.startSuperCannonGameOfType(ctx, b.Time(), superCannonKonaGameType, opts...)
+	return h.startSuperCannonGameOfType(ctx, b.Time, superCannonKonaGameType, opts...)
 }
 
 func (h *FactoryHelper) StartSuperCannonGameAtTimestamp(ctx context.Context, timestamp uint64, opts ...GameOpt) *SuperCannonGameHelper {

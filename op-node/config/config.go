@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"time"
 
-	"github.com/ethereum/go-ethereum/log"
-
 	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
 	"github.com/ethereum-optimism/optimism/op-node/flags"
@@ -16,6 +14,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/driver"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/sync"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	oprpc "github.com/ethereum-optimism/optimism/op-service/rpc"
@@ -105,14 +104,6 @@ func (cfg *Config) LoadPersisted(log log.Logger) error {
 		cfg.Driver.SequencerStopped = stopped
 	} else {
 		log.Info("No persisted sequencer state loaded")
-	}
-	if enabled, set, err := cfg.ConfigPersistence.SdmPostExecOptIn(); err != nil {
-		return err
-	} else if set {
-		cfg.Driver.SdmPostExecOptIn = enabled
-		log.Info("Persisted SDM state loaded", "enabled", enabled)
-	} else {
-		log.Info("No persisted SDM state loaded")
 	}
 	return nil
 }

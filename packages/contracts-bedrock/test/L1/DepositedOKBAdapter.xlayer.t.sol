@@ -24,6 +24,9 @@ import { IAnchorStateRegistry } from "interfaces/dispute/IAnchorStateRegistry.so
 import { IProxyAdminOwnedBase } from "interfaces/universal/IProxyAdminOwnedBase.sol";
 import { IProxyAdmin } from "interfaces/universal/IProxyAdmin.sol";
 import { IETHLockbox } from "interfaces/L1/IETHLockbox.sol";
+import { IBridgeHook } from "interfaces/L1/IBridgeHook.sol";
+import { IResourceMetering } from "interfaces/L1/IResourceMetering.sol";
+import { BridgeHookTypes } from "src/libraries/BridgeHookTypes.sol";
 
 /// @title MockOKB
 /// @notice Mock OKB contract for testing
@@ -165,7 +168,17 @@ contract MockOptimismPortal2 is IOptimismPortal2 {
         return address(0);
     }
 
-    function initialize(ISystemConfig, IAnchorStateRegistry, IETHLockbox) external pure override { }
+    function initialize(
+        ISystemConfig,
+        IAnchorStateRegistry,
+        IETHLockbox,
+        uint256,
+        IBridgeHook
+    )
+        external
+        pure
+        override
+    { }
 
     function migrateLiquidity() external pure override { }
 
@@ -234,7 +247,41 @@ contract MockOptimismPortal2 is IOptimismPortal2 {
         return "1.0.0";
     }
 
-    function __constructor__(uint256) external pure override { }
+    function __constructor__(uint256, uint256) external pure override { }
+
+    function bridgeHook() external pure override returns (IBridgeHook) {
+        return IBridgeHook(address(0));
+    }
+
+    function completeDepositTransaction(BridgeHookTypes.Item calldata) external payable override { }
+
+    function completeWithdrawalTransaction(BridgeHookTypes.Item calldata) external payable override { }
+
+    function deleteProvenWithdrawal(bytes32, address) external pure override { }
+
+    function heldDeposits(bytes32) external pure override returns (bool) {
+        return false;
+    }
+
+    function heldWithdrawals(bytes32) external pure override returns (bool) {
+        return false;
+    }
+
+    function maxProofMaturityDelaySeconds() external pure override returns (uint256) {
+        return 0;
+    }
+
+    function minProofMaturityDelaySeconds() external pure override returns (uint256) {
+        return 0;
+    }
+
+    function publishedParams() external pure override returns (IResourceMetering.PublishedParams memory params_) {
+        return params_;
+    }
+
+    function removeHook() external pure override { }
+
+    function setProofMaturityDelaySeconds(uint256) external pure override { }
 
     function proxiedInterface() external pure returns (IProxyAdminOwnedBase) {
         return IProxyAdminOwnedBase(address(0));

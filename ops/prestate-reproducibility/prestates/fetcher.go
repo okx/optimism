@@ -1,12 +1,15 @@
 package prestates
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
 	"os"
+	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/ethereum-optimism/optimism/op-service/retry"
 )
 
 // standardPrestatesUrl is the URL to the TOML file in superchain registry that defines the list of standard prestates
@@ -22,7 +25,29 @@ func LoadReleases(overrideFile string) (*Prestates, error) {
 		}
 		data = d
 	} else {
-		resp, err := http.Get(standardPrestatesUrl)
+		d, err := FetchStandardPrestates()
+		if err != nil {
+			return nil, err
+		}
+		data = d
+	}
+	return ParseReleases(data)
+}
+
+// ParseReleases parses a standard-prestates TOML document.
+func ParseReleases(data []byte) (*Prestates, error) {
+	var standardPrestates Prestates
+	if err := toml.Unmarshal(data, &standardPrestates); err != nil {
+		return nil, fmt.Errorf("failed to parse standard prestates: %w", err)
+	}
+	return &standardPrestates, nil
+}
+
+// FetchStandardPrestates downloads standard-prestates.toml from the superchain-registry main branch.
+func FetchStandardPrestates() ([]byte, error) {
+	client := &http.Client{Timeout: 30 * time.Second}
+	return retry.Do(context.Background(), 3, retry.Fixed(2*time.Second), func() ([]byte, error) {
+		resp, err := client.Get(standardPrestatesUrl)
 		if err != nil {
 			return nil, fmt.Errorf("failed to download standard prestates from %v: %w", standardPrestatesUrl, err)
 		}
@@ -30,17 +55,12 @@ func LoadReleases(overrideFile string) (*Prestates, error) {
 		if resp.StatusCode != http.StatusOK {
 			return nil, fmt.Errorf("failed to download standard prestates from %v: received status code %d", standardPrestatesUrl, resp.StatusCode)
 		}
-		data, err = io.ReadAll(resp.Body)
+		data, err := io.ReadAll(resp.Body)
 		if err != nil {
 			return nil, fmt.Errorf("failed to read standard prestates from %v: %w", standardPrestatesUrl, err)
 		}
-	}
-	var standardPrestates Prestates
-	err := toml.Unmarshal(data, &standardPrestates)
-	if err != nil {
-		return nil, fmt.Errorf("failed to parse standard prestates from %v: %w", standardPrestatesUrl, err)
-	}
-	return &standardPrestates, nil
+		return data, nil
+	})
 }
 
 type Prestates struct {

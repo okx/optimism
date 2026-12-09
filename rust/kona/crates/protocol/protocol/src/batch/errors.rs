@@ -9,6 +9,9 @@ pub enum SpanBatchError {
     /// The bit field is too long
     #[error("The bit field is too long")]
     BitfieldTooLong,
+    /// The bit field is shorter than the declared bit length
+    #[error("The bit field is shorter than the declared bit length")]
+    BitfieldTooShort,
     /// Empty Span Batch
     #[error("Empty span batch")]
     EmptySpanBatch,
@@ -91,4 +94,8 @@ pub enum SpanDecodingError {
     /// Invalid transaction signature
     #[error("Invalid transaction signature")]
     InvalidTransactionSignature,
+    /// A post-exec (`0x7D`) transaction does not carry the span batch slot values the Lagoon
+    /// spec fixes for it.
+    #[error("Invalid post-exec transaction span batch slots")]
+    InvalidPostExecSlots,
 }

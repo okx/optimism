@@ -14,12 +14,12 @@ import (
 	opservice "github.com/ethereum-optimism/optimism/op-service"
 	"github.com/ethereum-optimism/optimism/op-service/clock"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-supernode/flags"
 	"github.com/ethereum-optimism/optimism/op-supernode/supernode/activity"
 	cc "github.com/ethereum-optimism/optimism/op-supernode/supernode/chain_container"
 	"github.com/ethereum-optimism/optimism/op-supernode/supernode/resources"
 	"github.com/ethereum/go-ethereum"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/urfave/cli/v2"
 )
 
@@ -30,6 +30,13 @@ var (
 	backoffPeriod                                    = 1 * time.Second // backoff when chains aren't ready
 	errorBackoffPeriod                               = 2 * time.Second // backoff on errors
 )
+
+// ErrRewindPastBackfill halts the activity when a rewind would remove the
+// first verified timestamp of a node that cold-started after activation. That
+// rewind clears every logsDB, which deletes the cold-start backfill below the
+// first verified timestamp. Backfill runs only at cold start, so the node would
+// keep verifying without it and invalidate valid blocks.
+var ErrRewindPastBackfill = errors.New("rewind would delete cold-start log backfill")
 
 // DefaultLogBackfillDepth matches the interop message expiry window so backfill
 // covers every initiating message that could still be referenced by an
@@ -155,6 +162,7 @@ type Interop struct {
 	log                 log.Logger
 	chains              map[eth.ChainID]cc.InteropChain
 	activationTimestamp uint64 // immutable protocol activation timestamp
+	dependencySet       depset.DependencySet
 
 	// verificationStartTimestamp is the first L2 timestamp the main loop
 	// attempts to verify. Set exactly once during tryInitFromVerifiedDB
@@ -247,17 +255,16 @@ func (i *Interop) firstVerifiableTimestamp() (uint64, error) {
 func New(
 	log log.Logger,
 	activationTimestamp uint64,
-	messageExpiryWindow uint64,
+	dependencySet depset.DependencySet,
 	chains map[eth.ChainID]cc.InteropChain,
 	dataDir string,
 	l1Source l1ByNumberSource,
 	logBackfillDepth time.Duration,
 	metrics *resources.SupernodeMetrics,
-) *Interop {
+) (*Interop, error) {
 	verifiedDB, err := OpenVerifiedDB(dataDir)
 	if err != nil {
-		log.Error("failed to open verified DB", "err", err)
-		return nil
+		return nil, fmt.Errorf("open verified DB: %w", err)
 	}
 
 	// Initialize logsDBs for each chain
@@ -265,19 +272,19 @@ func New(
 	for chainID := range chains {
 		logsDB, err := openLogsDB(log, chainID, dataDir)
 		if err != nil {
-			log.Error("failed to open logs DB for chain", "chainID", chainID, "err", err)
 			// Clean up already created logsDBs
 			for _, db := range logsDBs {
 				_ = db.Close()
 			}
 			_ = verifiedDB.Close()
-			return nil
+			return nil, fmt.Errorf("open logs DB for chain %s: %w", chainID, err)
 		}
 		logsDBs[chainID] = logsDB
 	}
 
-	if messageExpiryWindow == 0 {
-		messageExpiryWindow = defaultMessageExpiryWindow
+	messageExpiryWindow := defaultMessageExpiryWindow
+	if dependencySet != nil {
+		messageExpiryWindow = dependencySet.MessageExpiryWindow()
 	}
 	if metrics == nil {
 		metrics = resources.NewSupernodeMetrics()
@@ -302,6 +309,7 @@ func New(
 		logsDBs:             logsDBs,
 		dataDir:             dataDir,
 		activationTimestamp: activationTimestamp,
+		dependencySet:       dependencySet,
 		messageExpiryWindow: messageExpiryWindow,
 		logBackfillDepth:    logBackfillDepth,
 		metrics:             metrics,
@@ -312,7 +320,7 @@ func New(
 	i.verifyFn = i.verifyInteropMessages
 	i.cycleVerifyFn = i.verifyCycleMessages
 	i.l1Checker = newL1ConsistencyChecker(l1Source)
-	return i
+	return i, nil
 }
 
 // Start begins the Interop activity background loop and blocks until ctx is canceled.
@@ -426,6 +434,13 @@ func (i *Interop) progress() (time.Duration, error) {
 				"remediation", "reseed data dir, advance interop.activation-timestamp past the gap, or rederive from L1")
 			return 0, fmt.Errorf("interop halted due to unavailable history: %w", err)
 		}
+		if errors.Is(err, ErrRewindPastBackfill) {
+			i.metrics.ActivityErrors.WithLabelValues("interop", "rewind_past_backfill").Inc()
+			i.metrics.InteropActivityState.Set(InteropStateHalted)
+			i.log.Error("interop activity halted: L1 reorg reached the first verified timestamp", "err", err,
+				"remediation", "delete VerifiedAtTimestamp.db and the chain-<id> logs DB directories from the data dir, then restart; cold start re-runs log backfill")
+			return 0, fmt.Errorf("interop halted to preserve log backfill: %w", err)
+		}
 		i.metrics.ActivityErrors.WithLabelValues("interop", "progress").Inc()
 		i.log.Error("failed to progress and record interop", "err", err)
 		return errorBackoffPeriod, nil
@@ -490,12 +505,14 @@ func checkPreconditions(obs RoundObservation) *StepOutput {
 		output := StepOutput{Decision: DecisionWait}
 		return &output
 	}
-	if !obs.ChainsReady {
-		output := StepOutput{Decision: DecisionWait}
-		return &output
-	}
+	// A rewind takes priority over waiting. The frontier is often unavailable
+	// exactly because the L1 reorg pulled local-safe back.
 	if obs.L1NeedsRewind {
 		output := StepOutput{Decision: DecisionRewind}
+		return &output
+	}
+	if !obs.ChainsReady {
+		output := StepOutput{Decision: DecisionWait}
 		return &output
 	}
 	if !obs.L1Consistent {
@@ -617,18 +634,10 @@ func (i *Interop) observeRound() (RoundObservation, error) {
 		return obs, nil
 	}
 
-	ready, err := i.checkChainsReady(obs.NextTimestamp)
-	if err != nil {
-		if errors.Is(err, ethereum.NotFound) {
-			obs.ChainsReady = false
-			return obs, nil
-		}
-		return obs, err
-	}
-	obs.ChainsReady = true
-	obs.BlocksAtTS = ready.blocks
-	obs.L1Heads = ready.l1Heads
-
+	// Check the accepted L1 inclusion before the frontier. An L1 reorg can pull
+	// local-safe back below the last verified timestamp, which makes the next
+	// frontier unavailable. The accepted state is stale in that case and must
+	// be rewound, not left in place while the round waits.
 	if obs.LastVerified != nil {
 		same, err := i.l1Checker.SameL1Chain(i.ctx, []eth.BlockID{obs.LastVerified.L1Inclusion})
 		if err != nil {
@@ -640,6 +649,18 @@ func (i *Interop) observeRound() (RoundObservation, error) {
 			return obs, nil
 		}
 	}
+
+	ready, err := i.checkChainsReady(obs.NextTimestamp)
+	if err != nil {
+		if errors.Is(err, ethereum.NotFound) {
+			obs.ChainsReady = false
+			return obs, nil
+		}
+		return obs, err
+	}
+	obs.ChainsReady = true
+	obs.BlocksAtTS = ready.blocks
+	obs.L1Heads = ready.l1Heads
 
 	// Check the new frontier independently from the accepted L1 head. If the
 	// accepted head is still canonical but a frontier L1 head is stale, waiting
@@ -826,6 +847,8 @@ func (i *Interop) applyPendingTransition(pending PendingTransition) (bool, error
 			}
 		}
 		var failedAny bool
+		// Chains RewindEngine resumed for us; every other chain is resumed below.
+		rewound := make(map[eth.ChainID]bool, len(invalidations))
 		for _, p := range invalidations {
 			parentPayload, ok := pending.InvalidationParentPayloads[p.ChainID]
 			if !ok || parentPayload == nil {
@@ -837,18 +860,24 @@ func (i *Interop) applyPendingTransition(pending PendingTransition) (bool, error
 				failedAny = true
 				continue
 			}
-			if err := i.invalidateBlock(p.ChainID, p.BlockID, p.Timestamp, p.StateRoot, p.MessagePasserStorageRoot, parentPayload); err != nil {
+			didRewind, err := i.invalidateBlock(p.ChainID, p.BlockID, p.Timestamp, p.StateRoot, p.MessagePasserStorageRoot, parentPayload)
+			if err != nil {
 				i.log.Error("invalidation failed, transition preserved for retry on restart",
 					"chain", p.ChainID, "block", p.BlockID, "err", err)
 				failedAny = true
-			} else {
-				i.metrics.InteropInvalidations.WithLabelValues(p.ChainID.String()).Inc()
+				continue
 			}
+			if didRewind {
+				rewound[p.ChainID] = true
+			}
+			i.metrics.InteropInvalidations.WithLabelValues(p.ChainID.String()).Inc()
 		}
-		// Resume non-invalidated chains. Invalidated chains are resumed by
-		// RewindEngine internally (which also waits for readiness).
+		needsResume := func(chainID eth.ChainID) bool { return !rewound[chainID] }
+		// RewindEngine is the only other path that resumes a chain, so anything it did
+		// not run for stays stopped unless resumed here — including invalidations that
+		// needed no rewind, and failed ones, which are retried rather than left wedged.
 		for chainID, chain := range i.chains {
-			if _, isInvalid := pending.Result.InvalidHeads[chainID]; !isInvalid {
+			if needsResume(chainID) {
 				if err := chain.Resume(i.ctx); err != nil {
 					i.log.Error("failed to resume chain after rewind", "chainID", chainID, "err", err)
 				}
@@ -866,7 +895,7 @@ func (i *Interop) applyPendingTransition(pending PendingTransition) (bool, error
 		// verifier backoff loop, so we log and continue rather than return.
 		waitCtx, cancel := context.WithTimeout(i.ctx, cc.DefaultWaitReadyTimeout)
 		for chainID, chain := range i.chains {
-			if _, isInvalid := pending.Result.InvalidHeads[chainID]; !isInvalid {
+			if needsResume(chainID) {
 				if err := chain.WaitReady(waitCtx); err != nil {
 					i.log.Error("chain not ready after resume", "chainID", chainID, "err", err)
 				}
@@ -941,6 +970,11 @@ func (i *Interop) buildRewindPlan(lastTS uint64) (RewindPlan, error) {
 		return RewindPlan{}, err
 	}
 	if lastTS <= first {
+		// Backfill is clamped to activation, so a node that started verifying
+		// at activation holds no backfill to lose.
+		if i.logBackfillDepth > 0 && first > i.activationTimestamp {
+			return RewindPlan{}, fmt.Errorf("%w: first verified timestamp %d", ErrRewindPastBackfill, first)
+		}
 		if plan.ResetAllChainsTo != nil {
 			payloads, err := i.captureRewindPayloadsAtTimestamp(*plan.ResetAllChainsTo)
 			if err != nil {
@@ -1362,11 +1396,11 @@ func (i *Interop) Reset(chainID eth.ChainID, timestamp uint64, invalidatedBlock 
 // invalidateBlock notifies the chain container to add the block to the denylist
 // and potentially rewind if the chain is currently using that block. parentPayload
 // is the canonical payload at the rewind destination (height-1), captured from the WAL.
-func (i *Interop) invalidateBlock(chainID eth.ChainID, blockID eth.BlockID, decisionTimestamp uint64, stateRoot, messagePasserStorageRoot eth.Bytes32, parentPayload *eth.ExecutionPayloadEnvelope) error {
+// Reports whether a rewind was triggered.
+func (i *Interop) invalidateBlock(chainID eth.ChainID, blockID eth.BlockID, decisionTimestamp uint64, stateRoot, messagePasserStorageRoot eth.Bytes32, parentPayload *eth.ExecutionPayloadEnvelope) (bool, error) {
 	chain, ok := i.chains[chainID]
 	if !ok {
-		return fmt.Errorf("chain %s not found", chainID)
+		return false, fmt.Errorf("chain %s not found", chainID)
 	}
-	_, err := chain.InvalidateBlock(i.ctx, blockID.Number, blockID.Hash, decisionTimestamp, stateRoot, messagePasserStorageRoot, parentPayload)
-	return err
+	return chain.InvalidateBlock(i.ctx, blockID.Number, blockID.Hash, decisionTimestamp, stateRoot, messagePasserStorageRoot, parentPayload)
 }

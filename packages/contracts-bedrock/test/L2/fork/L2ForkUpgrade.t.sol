@@ -17,7 +17,6 @@ import { UpgradeUtils } from "scripts/libraries/UpgradeUtils.sol";
 import { LibString } from "@solady/utils/LibString.sol";
 import { Predeploys } from "src/libraries/Predeploys.sol";
 import { Preinstalls } from "src/libraries/Preinstalls.sol";
-import { DevFeatures } from "src/libraries/DevFeatures.sol";
 import { SemverComp } from "src/libraries/SemverComp.sol";
 import { Types } from "src/libraries/Types.sol";
 import { NetworkUpgradeTxns } from "src/libraries/NetworkUpgradeTxns.sol";
@@ -74,9 +73,6 @@ contract L2ForkUpgrade_TestInit is CommonTest {
         // Skip if not L2 fork test
         skipIfNotL2ForkTest("L2ForkUpgrade: not a fork test");
 
-        // Skip if L2CM dev feature is not enabled
-        skipIfDevFeatureDisabled(DevFeatures.L2CM);
-
         if (!Config.l2CMActivationTest()) {
             // Initialize scripts
             executeScript = new ExecuteNUTBundle();
@@ -107,12 +103,9 @@ contract L2ForkUpgrade_TestInit is CommonTest {
     }
 
     /// @notice Returns true when the current bundle has already been applied to the forked chain.
-    ///         Uses two checks: ConditionalDeployer exists (Karst ran) and this bundle's
-    ///         L2ContractsManager was deployed at its expected address.
     function _isCurrentBundleAlreadyApplied() internal view returns (bool) {
-        if (Predeploys.CONDITIONAL_DEPLOYER.code.length == 0) return false;
         address l2cm = PastNUTBundles.extractL2CM(_currentBundleTxns(), Constants.CURRENT_BUNDLE_PATH);
-        return l2cm.code.length > 0;
+        return PastNUTBundles.isBundleApplied(l2cm);
     }
 
     /// @notice Copies the cached current bundle transactions from storage to memory.
@@ -151,6 +144,7 @@ contract L2ForkUpgrade_TestInit is CommonTest {
             if (
                 _predeploy == Predeploys.CROSS_L2_INBOX || _predeploy == Predeploys.L2_TO_L2_CROSS_DOMAIN_MESSENGER
                     || _predeploy == Predeploys.SUPERCHAIN_ETH_BRIDGE || _predeploy == Predeploys.ETH_LIQUIDITY
+                    || _predeploy == Predeploys.UNDELIVERED_MESSAGE_EXPORTER
             ) {
                 return true;
             }
@@ -885,9 +879,10 @@ contract L2ForkUpgrade_GasProfile_Test is L2ForkUpgrade_TestInit {
     }
 
     /// @notice Builds a GasMeasurement from raw body/intrinsic gas and logs the transaction line.
-    /// @dev Emulates op-geth's post-execution EIP-7623 floor: receipt.gasUsed = max(exec, floor).
-    ///      Without this, forge reports execution gas while op-geth reports the floor when it binds
-    ///      (e.g. ConditionalDeployer collision paths), making the two diverge by up to 67k gas.
+    /// @dev Emulates the execution client's post-execution EIP-7623 floor: receipt.gasUsed =
+    ///      max(exec, floor). Without this, forge reports execution gas while the execution client
+    ///      reports the floor when it binds (e.g. ConditionalDeployer collision paths), making the
+    ///      two diverge by up to 67k gas.
     /// @param _i Transaction index (0-based).
     /// @param _total Total number of transactions.
     /// @param _txn The NUT bundle transaction.
@@ -987,7 +982,7 @@ contract L2ForkUpgrade_GasProfile_Test is L2ForkUpgrade_TestInit {
             // Forward gasLimit - 21_000 so that transact_inner() sets tx.gas_limit =
             // (gasLimit - 21_000) + 21_000 = gasLimit, and after revm deducts full intrinsic
             // (21_000 + calldata_costs) the body receives gasLimit - 21_000 - calldata_costs —
-            // exactly what op-geth gives it in production.
+            // exactly what the execution client gives it in production.
             uint256 gasBefore = gasleft();
             (bool success, bytes memory returnData) = txn.to.call{ gas: txn.gasLimit - 21_000 }(txn.data);
 

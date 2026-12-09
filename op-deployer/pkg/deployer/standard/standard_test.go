@@ -13,19 +13,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestDefaultHardforkSchedule(t *testing.T) {
-	sched := DefaultHardforkSchedule()
-	require.NotNil(t, sched.RegolithTime(0))
-	require.NotNil(t, sched.CanyonTime(0))
-	require.NotNil(t, sched.DeltaTime(0))
-	require.NotNil(t, sched.EcotoneTime(0))
-	require.NotNil(t, sched.FjordTime(0))
-	require.NotNil(t, sched.GraniteTime(0))
-	require.NotNil(t, sched.HoloceneTime(0))
-	require.NotNil(t, sched.IsthmusTime(0))
-	require.NotNil(t, sched.JovianTime(0))
-}
-
 func TestStandardAddresses(t *testing.T) {
 	type addressReturner func(uint64) (common.Address, error)
 
@@ -49,6 +36,11 @@ func TestStandardAddresses(t *testing.T) {
 			common.HexToAddress("0x5a0Aae59D09fccBdDb6C6CcEB07B7279367C3d2A"),
 			common.HexToAddress("0x1Eb2fFc903729a0F03966B917003800b145F56E2"),
 		},
+		{
+			SP1VerifierFor,
+			common.HexToAddress("0xc3c6dDDAc8829b233Dc6536Ec024775a57b0AF2A"),
+			common.HexToAddress("0xc3c6dDDAc8829b233Dc6536Ec024775a57b0AF2A"),
+		},
 	}
 	for _, test := range tests {
 		fname := runtime.FuncForPC(reflect.ValueOf(test.f).Pointer()).Name()
@@ -63,6 +55,13 @@ func TestStandardAddresses(t *testing.T) {
 			require.Equal(t, test.sepoliaAddr, sepoliaAddr)
 		})
 	}
+}
+
+// TestSP1VerifierForUnsupportedChain pins that networks outside the OPCM release require an
+// explicitly supplied verifier.
+func TestSP1VerifierForUnsupportedChain(t *testing.T) {
+	_, err := SP1VerifierFor(900)
+	require.ErrorContains(t, err, "unsupported chain ID: 900")
 }
 
 func TestL2ProxyAdminOwner(t *testing.T) {

@@ -1,6 +1,8 @@
 //! Tests for post-exec transaction types and the shared post-exec payload structure check.
 
 use super::*;
+use rstest::rstest;
+use std::collections::BTreeSet;
 
 #[test]
 fn post_exec_payload_rlp_roundtrip_preserves_block_number() {
@@ -45,6 +47,26 @@ fn post_exec_payload_rlp_decode_rejects_trailing_bytes() {
     assert_eq!(err, alloy_rlp::Error::UnexpectedLength);
 }
 
+fn payload_with_refunds(refunds: &[u64]) -> PostExecPayload {
+    PostExecPayload {
+        gas_refund_entries: refunds
+            .iter()
+            .enumerate()
+            .map(|(index, gas_refund)| SDMGasEntry { index: index as u64, gas_refund: *gas_refund })
+            .collect(),
+        ..Default::default()
+    }
+}
+
+#[rstest]
+#[case::no_entries(&[], 0)]
+#[case::single_entry(&[5], 5)]
+#[case::sums_entries(&[5, 7], 12)]
+#[case::saturates(&[u64::MAX, 1], u64::MAX)]
+fn total_gas_refund_sums_entries(#[case] refunds: &[u64], #[case] expected: u64) {
+    assert_eq!(payload_with_refunds(refunds).total_gas_refund(), expected);
+}
+
 #[test]
 fn post_exec_tx_hash_depends_on_block_number() {
     let entries = vec![SDMGasEntry { index: 3, gas_refund: 7 }];
@@ -52,6 +74,37 @@ fn post_exec_tx_hash_depends_on_block_number() {
     let tx_b = build_post_exec_tx(43, entries);
 
     assert_ne!(tx_a.tx_hash(), tx_b.tx_hash());
+}
+
+/// Post-exec tx hash is `keccak256(0x7D || Data)` — the universal `keccak256(EIP-2718 encoding)`
+/// rule, computed identically to [`TxDeposit`]. op-geth adopted this rule in
+/// ethereum-optimism/op-geth#805, replacing its earlier `keccak256(0x7D || RLP([Data]))`.
+#[test]
+fn post_exec_tx_hash_is_keccak_of_canonical_encoding() {
+    use alloy_primitives::{b256, hex};
+
+    let tx = build_post_exec_tx(42, vec![SDMGasEntry { index: 3, gas_refund: 7 }]);
+
+    // Canonical payload bytes (== op-geth PostExecTx.Data).
+    let data = hex!("c6012ac3c20307");
+    assert_eq!(tx.input.as_ref(), data.as_slice(), "post-exec input bytes drifted");
+
+    // keccak256(0x7D || Data), derived independently and pinned.
+    let mut canonical = vec![POST_EXEC_TX_TYPE_ID];
+    canonical.extend_from_slice(&data);
+    assert_eq!(tx.tx_hash(), keccak256(&canonical), "tx_hash must be keccak256 of encode_2718");
+    assert_eq!(
+        tx.tx_hash(),
+        b256!("0xcbc64a9665039744307b562634bf760d96f3bed235fecd9e09a1f1276a1823c7"),
+        "post-exec tx hash must be keccak256(0x7D || Data), matching the TxDeposit rule",
+    );
+
+    // Guard against the pre-#805 `keccak256(0x7D || RLP([Data]))` value.
+    assert_ne!(
+        tx.tx_hash(),
+        b256!("0xf54f4d695af011e5639b49ec48a5090434fbad09fa56ff572e36c28f691cb126"),
+        "must not regress to the pre-#805 keccak256(0x7D || RLP([Data])) hash",
+    );
 }
 
 #[test]
@@ -107,6 +160,94 @@ fn post_exec_tx_rlp_decode_rejects_unknown_version() {
     let err = TxPostExec::decode(&mut buf.as_slice())
         .expect_err("rlp decode must reject unknown version");
     assert_eq!(err, alloy_rlp::Error::Custom("unsupported post-exec payload version"));
+}
+
+#[test]
+fn encoded_entry_count_preflight_uses_block_transaction_count() {
+    let post_exec = build_post_exec_tx(
+        1,
+        vec![SDMGasEntry { index: 0, gas_refund: 1 }, SDMGasEntry { index: 1, gas_refund: 1 }],
+    );
+    let filler = Bytes::from_static(&[0x01]);
+
+    validate_post_exec_entry_count(&[
+        filler.clone(),
+        filler.clone(),
+        post_exec.encoded_2718().into(),
+    ])
+    .expect("two entries fit two preceding transactions");
+
+    let err = validate_post_exec_entry_count(&[filler, post_exec.encoded_2718().into()])
+        .expect_err("two entries cannot target one other block transaction");
+    assert_eq!(
+        err,
+        PostExecPayloadValidationError::TooManyGasRefundEntries {
+            entry_count: 2,
+            preceding_transaction_count: 1,
+        }
+    );
+}
+
+#[test]
+fn encoded_entry_count_preflight_rejects_non_final_post_exec_before_decoding() {
+    let malformed_post_exec = Bytes::from_static(&[POST_EXEC_TX_TYPE_ID]);
+    let filler = Bytes::from_static(&[0x01]);
+
+    let err = validate_post_exec_entry_count(&[malformed_post_exec, filler])
+        .expect_err("post-exec transaction must be final");
+    assert_eq!(
+        err,
+        PostExecPayloadValidationError::PostExecTxNotLast { tx_index: 0, last_index: 1 }
+    );
+}
+
+#[test]
+fn encoded_entry_count_preflight_rejects_malformed_payload() {
+    // A bare type byte decodes no payload header; trailing junk after a valid payload is the
+    // same class. Both count under one reason, so the alert sees a malformed producer either way.
+    let bare = Bytes::from_static(&[POST_EXEC_TX_TYPE_ID]);
+    let err = validate_post_exec_entry_count(&[bare]).expect_err("no payload to decode");
+    assert_eq!(err, PostExecPayloadValidationError::MalformedPostExecPayload { tx_index: 0 });
+
+    let mut trailing = build_post_exec_tx(1, vec![]).encoded_2718();
+    trailing.push(0x00);
+    let filler = Bytes::from_static(&[0x01]);
+    let err = validate_post_exec_entry_count(&[filler, trailing.into()])
+        .expect_err("trailing bytes after the payload");
+    assert_eq!(err, PostExecPayloadValidationError::MalformedPostExecPayload { tx_index: 1 });
+}
+
+#[test]
+fn encoded_entry_count_preflight_rejects_unsupported_version() {
+    let payload = PostExecPayload {
+        version: POST_EXEC_PAYLOAD_VERSION + 1,
+        block_number: 42,
+        gas_refund_entries: vec![],
+    };
+    let mut tx = vec![POST_EXEC_TX_TYPE_ID];
+    tx.extend_from_slice(payload.to_rlp_bytes().as_ref());
+    let filler = Bytes::from_static(&[0x01]);
+
+    let err = validate_post_exec_entry_count(&[filler, tx.into()])
+        .expect_err("future version must fail preflight");
+    assert_eq!(
+        err,
+        PostExecPayloadValidationError::UnsupportedPostExecPayloadVersion {
+            version: POST_EXEC_PAYLOAD_VERSION + 1
+        }
+    );
+}
+
+#[test]
+fn encoded_entry_count_preflight_rejects_multiple_post_exec_txs_before_decoding() {
+    let malformed_post_exec = Bytes::from_static(&[POST_EXEC_TX_TYPE_ID]);
+
+    let err = validate_post_exec_entry_count(&[malformed_post_exec.clone(), malformed_post_exec])
+        .expect_err("multiple post-exec transactions must fail preflight");
+    assert_eq!(
+        err,
+        PostExecPayloadValidationError::MultiplePostExecTxs { first_index: 0, duplicate_index: 1 }
+    );
 }
 
 #[test]
@@ -218,6 +359,28 @@ fn parse_accepts_trailing_post_exec_tx() {
 }
 
 #[test]
+fn parse_rejects_more_entries_than_preceding_transactions() {
+    let post_exec = crate::OpTxEnvelope::PostExec(
+        build_post_exec_tx(
+            PARSE_BLOCK,
+            vec![SDMGasEntry { index: 0, gas_refund: 1 }, SDMGasEntry { index: 1, gas_refund: 1 }],
+        )
+        .seal_slow(),
+    );
+    let txs = vec![filler_tx(), post_exec];
+
+    let err = parse_post_exec_payload_from_transactions(&txs, PARSE_BLOCK, true)
+        .expect_err("entries cannot outnumber preceding block transactions");
+    assert_eq!(
+        err,
+        PostExecPayloadValidationError::TooManyGasRefundEntries {
+            entry_count: 2,
+            preceding_transaction_count: 1,
+        },
+    );
+}
+
+#[test]
 fn parse_returns_none_without_post_exec_tx() {
     let txs = vec![filler_tx(), filler_tx()];
 
@@ -284,4 +447,44 @@ fn parse_rejects_payload_anchored_to_wrong_block() {
             block_number: PARSE_BLOCK,
         },
     );
+}
+
+const UNEXPECTED: PostExecPayloadValidationError =
+    PostExecPayloadValidationError::UnexpectedPostExecTx { tx_index: 0 };
+const MULTIPLE: PostExecPayloadValidationError =
+    PostExecPayloadValidationError::MultiplePostExecTxs { first_index: 0, duplicate_index: 1 };
+const NOT_LAST: PostExecPayloadValidationError =
+    PostExecPayloadValidationError::PostExecTxNotLast { tx_index: 0, last_index: 1 };
+const MISMATCH: PostExecPayloadValidationError =
+    PostExecPayloadValidationError::BlockNumberMismatch {
+        payload_block_number: 1,
+        block_number: 2,
+    };
+const TOO_MANY: PostExecPayloadValidationError =
+    PostExecPayloadValidationError::TooManyGasRefundEntries {
+        entry_count: 2,
+        preceding_transaction_count: 1,
+    };
+
+#[rstest]
+#[case::unexpected(UNEXPECTED, "unexpected_post_exec_tx")]
+#[case::multiple(MULTIPLE, "multiple_post_exec_txs")]
+#[case::not_last(NOT_LAST, "post_exec_tx_not_last")]
+#[case::mismatch(MISMATCH, "block_number_mismatch")]
+#[case::too_many(TOO_MANY, "too_many_gas_refund_entries")]
+#[case::malformed(PostExecPayloadValidationError::MalformedPostExecPayload { tx_index: 0 }, "malformed_post_exec_payload")]
+#[case::unsupported_version(PostExecPayloadValidationError::UnsupportedPostExecPayloadVersion { version: 0 }, "unsupported_post_exec_payload_version")]
+fn as_reason_names_the_failed_rule(
+    #[case] error: PostExecPayloadValidationError,
+    #[case] expected: &str,
+) {
+    assert_eq!(error.as_reason(), expected);
+}
+
+/// Two rules sharing a label would merge two failure modes into one metric series.
+#[test]
+fn as_reason_is_distinct_per_rule() {
+    let reasons = PostExecPayloadValidationError::ALL_REASONS;
+    let distinct: BTreeSet<&str> = reasons.iter().copied().collect();
+    assert_eq!(distinct.len(), reasons.len(), "{reasons:?}");
 }

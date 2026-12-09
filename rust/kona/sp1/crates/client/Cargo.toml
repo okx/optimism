@@ -9,9 +9,9 @@ edition.workspace = true
 # ethereum
 op-alloy-consensus.workspace = true
 alloy-consensus.workspace = true
-alloy-rlp.workspace = true
 alloy-eips.workspace = true
 alloy-primitives.workspace = true
+alloy-rlp.workspace = true
 alloy-sol-types.workspace = true
 
 # Execution
@@ -28,11 +28,13 @@ kona-executor.workspace = true
 kona-driver.workspace = true
 kona-protocol.workspace = true
 kona-genesis.workspace = true
+kona-interop = { workspace = true, features = ["serde"] }
+kona-mpt.workspace = true
+kona-proof-interop.workspace = true
 
 # general
 anyhow.workspace = true
 async-trait.workspace = true
-serde_json.workspace = true
 serde = { workspace = true, features = ["derive", "std"] }
 rkyv = { workspace = true, features = ["hashbrown-0_15", "std"] }
 sha2.workspace = true
@@ -43,12 +45,20 @@ spin.workspace = true
 kzg-rs.workspace = true
 cfg-if.workspace = true
 
+# EIP-2537 BLS12-381
+sp1_bls12_381.workspace = true
+
+[dev-dependencies]
+kona-interop = { workspace = true, features = ["test-utils"] }
+rand = { workspace = true, features = ["thread_rng"] }
+serde_json.workspace = true
+
 [features]
-# Exposes witness-tampering helpers (e.g. `PreimageStore::overwrite_preimage`) used by host-side
-# test tooling. Never enabled by the guest program. Deliberately not named `test-utils`: that would
-# trigger Zepter's propagate-feature check and drag the dependencies' `test-utils` (incl. RPC deps
-# via kona-executor) into this crate, which is not wanted for a single tampering helper.
-test-tamper-witness = []
+# Exposes the canonical super-aggregation fixture to downstream guest tests. Kept narrowly named
+# to avoid Zepter propagating unrelated dependency test features.
+aggregation-test-utils = []
+# Exposes the log-commitment receipt fixtures to the SP1 executor tests.
+log-commitment-test-utils = []
 
 [lints]
 workspace = true

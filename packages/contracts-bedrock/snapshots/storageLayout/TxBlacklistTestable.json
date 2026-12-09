@@ -1,0 +1,23 @@
+[
+  {
+    "bytes": "32",
+    "label": "operators",
+    "offset": 0,
+    "slot": "0",
+    "type": "mapping(address => bool)"
+  },
+  {
+    "bytes": "32",
+    "label": "blacklisted",
+    "offset": 0,
+    "slot": "1",
+    "type": "mapping(bytes32 => bool)"
+  },
+  {
+    "bytes": "32",
+    "label": "blacklistCount",
+    "offset": 0,
+    "slot": "2",
+    "type": "uint256"
+  }
+]

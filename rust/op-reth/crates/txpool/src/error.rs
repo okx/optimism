@@ -8,7 +8,7 @@ pub enum InvalidCrossTx {
     /// Errors produced by interop filter validation.
     #[error(transparent)]
     ValidationError(#[from] InteropTxValidatorError),
-    /// Error cause by cross chain tx during not active interop hardfork
+    /// Error caused by a cross chain tx before the Lagoon hardfork (interop activation) is active
     #[error("cross chain tx is invalid before interop")]
     CrossChainTxPreInterop,
     /// Rejected because failsafe mode is active — all interop txs are blocked.
@@ -38,6 +38,32 @@ impl PoolTransactionError for InvalidCrossTx {
             Self::CrossChainTxPreInterop => true,
             Self::ValidationError(_) | Self::FailsafeEnabled => false,
         }
+    }
+
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+}
+
+/// The transaction's Jovian DA footprint (`estimated_da_size × daFootprintGasScalar`) exceeds the
+/// gas limit of the blocks this node builds. That is the block gas limit, or `miner_setGasLimit` if
+/// that is lower.
+///
+/// See <https://specs.optimism.io/protocol/jovian/exec-engine.html#da-footprint-block-limit>.
+#[derive(thiserror::Error, Debug, Clone, Copy, PartialEq, Eq)]
+#[error("transaction DA footprint {footprint} exceeds gas limit {gas_limit}")]
+pub struct DaFootprintExceedsGasLimit {
+    /// The transaction's DA footprint.
+    pub footprint: u64,
+    /// The gas limit it was checked against.
+    pub gas_limit: u64,
+}
+
+impl PoolTransactionError for DaFootprintExceedsGasLimit {
+    /// The limit may be this node's own `miner_setGasLimit`, which other nodes don't share, so a
+    /// peer relaying the transaction isn't necessarily misbehaving. Don't penalize it.
+    fn is_bad_transaction(&self) -> bool {
+        false
     }
 
     fn as_any(&self) -> &dyn Any {

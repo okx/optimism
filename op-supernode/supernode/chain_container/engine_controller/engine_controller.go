@@ -4,15 +4,15 @@ import (
 	"context"
 	"errors"
 
+	optypes "github.com/ethereum-optimism/optimism/op-core/types"
 	opnodecfg "github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	oplog "github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/common"
-	"github.com/ethereum/go-ethereum/core/types"
-	gethlog "github.com/ethereum/go-ethereum/log"
 )
 
 // EngineController abstracts access to the L2 execution layer
@@ -38,7 +38,7 @@ type EngineController interface {
 	// consult the live EL to discover the target.
 	Rewind(ctx context.Context, target *eth.ExecutionPayloadEnvelope) error
 	// FetchReceipts fetches the receipts for a given block by hash.
-	FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, types.Receipts, error)
+	FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, optypes.Receipts, error)
 	// Close releases any underlying RPC resources.
 	Close() error
 }
@@ -53,23 +53,23 @@ type l2Provider interface {
 	PayloadByHash(ctx context.Context, hash common.Hash) (*eth.ExecutionPayloadEnvelope, error)
 	ForkchoiceUpdate(ctx context.Context, state *eth.ForkchoiceState, attr *eth.PayloadAttributes) (*eth.ForkchoiceUpdatedResult, error)
 	NewPayload(ctx context.Context, payload *eth.ExecutionPayload, parentBeaconBlockRoot *common.Hash) (*eth.PayloadStatusV1, error)
-	FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, types.Receipts, error)
+	FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, optypes.Receipts, error)
 	Close()
 }
 
 type simpleEngineController struct {
 	l2     l2Provider
 	rollup *rollup.Config
-	log    gethlog.Logger
+	log    oplog.Logger
 }
 
 // NewEngineControllerWithL2 wraps an existing L2 provider.
 func NewEngineControllerWithL2(l2 l2Provider) EngineController {
-	return &simpleEngineController{l2: l2, log: gethlog.New()}
+	return &simpleEngineController{l2: l2, log: oplog.New()}
 }
 
 func NewEngineControllerWithL2AndRollup(l2 l2Provider, rollup *rollup.Config) EngineController {
-	return &simpleEngineController{l2: l2, rollup: rollup, log: gethlog.New()}
+	return &simpleEngineController{l2: l2, rollup: rollup, log: oplog.New()}
 }
 
 // NewEngineControllerFromConfig builds an engine client from the op-node L2 endpoint config.
@@ -80,7 +80,7 @@ func NewEngineControllerWithL2AndRollup(l2 l2Provider, rollup *rollup.Config) En
 // first use and reconnects on demand, which is what lets interop recover once the EL comes up
 // without restarting the virtual node. Lazy is applied to a copy of the endpoint config so the
 // virtual node, which shares vncfg.L2, keeps its eager-dial behavior.
-func NewEngineControllerFromConfig(ctx context.Context, log gethlog.Logger, vncfg *opnodecfg.Config) (EngineController, error) {
+func NewEngineControllerFromConfig(ctx context.Context, log oplog.Logger, vncfg *opnodecfg.Config) (EngineController, error) {
 	l2Setup := vncfg.L2
 	if l2cfg, ok := l2Setup.(*opnodecfg.L2EndpointConfig); ok {
 		lazyCfg := *l2cfg
@@ -202,7 +202,7 @@ func (e *simpleEngineController) PayloadByNumber(ctx context.Context, number uin
 	return e.l2.PayloadByNumber(ctx, number)
 }
 
-func (e *simpleEngineController) FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, types.Receipts, error) {
+func (e *simpleEngineController) FetchReceipts(ctx context.Context, blockHash common.Hash) (eth.BlockInfo, optypes.Receipts, error) {
 	if e.l2 == nil {
 		return nil, nil, ErrNoEngineClient
 	}

@@ -14,13 +14,14 @@ import (
 	e2ecfg "github.com/ethereum-optimism/optimism/op-e2e/config"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum-optimism/optimism/op-service/sources"
 	"github.com/ethereum-optimism/optimism/op-service/testlog"
+	"github.com/ethereum-optimism/optimism/op-service/txplan"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/crypto"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/require"
 )
 
@@ -49,7 +50,16 @@ func NewL2FaultProofEnv[c any](t helpers.Testing, testCfg *TestCfg[c], tp *e2eut
 		if testCfg.Hardfork == nil {
 			t.Fatalf("HF not set")
 		}
-		dp.DeployConfig.ActivateForkAtGenesis(forks.Name(testCfg.Hardfork.Name))
+		hardfork := forks.Name(testCfg.Hardfork.Name)
+		if hardfork == forks.Bedrock {
+			// Bedrock is implicit and has no activation offset. Disable only the
+			// schedulable mainline L2 forks, preserving independent fork settings.
+			for _, fork := range forks.From(forks.Regolith) {
+				dp.DeployConfig.SetForkTimeOffset(fork, nil)
+			}
+		} else {
+			dp.DeployConfig.ActivateForkAtGenesis(hardfork)
+		}
 
 		for _, override := range deployConfigOverrides {
 			override(dp.DeployConfig)
@@ -63,22 +73,28 @@ func NewL2FaultProofEnv[c any](t helpers.Testing, testCfg *TestCfg[c], tp *e2eut
 
 	sd := e2eutils.Setup(t, dp, genesisAlloc)
 
-	jwtPath := e2eutils.WriteDefaultJWT(t)
-
 	miner := helpers.NewL1Miner(t, log.New("role", "l1-miner"), sd.L1Cfg)
 
 	l1Cl, err := sources.NewL1Client(miner.RPCClient(), log, nil, sources.L1ClientDefaultConfig(sd.RollupCfg, false, sources.RPCKindStandard))
 	require.NoError(t, err)
-	engine := helpers.NewL2Engine(t, log.New("role", "sequencer-engine"), sd.L2Cfg, jwtPath, helpers.EngineWithP2P())
+	engine := helpers.NewL2Engine(t, log.New("role", "sequencer-engine"), sd.L2Cfg)
 	l2EngineCl, err := sources.NewEngineClient(engine.RPCClient(), log, nil, sources.EngineClientDefaultConfig(sd.RollupCfg))
 	require.NoError(t, err)
 
-	// Synthesise a one-chain depset when interop is scheduled; the sequencer's
+	// Synthesise a depset when interop is scheduled; the sequencer's
 	// FetchingAttributesBuilder constructor panics otherwise.
+	require.True(t, len(testCfg.DependencySetPeers) == 0 || sd.RollupCfg.LagoonTime != nil,
+		"DependencySetPeers needs Lagoon to be scheduled")
+	require.True(t, len(testCfg.DependencySetPeers) == 0 || sd.DependencySet == nil,
+		"DependencySetPeers needs the env to build the dependency set")
 	if sd.RollupCfg.LagoonTime != nil && sd.DependencySet == nil {
-		defaultDepSet, err := depset.NewStaticConfigDependencySet(map[eth.ChainID]*depset.StaticConfigDependency{
+		deps := map[eth.ChainID]*depset.StaticConfigDependency{
 			eth.ChainIDFromBig(sd.RollupCfg.L2ChainID): {},
-		})
+		}
+		for _, peer := range testCfg.DependencySetPeers {
+			deps[peer] = &depset.StaticConfigDependency{}
+		}
+		defaultDepSet, err := depset.NewStaticConfigDependencySet(deps)
 		require.NoError(t, err)
 		sd.DependencySet = defaultDepSet
 	}
@@ -89,20 +105,22 @@ func NewL2FaultProofEnv[c any](t helpers.Testing, testCfg *TestCfg[c], tp *e2eut
 
 	// Set the batcher key to the secret key of the batcher
 	batcherCfg.BatcherKey = dp.Secrets.Batcher
-	batcher := helpers.NewL2Batcher(log, sd.RollupCfg, batcherCfg, sequencer.RollupClient(), miner.EthClient(), engine.EthClient(), engCl)
+	batcher := helpers.NewL2Batcher(log, sd.RollupCfg, batcherCfg, sequencer.RollupClient(), miner.EthClient(), engCl)
 
 	addresses := e2eutils.CollectAddresses(sd, dp)
 	l1EthCl := miner.EthClient()
 	l2EthCl := engine.EthClient()
 	l1UserEnv := &helpers.BasicUserEnv[*helpers.L1Bindings]{
 		EthCl:          l1EthCl,
+		Receipts:       txplan.FromGethReceipts(l1EthCl),
 		Signer:         types.LatestSigner(sd.L1Cfg.Config),
 		AddressCorpora: addresses,
 		Bindings:       helpers.NewL1Bindings(t, l1EthCl, e2ecfg.DefaultAllocType),
 	}
 	l2UserEnv := &helpers.BasicUserEnv[*helpers.L2Bindings]{
 		EthCl:          l2EthCl,
-		Signer:         types.LatestSigner(sd.L2Cfg.Config),
+		Receipts:       engine.SourceClient(),
+		Signer:         types.LatestSignerForChainID(sd.L2Cfg.Config.ChainID),
 		AddressCorpora: addresses,
 		Bindings:       helpers.NewL2Bindings(t, l2EthCl, engine.GethClient()),
 	}
@@ -144,15 +162,12 @@ func ExpectError(expectedErr error) CheckResult {
 	}
 }
 
+// WithL2Claim overrides the claimed post-state. For the interop program that is the commitment to
+// the claimed PreState (keccak of its encoding), not a bare output root — so a junk value is still
+// a junk claim, but an honest override has to be built the same way WithSuperDefaults builds it.
 func WithL2Claim(claim common.Hash) FixtureInputParam {
 	return func(f *FixtureInputs) {
 		f.L2Claim = claim
-	}
-}
-
-func WithL2BlockNumber(num uint64) FixtureInputParam {
-	return func(f *FixtureInputs) {
-		f.L2BlockNumber = num
 	}
 }
 
@@ -162,59 +177,62 @@ func WithL1Head(head common.Hash) FixtureInputParam {
 	}
 }
 
-// WithL2RPCTracker sets the L2RPCTracker to observe L2 JSON-RPC calls made by the program host.
-func WithL2RPCTracker(tracker *L2RPCTracker) FixtureInputParam {
-	return func(f *FixtureInputs) {
-		f.L2RPCTracker = tracker
-	}
-}
-
-// WithCorruptClaim instructs the SP1 range executor to corrupt the claimed output root in the
-// generated witness before execution, so the guest rejects it. Used for the invalid-claim
-// (soundness) test path. Has no effect on the native fault-proof program.
+// WithCorruptClaim instructs the SP1 super-range executor to corrupt the claim the guest sees,
+// after witness collection has run on the honest one, so the guest rejects it. Used for the
+// invalid-claim (soundness) test path. Has no effect on the native fault-proof program. Not
+// supported with WithSP1NativeCore: the native replay panics on the corrupted root's missing
+// preimage (exit 101), which the harness would report as a test failure, so runProgram rejects
+// the combination. Keep invalid-claim tests on the SP1 execute path.
 func WithCorruptClaim() FixtureInputParam {
 	return func(f *FixtureInputs) {
 		f.CorruptClaim = true
 	}
 }
 
-// WithSP1NativeCore instructs the SP1 range executor to generate the witness and then run the
-// shared range-program core natively instead of executing the SP1 ELF. This is useful for broad,
-// faster kona-sp1 coverage; keep at least one default SP1 execute test for ELF/IO smoke coverage.
-// Has no effect on the native fault-proof program.
+// WithSP1NativeCore instructs the SP1 super-range executor to collect the witnesses and then
+// replay them through the shared native cores instead of executing the SP1 ELF. This is useful for
+// broad, faster kona-sp1 coverage; keep at least one default SP1 execute test for ELF/IO smoke
+// coverage. Like the guest, the native replay panics on a preimage missing from the witness. Has no
+// effect on the native fault-proof program.
 func WithSP1NativeCore() FixtureInputParam {
 	return func(f *FixtureInputs) {
 		f.SP1NativeCore = true
 	}
 }
 
-// RunFaultProofProgram runs the fault proof program for each state transition from genesis up to the provided l2 block num.
+// RunFaultProofProgramFromGenesis runs the fault proof program for each state transition from
+// genesis up to the provided l2 block num.
 func (env *L2FaultProofEnv) RunFaultProofProgramFromGenesis(t helpers.Testing, finalL2BlockNum uint64, checkResult CheckResult, fixtureInputParams ...FixtureInputParam) {
-	l2ClaimBlockNum := uint64(0)
-	for l2ClaimBlockNum <= finalL2BlockNum { // l2ClaimBlockNum = 0, finalL2BlockNum = 0 is a valid case
-		defaultParam := WithPreInteropDefaults(t, l2ClaimBlockNum, env.Sequencer.L2Verifier, env.Engine)
-		combinedParams := []FixtureInputParam{defaultParam}
-		combinedParams = append(combinedParams, fixtureInputParams...)
-		RunFaultProofProgram(t, env.log, env.Miner, checkResult, combinedParams...)
-		l2ClaimBlockNum++
+	genesisBlockNum := env.Sd.RollupCfg.Genesis.L2.Number
+	for l2ClaimBlockNum := genesisBlockNum + 1; l2ClaimBlockNum <= finalL2BlockNum; l2ClaimBlockNum++ {
+		env.RunFaultProofProgram(t, l2ClaimBlockNum, checkResult, fixtureInputParams...)
 	}
 }
 
 // RunFaultProofProgram runs the fault proof program for a single state transition, from the provided l2 block num - 1 to the provided l2 block num.
 func (env *L2FaultProofEnv) RunFaultProofProgram(t helpers.Testing, l2ClaimBlockNum uint64, checkResult CheckResult, fixtureInputParams ...FixtureInputParam) {
-	defaultParam := WithPreInteropDefaults(t, l2ClaimBlockNum, env.Sequencer.L2Verifier, env.Engine)
-	combinedParams := []FixtureInputParam{defaultParam}
+	defaultParam := WithSuperDefaults(t, l2ClaimBlockNum, env.Sequencer.L2Verifier, env.Engine)
+	combinedParams := []FixtureInputParam{defaultParam, WithDependencySet(env.Sd.DependencySet)}
 	combinedParams = append(combinedParams, fixtureInputParams...)
 	RunFaultProofProgram(t, env.log, env.Miner, checkResult, combinedParams...)
 }
 
-// RunSP1RangeProgram runs the kona-sp1 range guest in SP1 execute mode for a single state
-// transition, from the provided l2 block num - 1 to the provided l2 block num.
-func (env *L2FaultProofEnv) RunSP1RangeProgram(t helpers.Testing, l2ClaimBlockNum uint64, checkResult CheckResult, fixtureInputParams ...FixtureInputParam) {
-	defaultParam := WithPreInteropDefaults(t, l2ClaimBlockNum, env.Sequencer.L2Verifier, env.Engine)
-	combinedParams := []FixtureInputParam{defaultParam}
+// RunSP1SuperRangeProgram runs the kona-sp1 super-range guest in SP1 execute mode over the
+// super-root transition into the provided l2 block num.
+//
+// The executor is a separate process that resolves the transition itself from
+// `superroot_atTimestamp`, so this serves the verifier's superroot API over loopback HTTP and
+// hands it that address. WithSuperDefaults still supplies the claimed timestamp and the L2 source
+// endpoints; its agreed pre-state and claim go unused on this path.
+func (env *L2FaultProofEnv) RunSP1SuperRangeProgram(t helpers.Testing, l2ClaimBlockNum uint64, checkResult CheckResult, fixtureInputParams ...FixtureInputParam) {
+	l2 := env.Sequencer.L2Verifier
+	combinedParams := []FixtureInputParam{
+		WithSuperDefaults(t, l2ClaimBlockNum, l2, env.Engine),
+		WithSupernode(l2.StartSuperRootHTTPRPC(t)),
+		WithDependencySet(env.Sd.DependencySet),
+	}
 	combinedParams = append(combinedParams, fixtureInputParams...)
-	RunSP1RangeProgram(t, env.log, env.Miner, checkResult, combinedParams...)
+	RunSP1SuperRangeProgram(t, env.log, env.Miner, checkResult, combinedParams...)
 }
 
 type TestParam func(p *e2eutils.TestParams)
@@ -251,7 +269,7 @@ func NewBatcherCfg(params ...BatcherCfgParam) *helpers.BatcherCfg {
 	return dfault
 }
 
-const L1BlockTime = 12
+const L1BlockTime = helpers.L1BlockTime
 
 // RotateBatcher updates the on-chain batcher address in the SystemConfig contract and replaces
 // env.Batcher with a new one using the given key. The L1 transaction is mined in a new L1 block.
@@ -275,8 +293,24 @@ func (env *L2FaultProofEnv) RotateBatcher(t helpers.Testing, newBatcherKey *ecds
 	env.Batcher = helpers.NewL2Batcher(
 		env.log, env.Sd.RollupCfg, batcherCfg,
 		env.Sequencer.RollupClient(), env.Miner.EthClient(),
-		env.Engine.EthClient(), env.engCl,
+		env.engCl,
 	)
+}
+
+// CodeAt returns the code of addr in the state after the L2 block.
+func (env *L2FaultProofEnv) CodeAt(t helpers.Testing, addr common.Address, block eth.L2BlockRef) []byte {
+	t.Helper()
+	code, err := env.Engine.EthClient().CodeAtHash(t.Ctx(), addr, block.Hash)
+	require.NoError(t, err)
+	return code
+}
+
+// StorageAt returns the value of the storage slot of addr in the state after the L2 block.
+func (env *L2FaultProofEnv) StorageAt(t helpers.Testing, addr common.Address, slot common.Hash, block eth.L2BlockRef) common.Hash {
+	t.Helper()
+	value, err := env.Engine.EthClient().StorageAtHash(t.Ctx(), addr, slot, block.Hash)
+	require.NoError(t, err)
+	return common.BytesToHash(value)
 }
 
 // BatchAndMine batches the current unsafe chain to L1 and mines the L1 block containing the

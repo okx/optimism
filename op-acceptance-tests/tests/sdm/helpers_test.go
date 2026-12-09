@@ -2,103 +2,16 @@ package sdm
 
 import (
 	"encoding/json"
-	"fmt"
-	"math/big"
 	"strings"
 
+	"github.com/ethereum-optimism/optimism/op-acceptance-tests/tests/sdm/sdmtest"
 	sdmpkg "github.com/ethereum-optimism/optimism/op-chain-ops/pkg/sdm"
+	optypes "github.com/ethereum-optimism/optimism/op-core/types"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	"github.com/ethereum-optimism/optimism/op-devstack/dsl"
-	"github.com/ethereum-optimism/optimism/op-service/txplan"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
-	"github.com/lmittmann/w3"
 )
-
-// ComputeHeavy: run(uint256 n) loops keccak256 n times (pure computation).
-//
-// Source:
-//
-//	// SPDX-License-Identifier: UNLICENSED
-//	pragma solidity ^0.8.0;
-//
-//	contract ComputeHeavy {
-//	    function run(uint256 n) external pure {
-//	        bytes32 h = keccak256("seed");
-//	        for (uint256 i = 0; i < n; i++) { h = keccak256(abi.encodePacked(h)); }
-//	    }
-//	}
-//
-// Reproduce with: solc 0.8.28 --optimize --bin ComputeHeavy.sol
-// (metadata: solc 0x081c == 0.8.28)
-const computeHeavyBin = "6080604052348015600e575f5ffd5b506101908061001c5f395ff3fe608060405234801561000f575f5ffd5b5060043610610029575f3560e01c8063a444f5e91461002d575b5f5ffd5b610047600480360381019061004291906100ec565b610049565b005b5f7f66a80b61b29ec044d14c4c8c613e762ba1fb8eeb0c454d1ee00ed6dedaa5b5c590505f5f90505b828110156100b0578160405160200161008b9190610140565b6040516020818303038152906040528051906020012091508080600101915050610072565b505050565b5f5ffd5b5f819050919050565b6100cb816100b9565b81146100d5575f5ffd5b50565b5f813590506100e6816100c2565b92915050565b5f60208284031215610101576101006100b5565b5b5f61010e848285016100d8565b91505092915050565b5f819050919050565b5f819050919050565b61013a61013582610117565b610120565b82525050565b5f61014b8284610129565b6020820191508190509291505056fea264697066735822122013cd314931f1991e7797e220c9553bb73dfef407d4d266dd8b2553907d5bc14364736f6c634300081c0033"
-
-// SlotTouch: repeatedly touches either one storage slot or many distinct slots.
-//
-// Source:
-//
-//	// SPDX-License-Identifier: UNLICENSED
-//	pragma solidity ^0.8.0;
-//
-//	contract SlotTouch {
-//	    uint256 x;
-//	    mapping(uint256 => uint256) slots;
-//
-//	    function hitSameSlot(uint256 n) external {
-//	        for (uint256 i = 0; i < n; i++) {
-//	            x = i + 1;
-//	        }
-//	    }
-//
-//	    function hitManySlots(uint256 n) external {
-//	        for (uint256 i = 0; i < n; i++) {
-//	            slots[i] = i + 1;
-//	        }
-//	    }
-//	}
-//
-// Reproduce with: solc 0.8.33 --optimize --bin SlotTouch.sol
-// (metadata: solc 0x0821 == 0.8.33)
-const slotTouchBin = "6080604052348015600e575f5ffd5b5061010e8061001c5f395ff3fe6080604052348015600e575f5ffd5b50600436106030575f3560e01c80637ebfc845146034578063f1ac3593146045575b5f5ffd5b6043603f366004609e565b6054565b005b60436050366004609e565b6073565b5f5b81811015606f57606681600160b4565b5f556001016056565b5050565b5f5b81811015606f57608581600160b4565b5f82815260016020819052604090912091909155016075565b5f6020828403121560ad575f5ffd5b5035919050565b8082018082111560d257634e487b7160e01b5f52601160045260245ffd5b9291505056fea264697066735822122032537b9a0375aae151d7e212351ad336fe397942ba90c7fb77682efb97e309f564736f6c63430008210033"
-
-var (
-	funcEmitLog      = w3.MustNewFunc("emitLog(bytes32[],bytes)", "")
-	funcHitSameSlot  = w3.MustNewFunc("hitSameSlot(uint256)", "")
-	funcHitManySlots = w3.MustNewFunc("hitManySlots(uint256)", "")
-)
-
-// setSDMEnabled toggles the local SDM PostExec production opt-in on an L2 EL via the
-// admin_setSdmPostExecOptIn RPC. SDM is disabled by default on every process boot; tests that
-// expect PostExec txs to flow must opt in explicitly on the sequencer's EL.
-func setSDMEnabled(t devtest.T, l2EL *dsl.L2ELNode, enabled bool) {
-	rpcClient := l2EL.Escape().L2EthClient().RPC()
-	err := rpcClient.CallContext(t.Ctx(), nil, "admin_setSdmPostExecOptIn", enabled)
-	t.Require().NoError(err, "admin_setSdmPostExecOptIn(%v) RPC failed", enabled)
-}
-
-// verifyOpReth checks the L2 execution layer client is op-reth by calling
-// web3_clientVersion via the L2EthClient's RPC and asserting it contains "reth".
-func verifyOpReth(t devtest.T, l2EL *dsl.L2ELNode) string {
-	rpcClient := l2EL.Escape().L2EthClient().RPC()
-	var clientVersion string
-	err := rpcClient.CallContext(t.Ctx(), &clientVersion, "web3_clientVersion")
-	t.Require().NoError(err, "web3_clientVersion RPC failed — cannot verify EL client")
-
-	lower := strings.ToLower(clientVersion)
-	t.Require().True(
-		strings.Contains(lower, "reth"),
-		"FATAL: Expected op-reth execution client, but got: %q. "+
-			"This test MUST run on op-reth. "+
-			"Set DEVSTACK_L2EL_KIND=op-reth or ensure op-reth binary is available.",
-		clientVersion,
-	)
-	t.Require().False(
-		strings.Contains(lower, "geth"),
-		"FATAL: Detected op-geth (%q) but this test requires op-reth.", clientVersion,
-	)
-
-	return clientVersion
-}
 
 // getOPGasRefund reads the opGasRefund field from a transaction receipt via
 // raw JSON RPC. The boolean return value reports whether the field was present.
@@ -120,68 +33,203 @@ func getOPGasRefund(t devtest.T, l2EL *dsl.L2ELNode, txHash common.Hash) (uint64
 	return uint64(*result.OPGasRefund), true
 }
 
-func getBlockWithTxs(t devtest.T, l2EL *dsl.L2ELNode, blockNum uint64) *sdmpkg.RPCBlock {
-	block, err := sdmpkg.GetBlockWithTxs(t.Ctx(), l2EL.Escape().L2EthClient().RPC(), blockNum)
-	t.Require().NoError(err, "eth_getBlockByNumber RPC failed for block %d", blockNum)
-	return block
+func getReceiptGasUsed(t devtest.T, l2EL *dsl.L2ELNode, txHash common.Hash) uint64 {
+	rpcClient := l2EL.Escape().L2EthClient().RPC()
+	var result struct {
+		GasUsed hexutil.Uint64 `json:"gasUsed"`
+	}
+	err := rpcClient.CallContext(t.Ctx(), &result, "eth_getTransactionReceipt", txHash)
+	t.Require().NoError(err, "eth_getTransactionReceipt RPC failed for tx %s", txHash)
+	return uint64(result.GasUsed)
 }
 
-func replayBlockWithSDM(t devtest.T, l2EL *dsl.L2ELNode, blockNum uint64) *sdmpkg.ReplaySDMBlock {
-	replay, err := sdmpkg.ReplayBlockWithSDM(t.Ctx(), l2EL.Escape().L2EthClient().RPC(), blockNum, true)
-	t.Require().NoError(err, "debug_replaySDMBlock RPC failed for block %d", blockNum)
-	return replay
-}
+func assertFixtureBlockOracle(t devtest.T, sys *sdmtest.RethSystem, block *sdmpkg.RPCBlock, blockNum uint64) {
+	conformance, err := sdmpkg.ValidatePostExecConformance(t.Ctx(), sys.L2EL.Escape().L2EthClient().RPC(), blockNum)
+	t.Require().NoError(err, "shared check-lagoon SDM conformance checks must pass")
+	t.Require().Equal(block.Hash, conformance.Block.Hash, "shared conformance block hash must match fixture block")
 
-func findPostExecTransaction(block *sdmpkg.RPCBlock) (*sdmpkg.RPCTransaction, int) {
-	return sdmpkg.FindPostExecTransaction(block)
-}
+	postExecTx, postExecPos := sdmpkg.FindPostExecTransaction(block)
+	t.Require().NotNil(postExecTx, "fixture block must contain a post-exec tx")
+	t.Require().Equal(len(block.Transactions)-1, postExecPos, "fixture post-exec tx must be trailing")
 
-func mustFindReplayTxByHash(t devtest.T, replay *sdmpkg.ReplaySDMBlock, txHash common.Hash) *sdmpkg.ReplaySDMTx {
-	for i := range replay.Txs {
-		if replay.Txs[i].TxHash == txHash {
-			return &replay.Txs[i]
+	postExecCount := 0
+	expectedIndexes := make([]uint64, 0, len(block.Transactions))
+	for i, tx := range block.Transactions {
+		switch uint64(tx.Type) {
+		case uint64(optypes.PostExecTxType):
+			postExecCount++
+		case uint64(optypes.DepositTxType):
+		default:
+			expectedIndexes = append(expectedIndexes, uint64(i))
 		}
 	}
+	t.Require().Equal(1, postExecCount, "fixture block must contain exactly one post-exec tx")
+	assertPostExecTxHashIsCanonical(t, sys.L2EL, postExecTx)
 
-	t.Require().FailNowf("replay tx missing", "tx %s not found in replay for block %d", txHash, replay.BlockNum)
-	return nil
-}
+	payload, err := optypes.DecodePostExecPayload(postExecTx.Input)
+	t.Require().NoError(err, "fixture post-exec payload must decode")
+	t.Require().Equal(blockNum, payload.BlockNumber, "fixture payload must anchor to its block")
+	t.Require().Equal(optypes.PostExecPayloadVersion, payload.Version, "fixture payload version must match")
+	t.Require().Len(payload.GasRefundEntries, len(expectedIndexes),
+		"fixture must emit one entry per committed normal transaction")
 
-func deployContract(t devtest.T, eoa *dsl.EOA, hexBytecode string) common.Address {
-	tx := txplan.NewPlannedTx(eoa.Plan(), txplan.WithData(common.FromHex(hexBytecode)))
-	res, err := tx.Included.Eval(t.Ctx())
-	t.Require().NoError(err, "failed to deploy contract")
-	return res.ContractAddress
-}
-
-func encodeEmitLog(topicCount int, dataLen int) []byte {
-	topics := make([][32]byte, topicCount)
-	for i := range topics {
-		topics[i] = [32]byte{byte(i + 1)}
+	for i, entry := range payload.GasRefundEntries {
+		t.Require().Equal(expectedIndexes[i], entry.Index, "fixture entry indexes must match normal tx order")
+		t.Require().Equal(uint64(1), entry.GasRefund, "fixture refund must be exactly one gas")
+		target := block.Transactions[entry.Index]
+		refund, present := getOPGasRefund(t, sys.L2EL, target.Hash)
+		t.Require().True(present, "fixture target receipt %s must expose opGasRefund", target.Hash)
+		t.Require().Equal(uint64(1), refund, "fixture target receipt must expose one gas")
 	}
-	opaqueData := make([]byte, dataLen)
-	for i := range opaqueData {
-		opaqueData[i] = byte(i % 256)
+
+	for _, tx := range block.Transactions {
+		if uint64(tx.Type) != uint64(optypes.DepositTxType) && uint64(tx.Type) != uint64(optypes.PostExecTxType) {
+			continue
+		}
+		refund, present := getOPGasRefund(t, sys.L2EL, tx.Hash)
+		t.Require().False(present, "deposit and post-exec receipts must omit opGasRefund")
+		t.Require().Zero(refund, "non-target receipt refund must decode to zero")
 	}
-	data, err := funcEmitLog.EncodeArgs(topics, opaqueData)
-	if err != nil {
-		panic(fmt.Sprintf("failed to encode emitLog: %v", err))
+
+	// Structural replay is independent of the fixture policy. It re-executes without rebates and
+	// must reconcile the embedded one-gas claims with receipts and block gas accounting.
+	replay := sdmtest.ReplayBlockWithSDM(t, sys.L2EL, blockNum)
+	t.Require().Equal(block.Hash, replay.BlockHash, "replay block hash must match fixture block")
+	t.Require().True(replay.PostExecTxPresent, "structural replay must observe the trailing post-exec tx")
+	t.Require().NotNil(replay.EmbeddedPayload, "structural replay must report the embedded payload")
+	t.Require().Equal(payload, replay.EmbeddedPayload, "replay payload must match the canonical tx bytes")
+	t.Require().Empty(replay.Mismatches, "valid fixture payload must have no structural mismatches")
+	t.Require().Zero(replay.Summary.MismatchCount, "valid fixture replay mismatch count must be zero")
+	t.Require().Equal(uint64(block.GasUsed), replay.Summary.BlockGasUsed,
+		"replay canonical block gas must match the block header")
+	t.Require().Equal(uint64(len(expectedIndexes)), replay.Summary.PayloadRefundTotal,
+		"one-gas fixture payload total must equal the number of normal transactions")
+	t.Require().Equal(uint64(block.GasUsed)+uint64(len(expectedIndexes)), replay.Summary.BlockRawGasUsed,
+		"raw block gas must equal canonical gas plus fixture refunds")
+
+	rows := make(map[uint64]sdmpkg.ReplaySDMTx, len(replay.Txs))
+	for _, row := range replay.Txs {
+		_, duplicate := rows[row.TxIndex]
+		t.Require().False(duplicate, "replay must not return duplicate tx index %d", row.TxIndex)
+		rows[row.TxIndex] = row
 	}
-	return data
+	for i, tx := range block.Transactions {
+		if uint64(tx.Type) == uint64(optypes.PostExecTxType) {
+			continue
+		}
+		row, ok := rows[uint64(i)]
+		t.Require().True(ok, "replay must include non-post-exec tx index %d", i)
+		t.Require().Equal(tx.Hash, row.TxHash, "replay tx hash at index %d must match", i)
+		t.Require().Equal(getReceiptGasUsed(t, sys.L2EL, tx.Hash), row.CanonicalGasUsed,
+			"receipt gas and replay canonical gas at index %d must match", i)
+		if uint64(tx.Type) == uint64(optypes.DepositTxType) {
+			t.Require().Nil(row.OPGasRefundPayload, "deposit replay row must not have a refund claim")
+			t.Require().Equal(row.RawGasUsed, row.CanonicalGasUsed,
+				"deposit raw and canonical gas must match")
+			continue
+		}
+		t.Require().NotNil(row.OPGasRefundPayload, "normal tx replay row must have a refund claim")
+		t.Require().Equal(uint64(1), *row.OPGasRefundPayload, "fixture replay refund must be one gas")
+		t.Require().Equal(row.RawGasUsed, row.CanonicalGasUsed+1,
+			"normal tx raw gas must equal canonical gas plus one")
+	}
 }
 
-func encodeHitSameSlot(n uint64) []byte {
-	return encodeUintArg(funcHitSameSlot, "hitSameSlot", n)
-}
+func assertFixtureVerifierReceipts(t devtest.T, sys *sdmtest.RethSystem, block *sdmpkg.RPCBlock) {
+	producer, err := sdmpkg.ValidatePostExecConformance(t.Ctx(), sys.L2EL.Escape().L2EthClient().RPC(), uint64(block.Number))
+	t.Require().NoError(err, "producer conformance must pass before verifier comparison")
+	err = sdmpkg.ValidateVerifierAgreement(t.Ctx(), producer, sys.L2ELVerifier.Escape().L2EthClient().RPC())
+	t.Require().NoError(err, "shared check-lagoon producer/verifier agreement must pass")
 
-func encodeHitManySlots(n uint64) []byte {
-	return encodeUintArg(funcHitManySlots, "hitManySlots", n)
-}
-
-func encodeUintArg(fn *w3.Func, name string, n uint64) []byte {
-	data, err := fn.EncodeArgs(new(big.Int).SetUint64(n))
-	if err != nil {
-		panic(fmt.Sprintf("failed to encode %s(%d): %v", name, n, err))
+	verifierBlock := sdmtest.GetBlockWithTxs(t, sys.L2ELVerifier, uint64(block.Number))
+	t.Require().Equal(block.Hash, verifierBlock.Hash, "stock verifier fixture block hash must match")
+	t.Require().Len(verifierBlock.Transactions, len(block.Transactions),
+		"stock verifier fixture transaction count must match")
+	for i, tx := range block.Transactions {
+		t.Require().Equal(tx.Hash, verifierBlock.Transactions[i].Hash,
+			"stock verifier transaction hash at index %d must match", i)
+		producerRefund, producerPresent := getOPGasRefund(t, sys.L2EL, tx.Hash)
+		verifierRefund, verifierPresent := getOPGasRefund(t, sys.L2ELVerifier, tx.Hash)
+		t.Require().Equal(producerPresent, verifierPresent,
+			"stock verifier opGasRefund field presence for tx %s must match", tx.Hash)
+		t.Require().Equal(producerRefund, verifierRefund,
+			"stock verifier opGasRefund for tx %s must match", tx.Hash)
 	}
-	return data
+}
+
+// assertPostExecTxHashIsCanonical asserts op-reth serves and resolves the post-exec tx (and its
+// receipt) under the hash Go's PostExecTx.Hash() produces — keccak256(0x7D || Data). Hashing via
+// Hash() rather than a hand-rolled keccak checks the Go hasher and op-reth agree — the cross-client
+// guarantee op-service/sources relies on.
+func assertPostExecTxHashIsCanonical(t devtest.T, l2EL *dsl.L2ELNode, postExecTx *sdmpkg.RPCTransaction) {
+	wantHash := (&optypes.PostExecTx{Data: []byte(postExecTx.Input)}).Hash()
+
+	t.Require().Equal(wantHash, postExecTx.Hash,
+		"op-reth-served post-exec tx hash %s must equal PostExecTx.Hash() %s (keccak256(0x7D || Data), matching TxDeposit)",
+		postExecTx.Hash, wantHash)
+
+	rpcClient := l2EL.Escape().L2EthClient().RPC()
+
+	var txRaw json.RawMessage
+	err := rpcClient.CallContext(t.Ctx(), &txRaw, "eth_getTransactionByHash", wantHash)
+	t.Require().NoError(err, "eth_getTransactionByHash RPC failed for canonical hash %s", wantHash)
+	t.Require().False(isNullJSONResult(txRaw),
+		"op-reth must resolve the post-exec tx under its canonical hash %s", wantHash)
+
+	var receiptRaw json.RawMessage
+	err = rpcClient.CallContext(t.Ctx(), &receiptRaw, "eth_getTransactionReceipt", wantHash)
+	t.Require().NoError(err, "eth_getTransactionReceipt RPC failed for canonical hash %s", wantHash)
+	t.Require().False(isNullJSONResult(receiptRaw),
+		"op-reth must resolve the post-exec receipt under its canonical hash %s", wantHash)
+}
+
+// isNullJSONResult reports whether a raw JSON-RPC result is absent (null or empty) — i.e. not found.
+func isNullJSONResult(raw json.RawMessage) bool {
+	return len(raw) == 0 || strings.TrimSpace(string(raw)) == "null"
+}
+
+// assertPostExecDAFootprint verifies Jovian's blobGasUsed accounting for a block with a 0x7D:
+// every receipt reports its transaction's DA footprint, which is zero for a deposit and for the
+// post-exec transaction, and the receipts sum to the header's total.
+func assertPostExecDAFootprint(t devtest.T, l2EL *dsl.L2ELNode, block *sdmpkg.RPCBlock) {
+	rpcClient := l2EL.Escape().L2EthClient().RPC()
+
+	var header struct {
+		BlobGasUsed *hexutil.Uint64 `json:"blobGasUsed"`
+	}
+	err := rpcClient.CallContext(t.Ctx(), &header, "eth_getBlockByHash", block.Hash, false)
+	t.Require().NoError(err, "eth_getBlockByHash RPC failed for block %s", block.Hash)
+	t.Require().NotNil(header.BlobGasUsed,
+		"blobGasUsed must be set on block %s: SDM rides Lagoon, which is post-Jovian", block.Hash)
+	blockDAFootprint := uint64(*header.BlobGasUsed)
+
+	var (
+		totalDAFootprint uint64
+		postExecSeen     bool
+	)
+	for _, tx := range block.Transactions {
+		var receipt struct {
+			BlobGasUsed *hexutil.Uint64 `json:"blobGasUsed"`
+		}
+		err := rpcClient.CallContext(t.Ctx(), &receipt, "eth_getTransactionReceipt", tx.Hash)
+		t.Require().NoError(err, "eth_getTransactionReceipt RPC failed for tx %s", tx.Hash)
+		t.Require().NotNil(receipt.BlobGasUsed, "nil receipt blobGasUsed for tx %s", tx.Hash)
+
+		switch uint64(tx.Type) {
+		case uint64(optypes.DepositTxType):
+			t.Require().Zero(uint64(*receipt.BlobGasUsed),
+				"deposit tx %s must report a zero DA footprint on its receipt", tx.Hash)
+		case uint64(optypes.PostExecTxType):
+			postExecSeen = true
+			t.Require().Zero(uint64(*receipt.BlobGasUsed),
+				"post-exec tx %s must report a zero DA footprint on its receipt", tx.Hash)
+		}
+		totalDAFootprint += uint64(*receipt.BlobGasUsed)
+	}
+
+	t.Require().True(postExecSeen, "block %s must contain a post-exec tx", block.Hash)
+	t.Require().Equal(blockDAFootprint, totalDAFootprint,
+		"per-tx receipt DA footprints must sum to the header total on block %s", block.Hash)
+	// Ensure the sum is not vacuously zero.
+	t.Require().Positive(blockDAFootprint, "user txs must accrue a DA footprint for this to bite")
 }

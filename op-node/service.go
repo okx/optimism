@@ -9,12 +9,11 @@ import (
 	"os"
 	"strings"
 
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/ethereum/go-ethereum/params"
 
 	altda "github.com/ethereum-optimism/optimism/op-alt-da"
 	"github.com/ethereum-optimism/optimism/op-core/interop/depset"
-	"github.com/ethereum-optimism/optimism/op-core/superchain"
+	registry "github.com/ethereum-optimism/optimism/op-core/superchain"
 	"github.com/ethereum-optimism/optimism/op-node/chaincfg"
 	"github.com/ethereum-optimism/optimism/op-node/config"
 	"github.com/ethereum-optimism/optimism/op-node/flags"
@@ -24,11 +23,13 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/engine"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/finality"
 	"github.com/ethereum-optimism/optimism/op-node/rollup/sync"
+	"github.com/ethereum-optimism/optimism/op-node/superchain"
 	xlayerkms "github.com/ethereum-optimism/optimism/op-node/xlayer/kms"
 	"github.com/ethereum-optimism/optimism/op-service/cliiface"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	opflags "github.com/ethereum-optimism/optimism/op-service/flags"
 	"github.com/ethereum-optimism/optimism/op-service/jsonutil"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	opmetrics "github.com/ethereum-optimism/optimism/op-service/metrics"
 	"github.com/ethereum-optimism/optimism/op-service/oppprof"
 	"github.com/ethereum-optimism/optimism/op-service/rpc"
@@ -203,7 +204,6 @@ func NewDriverConfig(ctx cliiface.Context) *driver.Config {
 		SequencerConfDepth:       ctx.Uint64(flags.SequencerL1Confs.Name),
 		SequencerEnabled:         ctx.Bool(flags.SequencerEnabledFlag.Name),
 		SequencerStopped:         ctx.Bool(flags.SequencerStoppedFlag.Name),
-		SequencerMaxSafeLag:      ctx.Uint64(flags.SequencerMaxSafeLagFlag.Name),
 		RecoverMode:              ctx.Bool(flags.SequencerRecoverMode.Name),
 		SequencerSealingDuration: ctx.Duration(flags.SequencerSealingDurationFlag.Name),
 	}
@@ -298,8 +298,7 @@ func NewL1ChainConfig(chainId *big.Int, ctx cliiface.Context, log log.Logger) (*
 	if cf.ChainID.Cmp(chainId) != 0 {
 		return nil, fmt.Errorf("l1 chain config chain ID mismatch: %v != %v", cf.ChainID, chainId)
 	}
-	if !cf.IsOptimism() && cf.BlobScheduleConfig == nil {
-		// No error if the chain config is an OP-Stack chain and doesn't have a blob schedule config
+	if cf.BlobScheduleConfig == nil {
 		return nil, fmt.Errorf("L1 chain config does not have a blob schedule config")
 	}
 	return cf, nil
@@ -307,6 +306,24 @@ func NewL1ChainConfig(chainId *big.Int, ctx cliiface.Context, log log.Logger) (*
 
 func NewL1ChainConfigFromCLI(log log.Logger, ctx cliiface.Context) (*params.ChainConfig, error) {
 	l1ChainConfigPath := ctx.String(flags.L1ChainConfig.Name)
+
+	// An OP Stack chain is not supported as L1. Its chain config, or its genesis file's .config,
+	// has an optimism key.
+	type opChainSpec struct {
+		Optimism *struct{}    `json:"optimism"`
+		Config   *opChainSpec `json:"config"`
+	}
+	spec, err := jsonutil.LoadJSON[opChainSpec](l1ChainConfigPath)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read chain spec: %w", err)
+	}
+	if spec.Config != nil {
+		spec = spec.Config
+	}
+	if spec.Optimism != nil {
+		return nil, errors.New("the L1 chain config is that of an OP Stack chain, which is not supported as L1")
+	}
+
 	file, err := os.Open(l1ChainConfigPath)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read chain spec: %w", err)
@@ -317,13 +334,19 @@ func NewL1ChainConfigFromCLI(log log.Logger, ctx cliiface.Context) (*params.Chai
 	var chainConfig params.ChainConfig
 	dec := json.NewDecoder(file)
 	dec.DisallowUnknownFields()
-	if err := dec.Decode(&chainConfig); err == nil {
+	directErr := dec.Decode(&chainConfig)
+	if directErr == nil {
 		return &chainConfig, nil
 	}
 
 	// If that fails, try to load the config from the .config property.
 	// This should work if the provided file is a genesis file / chainspec
-	return jsonutil.LoadJSONFieldStrict[params.ChainConfig](l1ChainConfigPath, "config")
+	cfg, err := jsonutil.LoadJSONFieldStrict[params.ChainConfig](l1ChainConfigPath, "config")
+	if err != nil {
+		// Either decode can be the one that names the problem, e.g. an unknown key.
+		return nil, fmt.Errorf("failed to decode as a chain config (%w) and as a genesis file (%w)", directErr, err)
+	}
+	return cfg, nil
 }
 
 // NewDependencySetFromCLI returns the dep set from --interop.dependency-set if
@@ -334,9 +357,9 @@ func NewDependencySetFromCLI(cli cliiface.Context, chainID eth.ChainID) (depset.
 		loader := &depset.JSONDependencySetLoader{Path: cli.Path(flags.InteropDependencySet.Name)}
 		return loader.LoadDependencySet()
 	}
-	ds, err := depset.FromRegistry(chainID)
+	ds, err := superchain.LoadDependencySet(chainID)
 	if err != nil {
-		if errors.Is(err, superchain.ErrUnknownChain) {
+		if errors.Is(err, registry.ErrUnknownChain) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("load dependency set from superchain-registry: %w", err)

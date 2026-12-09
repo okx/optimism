@@ -93,7 +93,7 @@ where
 
         let mut sys_config = self
             .config_fetcher
-            .system_config_by_number(l2_parent.block_info.number, self.rollup_cfg.clone())
+            .system_config_by_l2_hash(l2_parent.block_info.hash, self.rollup_cfg.clone())
             .await
             .map_err(Into::into)?;
 
@@ -195,24 +195,28 @@ where
             upgrade_transactions.append(&mut Hardforks::KARST.txs().collect());
             upgrade_gas += Hardforks::KARST.upgrade_gas();
         }
-        if self.rollup_cfg.is_interop_active(next_l2_time) &&
-            !self.rollup_cfg.is_interop_active(l2_parent.block_info.timestamp)
+        if self.rollup_cfg.is_lagoon_active(next_l2_time) &&
+            !self.rollup_cfg.is_lagoon_active(l2_parent.block_info.timestamp)
         {
-            // The Interop NUT bundle executes on all chains. The setFeature and
-            // ETHLiquidity funding wrappers only execute for chains in a multi-chain
-            // dependency set, which signals the L2ContractsManager to activate
-            // Interop-specific contracts. Matches op-node's gate at
+            // The NUT bundle carries the fork's predeploy upgrades, so it executes on every
+            // chain activating Lagoon. The setFeature and ETHLiquidity funding wrappers are
+            // interop-specific: they additionally require the interop feature, and a
+            // multi-chain dependency set, which is what signals the L2ContractsManager to
+            // activate the Interop-gated contracts. Matches op-node's gate at
             // op-node/rollup/derive/attributes.go.
             // `dependency_set` is guaranteed Some(_) here because the constructor
             // panics when lagoon_time.is_some() && dependency_set.is_none().
             let dependency_set = self.dependency_set.as_ref().expect(
-                "dependency_set must be Some when interop is active — constructor invariant",
+                "dependency_set must be Some when Lagoon is active — constructor invariant",
             );
-            let activate_interop_contracts = dependency_set.dependencies.len() > 1;
+            let activate_interop_contracts = self.rollup_cfg.is_interop_active(next_l2_time) &&
+                dependency_set.dependencies.len() > 1;
             upgrade_transactions.append(
                 &mut Hardforks::LAGOON.txs_for_activation(activate_interop_contracts).collect(),
             );
-            upgrade_gas += Hardforks::LAGOON.upgrade_gas_for_activation(activate_interop_contracts);
+            // The gas reservation does not vary with the dependency set, only the tx set does.
+            // See Hardforks::LAGOON::upgrade_gas.
+            upgrade_gas += Hardforks::LAGOON.upgrade_gas();
         }
 
         // Build and encode the L1 info transaction for the current payload.
@@ -251,6 +255,7 @@ where
                 parent_beacon_block_root: parent_beacon_root,
                 withdrawals,
                 slot_number: None,
+                target_gas_limit: None,
             },
             transactions: Some(txs),
             no_tx_pool: Some(true),
@@ -315,7 +320,7 @@ mod tests {
     use alloy_consensus::Header;
     use alloy_primitives::{B256, Bytes, Log, LogData, U64, U256, address};
     use kona_genesis::{CONFIG_UPDATE_TOPIC, HardForkConfig, SystemConfig};
-    use kona_protocol::{BlockInfo, DepositError};
+    use kona_protocol::{BlockInfo, BlockInfoError, DepositError};
     use kona_registry::L1Config;
 
     fn generate_valid_log() -> Log {
@@ -325,7 +330,7 @@ mod tests {
         data[24..32].copy_from_slice(&offset);
         let len: [u8; 8] = U64::from(128).to_be_bytes();
         data[56..64].copy_from_slice(&len);
-        // Copy the u128 mint value
+        // Copy the mint into the low 16 bytes of its word
         let mint: [u8; 16] = 10_u128.to_be_bytes();
         data[80..96].copy_from_slice(&mint);
         // Copy the tx value
@@ -422,7 +427,7 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header::default();
         let hash = header.hash_slow();
@@ -448,7 +453,7 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header::default();
         let hash = header.hash_slow();
@@ -475,7 +480,7 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
         let header = Header { timestamp, ..Default::default() };
         let hash = header.hash_slow();
@@ -500,6 +505,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn test_prepare_payload_missing_l1_base_fee_is_critical() {
+        let block_time = 10;
+        let timestamp = 100;
+        let cfg = Arc::new(RollupConfig { block_time, ..Default::default() });
+        let l1_cfg = Arc::new(L1Config::sepolia().into());
+        let l2_number = 1;
+        let mut fetcher = TestSystemConfigL2Fetcher::default();
+        fetcher.insert(B256::ZERO, SystemConfig::default());
+        let mut provider = TestChainProvider::default();
+        let header = Header { timestamp, base_fee_per_gas: None, ..Default::default() };
+        let hash = header.hash_slow();
+        provider.insert_header(hash, header);
+        let mut builder = StatefulAttributesBuilder::new(cfg, l1_cfg, fetcher, provider, None);
+        let epoch = BlockNumHash { hash, number: l2_number };
+        let l2_parent = L2BlockInfo {
+            block_info: BlockInfo {
+                hash: B256::ZERO,
+                number: l2_number,
+                timestamp,
+                parent_hash: hash,
+            },
+            l1_origin: BlockNumHash { hash, number: l2_number },
+            seq_num: 0,
+        };
+        let err = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap_err();
+        let expected = PipelineError::AttributesBuilder(BuilderError::Custom(
+            BlockInfoError::MissingL1BaseFee.to_string(),
+        ))
+        .crit();
+        assert_eq!(err, expected);
+    }
+
+    #[tokio::test]
     async fn test_prepare_payload_without_forks() {
         let block_time = 10;
         let timestamp = 100;
@@ -507,9 +545,9 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let prev_randao = header.mix_hash;
         let hash = header.hash_slow();
         provider.insert_header(hash, header);
@@ -535,6 +573,7 @@ mod tests {
                 parent_beacon_block_root: None,
                 withdrawals: None,
                 slot_number: None,
+                target_gas_limit: None,
             },
             transactions: payload.transactions.clone(),
             no_tx_pool: Some(true),
@@ -560,9 +599,9 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let prev_randao = header.mix_hash;
         let hash = header.hash_slow();
         provider.insert_header(hash, header);
@@ -588,6 +627,7 @@ mod tests {
                 parent_beacon_block_root: None,
                 withdrawals: Some(Vec::default()),
                 slot_number: None,
+                target_gas_limit: None,
             },
             transactions: payload.transactions.clone(),
             no_tx_pool: Some(true),
@@ -613,9 +653,9 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let parent_beacon_block_root = Some(header.parent_beacon_block_root.unwrap_or_default());
         let prev_randao = header.mix_hash;
         let hash = header.hash_slow();
@@ -642,6 +682,7 @@ mod tests {
                 parent_beacon_block_root,
                 withdrawals: Some(vec![]),
                 slot_number: None,
+                target_gas_limit: None,
             },
             transactions: payload.transactions.clone(),
             no_tx_pool: Some(true),
@@ -667,9 +708,9 @@ mod tests {
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let prev_randao = header.mix_hash;
         let hash = header.hash_slow();
         provider.insert_header(hash, header);
@@ -695,6 +736,7 @@ mod tests {
                 parent_beacon_block_root: Some(B256::ZERO),
                 withdrawals: Some(vec![]),
                 slot_number: None,
+                target_gas_limit: None,
             },
             transactions: payload.transactions.clone(),
             no_tx_pool: Some(true),
@@ -730,7 +772,7 @@ mod tests {
         // L2 parent is at number 1, its l1_origin is at genesis (number 0, hash = parent_hash
         // of the epoch header). The epoch is at number 1 — different from l1_origin.number,
         // so the code enters the first-block-of-epoch branch that fetches receipts.
-        let epoch_header = Header { timestamp, ..Default::default() };
+        let epoch_header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let epoch_hash = epoch_header.hash_slow();
         let parent_origin_hash = epoch_header.parent_hash;
 
@@ -753,7 +795,7 @@ mod tests {
 
         let l2_number = 1u64;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
 
         let mut builder =
             StatefulAttributesBuilder::new(cfg.clone(), l1_cfg, fetcher, provider, None);
@@ -786,6 +828,26 @@ mod tests {
     // op-node/rollup/derive/attributes.go.
     // ---------------------------------------------------------------------------
 
+    /// Hardforks through Karst active at 50 and Lagoon at 102. Everything before Lagoon must
+    /// already be active at the parent block: a fork left unscheduled activates at the same block
+    /// as Lagoon and adds its own upgrade gas on top.
+    fn hardforks_lagoon_at_102() -> HardForkConfig {
+        HardForkConfig {
+            regolith_time: Some(50),
+            canyon_time: Some(50),
+            delta_time: Some(50),
+            ecotone_time: Some(50),
+            fjord_time: Some(50),
+            granite_time: Some(50),
+            holocene_time: Some(50),
+            isthmus_time: Some(50),
+            jovian_time: Some(50),
+            karst_time: Some(50),
+            lagoon_time: Some(102),
+            ..Default::default()
+        }
+    }
+
     fn build_interop_dep_set(chain_count: usize) -> Arc<DependencySet> {
         use alloc::collections::BTreeMap;
         use kona_interop::ChainDependency;
@@ -804,28 +866,15 @@ mod tests {
         let timestamp = 100;
         let cfg = Arc::new(RollupConfig {
             block_time,
-            hardforks: HardForkConfig {
-                regolith_time: Some(50),
-                canyon_time: Some(50),
-                delta_time: Some(50),
-                ecotone_time: Some(50),
-                fjord_time: Some(50),
-                granite_time: Some(50),
-                holocene_time: Some(50),
-                isthmus_time: Some(50),
-                jovian_time: Some(50),
-                karst_time: Some(50),
-                lagoon_time: Some(102),
-                ..Default::default()
-            },
+            hardforks: hardforks_lagoon_at_102(),
             ..Default::default()
         });
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let hash = header.hash_slow();
         provider.insert_header(hash, header);
         let dep_set = build_interop_dep_set(1);
@@ -843,9 +892,9 @@ mod tests {
             seq_num: 0,
         };
         let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        // 1 L1InfoTx + 28 bundle txs. Single-chain superchains skip only the
+        // 1 L1InfoTx + 29 bundle txs. Single-chain superchains skip only the
         // setFeature and ETHLiquidity funding wrappers.
-        assert_eq!(payload.transactions.unwrap().len(), 1 + 28);
+        assert_eq!(payload.transactions.unwrap().len(), 1 + 29);
     }
 
     /// Interop-activated, multi-chain `dep-set` → full bundle wrapped with setFeature + funding.
@@ -855,28 +904,15 @@ mod tests {
         let timestamp = 100;
         let cfg = Arc::new(RollupConfig {
             block_time,
-            hardforks: HardForkConfig {
-                regolith_time: Some(50),
-                canyon_time: Some(50),
-                delta_time: Some(50),
-                ecotone_time: Some(50),
-                fjord_time: Some(50),
-                granite_time: Some(50),
-                holocene_time: Some(50),
-                isthmus_time: Some(50),
-                jovian_time: Some(50),
-                karst_time: Some(50),
-                lagoon_time: Some(102),
-                ..Default::default()
-            },
+            hardforks: hardforks_lagoon_at_102(),
             ..Default::default()
         });
         let l1_cfg = Arc::new(L1Config::sepolia().into());
         let l2_number = 1;
         let mut fetcher = TestSystemConfigL2Fetcher::default();
-        fetcher.insert(l2_number, SystemConfig::default());
+        fetcher.insert(B256::ZERO, SystemConfig::default());
         let mut provider = TestChainProvider::default();
-        let header = Header { timestamp, ..Default::default() };
+        let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
         let hash = header.hash_slow();
         provider.insert_header(hash, header);
         let dep_set = build_interop_dep_set(2);
@@ -894,8 +930,56 @@ mod tests {
             seq_num: 0,
         };
         let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
-        // 1 L1InfoTx + 30 interop txs (1 setFeature + 28 bundle + 1 ETHLiquidity funding).
-        assert_eq!(payload.transactions.unwrap().len(), 1 + 30);
+        // 1 L1InfoTx + 31 interop txs (1 setFeature + 29 bundle + 1 ETHLiquidity funding).
+        assert_eq!(payload.transactions.unwrap().len(), 1 + 31);
+    }
+
+    /// The Lagoon activation block reserves the same upgrade gas for every dependency-set size.
+    ///
+    /// The system-config reconstruction subtracts [`Hardforks::LAGOON::upgrade_gas`] again at the
+    /// next block, and it cannot see the dependency set — so an amount that varied with the
+    /// dependency set would leave the reconstructed gas limit wrong for one of the two cases.
+    #[tokio::test]
+    async fn test_interop_activation_gas_is_independent_of_dependency_set() {
+        for chain_count in [1, 2] {
+            let block_time = 2;
+            let timestamp = 100;
+            let cfg = Arc::new(RollupConfig {
+                block_time,
+                hardforks: hardforks_lagoon_at_102(),
+                ..Default::default()
+            });
+            let l1_cfg = Arc::new(L1Config::sepolia().into());
+            let l2_number = 1;
+            let sys_config = SystemConfig::default();
+            let mut fetcher = TestSystemConfigL2Fetcher::default();
+            fetcher.insert(B256::ZERO, sys_config);
+            let mut provider = TestChainProvider::default();
+            let header = Header { timestamp, base_fee_per_gas: Some(7), ..Default::default() };
+            let hash = header.hash_slow();
+            provider.insert_header(hash, header);
+            let dep_set = build_interop_dep_set(chain_count);
+            let mut builder =
+                StatefulAttributesBuilder::new(cfg, l1_cfg, fetcher, provider, Some(dep_set));
+            let epoch = BlockNumHash { hash, number: l2_number };
+            let l2_parent = L2BlockInfo {
+                block_info: BlockInfo {
+                    hash: B256::ZERO,
+                    number: l2_number,
+                    timestamp,
+                    parent_hash: hash,
+                },
+                l1_origin: BlockNumHash { hash, number: l2_number },
+                seq_num: 0,
+            };
+            let payload = builder.prepare_payload_attributes(l2_parent, epoch).await.unwrap();
+            assert_eq!(
+                payload.gas_limit,
+                Some(sys_config.gas_limit + Hardforks::LAGOON.upgrade_gas()),
+                "dependency set of {chain_count} chain(s): activation-block gas limit must add the \
+                 canonical Lagoon upgrade gas"
+            );
+        }
     }
 
     /// Constructor panics fast when interop is scheduled but no dependency set was provided.

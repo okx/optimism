@@ -15,10 +15,10 @@ import (
 	"time"
 
 	"github.com/ethereum-optimism/optimism/op-service/bigs"
+	"github.com/ethereum-optimism/optimism/op-service/log"
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/common/hexutil"
 	"github.com/ethereum/go-ethereum/core/types"
-	"github.com/ethereum/go-ethereum/log"
 	"github.com/google/uuid"
 )
 
@@ -456,9 +456,7 @@ func (c *XLayerRemoteClient) SignTransaction(ctx context.Context, chainId *big.I
 
 	// 6. Re-attach blob sidecar if present
 	if sidecar != nil {
-		if err := signedTx.SetBlobTxSidecar(sidecar); err != nil {
-			return nil, fmt.Errorf("failed to attach sidecar to signed blob tx: %w", err)
-		}
+		signedTx = signedTx.WithBlobTxSidecar(sidecar)
 	}
 
 	return signedTx, nil
@@ -596,9 +594,7 @@ func (c *XLayerRemoteClient) postSignRequestAndWaitResult(ctx context.Context, r
 	if originalTx.Type() == types.BlobTxType && signedTx.BlobTxSidecar() == nil {
 		c.logger.Info("Attaching sidecar to signed blob transaction")
 		if originalTx.BlobTxSidecar() != nil {
-			if err := signedTx.SetBlobTxSidecar(originalTx.BlobTxSidecar()); err != nil {
-				return nil, fmt.Errorf("failed to attach sidecar: %w", err)
-			}
+			return signedTx.WithBlobTxSidecar(originalTx.BlobTxSidecar()), nil
 		}
 	}
 

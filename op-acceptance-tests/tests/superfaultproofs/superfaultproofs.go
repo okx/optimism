@@ -202,11 +202,17 @@ func nextTimestampAfterSafeHeads(t devtest.T, chains []*chain) uint64 {
 	}
 	t.Require().NotZero(ts, "end timestamp must be non-zero")
 
-	// Advance ts until every chain produces a new block at ts compared to ts-1.
-	// With varied block times (e.g. 1s and 2s), the initial ts may land on a
-	// no-op boundary for the slower chain. The L1-head-constrained subtests
-	// assume every chain has a real transition to validate, so we need all
-	// chains to have TargetBlockNumber(ts) > TargetBlockNumber(ts-1).
+	return advanceToCommonBlockBoundary(t, chains, ts)
+}
+
+// advanceToCommonBlockBoundary returns the first timestamp at or after ts at which every chain
+// produces a new block relative to the preceding second, i.e. TargetBlockNumber(ts) >
+// TargetBlockNumber(ts-1) for all of them.
+//
+// With varied block times (e.g. 1s and 2s) an arbitrary timestamp can be a no-op boundary for the
+// slower chain, and the L1-head-constrained subtests assume every chain has a real transition to
+// validate.
+func advanceToCommonBlockBoundary(t devtest.T, chains []*chain, ts uint64) uint64 {
 	for {
 		allNew := true
 		for _, c := range chains {
@@ -220,11 +226,10 @@ func nextTimestampAfterSafeHeads(t devtest.T, chains []*chain) uint64 {
 			}
 		}
 		if allNew {
-			break
+			return ts
 		}
 		ts++
 	}
-	return ts
 }
 
 // superRootAtTimestamp constructs a SuperV1 from each chain's output at the given timestamp.
@@ -852,8 +857,8 @@ func RunUnsafeProposalTest(t devtest.T, sys *presets.SimpleInterop) {
 }
 
 // RunSuperFaultProofTest encapsulates the basic super fault proof test flow.
-func RunSuperFaultProofTest(t devtest.T, sys *presets.SimpleInterop) {
-	runFaultProofTest(t, sys)
+func RunSuperFaultProofTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
+	runFaultProofTest(t, sys, runners...)
 }
 
 // RunVariedBlockTimesTest verifies that the super fault proof system works
@@ -862,7 +867,7 @@ func RunSuperFaultProofTest(t devtest.T, sys *presets.SimpleInterop) {
 //
 // The system must be configured with varied block times before calling this
 // function (e.g. via presets.WithL2BlockTimes).
-func RunVariedBlockTimesTest(t devtest.T, sys *presets.SimpleInterop) {
+func RunVariedBlockTimesTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	chains := orderedChains(sys)
 	t.Require().Len(chains, 2, "expected exactly 2 interop chains")
 
@@ -870,14 +875,14 @@ func RunVariedBlockTimesTest(t devtest.T, sys *presets.SimpleInterop) {
 	t.Require().NotEqual(chains[0].Cfg.BlockTime, chains[1].Cfg.BlockTime,
 		"this test requires chains with different block times")
 
-	runFaultProofTest(t, sys)
+	runFaultProofTest(t, sys, runners...)
 }
 
 // runFaultProofTest is the shared body for RunSuperFaultProofTest and
 // RunVariedBlockTimesTest. It takes exclusive control of L2 block production
 // via TestSequencer and per-chain Batcher.Start/Stop, then exercises the
 // proof game over a deterministically-built chain state.
-func runFaultProofTest(t devtest.T, sys *presets.SimpleInterop) {
+func runFaultProofTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 
 	chains := orderedChains(sys)
@@ -924,6 +929,14 @@ func runFaultProofTest(t devtest.T, sys *presets.SimpleInterop) {
 	// block data and both halves return the same valid TransitionState.
 	boundaryTimestamp := endTimestamp + 1
 	extendChainsExpectingBoundaryBlock(t, sys, chains, boundaryTimestamp)
+	zkEndTimestamp := endTimestamp
+	if chains[0].Cfg.BlockTime != chains[1].Cfg.BlockTime && hasSP1Runner(runners) {
+		// The FPVM boundary cases deliberately retain l1HeadCurrent, which predates
+		// the faster chain's boundary batch. The ZK checkpoint instead uses the
+		// fully supported boundary so it exercises the scheduled no-op transition.
+		sys.SuperRoots.AwaitValidatedTimestamp(boundaryTimestamp)
+		zkEndTimestamp = boundaryTimestamp
+	}
 
 	// Build expected transition states.
 	start := superRootAtTimestamp(t, chains, startTimestamp)
@@ -948,19 +961,11 @@ func runFaultProofTest(t devtest.T, sys *presets.SimpleInterop) {
 		chains, end, endNext, endTimestamp, l1HeadCurrent,
 		firstOptimisticNext, secondOptimisticNext)...)
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, zkEndTimestamp, false, runners),
+	}, runners...)
 }
 
 // RunPreForkActivationTest verifies that super-root transitions produce
@@ -1061,7 +1066,7 @@ func RunPreForkActivationTest(t devtest.T, sys *presets.SimpleInterop) {
 	}
 }
 
-func RunConsolidateValidCrossChainMessageTest(t devtest.T, sys *presets.SimpleInterop) {
+func RunConsolidateValidCrossChainMessageTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 	rng := rand.New(rand.NewSource(1234))
 
@@ -1112,22 +1117,17 @@ func RunConsolidateValidCrossChainMessageTest(t devtest.T, sys *presets.SimpleIn
 		},
 	}
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, false, runners),
+	}, runners...)
 }
 
-func RunInvalidBlockTest(t devtest.T, sys *presets.SimpleInterop) {
+// RunConsolidateBelowHeadMessageTest proves a timestamp whose executing message on chain B
+// references a block of chain A below A's block at that timestamp. The SP1 consolidation checks
+// such a message against a log commitment of the initiating block.
+func RunConsolidateBelowHeadMessageTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 	rng := rand.New(rand.NewSource(1234))
 
@@ -1138,11 +1138,66 @@ func RunInvalidBlockTest(t devtest.T, sys *presets.SimpleInterop) {
 	aliceB := aliceA.AsEL(sys.L2ELB)
 	sys.FunderB.Fund(aliceB, eth.OneEther)
 
-	l1BlockBeforeBatches := sys.L1EL.BlockRefByLabel(eth.Unsafe)
+	eventLogger := aliceA.DeployEventLogger()
+	initMsg := aliceA.SendRandomInitMessage(rng, eventLogger, 2, 10)
+	initBlock := bigs.Uint64Strict(initMsg.BlockNumber())
+	// The margin keeps the initiating block below A's block at B's exec timestamp if B lags.
+	sys.L2ELA.WaitForBlockNumber(initBlock + 3)
+	execMsg := aliceB.SendExecMessage(initMsg)
+
+	endTimestamp := sys.L2ChainB.TimestampForBlockNum(bigs.Uint64Strict(execMsg.BlockNumber()))
+	startTimestamp := endTimestamp - 1
+	headA, err := sys.L2ChainA.Escape().RollupConfig().TargetBlockNumber(endTimestamp)
+	t.Require().NoError(err, "chain A block at the executing timestamp")
+	t.Require().Less(initBlock, headA, "the initiating block must be below chain A's block at the executing timestamp")
+
+	sys.SuperRoots.AwaitValidatedTimestamp(endTimestamp)
+	l1HeadCurrent := latestRequiredL1(sys.SuperRoots.SuperRootAtTimestamp(endTimestamp))
+
+	start := superRootAtTimestamp(t, chains, startTimestamp)
+	end := superRootAtTimestamp(t, chains, endTimestamp)
+
+	firstOptimistic := optimisticBlockAtTimestamp(t, sys.SuperRoots.QueryAPI(), chains[0].ID, endTimestamp)
+	secondOptimistic := optimisticBlockAtTimestamp(t, sys.SuperRoots.QueryAPI(), chains[1].ID, endTimestamp)
+	tests := []*transitionTest{
+		{
+			Name:               "ConsolidateBelowHead-Valid",
+			AgreedClaim:        marshalTransition(start, consolidateStep, firstOptimistic, secondOptimistic),
+			DisputedClaim:      end.Marshal(),
+			DisputedTraceIndex: consolidateStep,
+			ExpectValid:        true,
+			L1Head:             l1HeadCurrent,
+			ClaimTimestamp:     endTimestamp,
+		},
+	}
+
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, false, runners),
+	}, runners...)
+}
+
+func RunInvalidBlockTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
+	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
+	rng := rand.New(rand.NewSource(1234))
+
+	chains := orderedChains(sys)
+	t.Require().Len(chains, 2, "expected exactly 2 interop chains")
+
+	aliceA := sys.FunderA.NewFundedEOA(eth.OneEther)
+	aliceB := aliceA.AsEL(sys.L2ELB)
+	sys.FunderB.Fund(aliceB, eth.OneEther)
 
 	eventLogger := aliceA.DeployEventLogger()
 	initMsg := aliceA.SendRandomInitMessage(rng, eventLogger, 2, 10)
+	// Pause interop below the executing block so the receipt read precedes its replacement.
+	sys.Supernode().EnsureInteropPaused(10, sys.L2CLA, sys.L2CLB)
+	// Capture the L1 head after the pause, so the start blocks' L1 origins are at or below it,
+	// and before sending, so the batches for the blocks at endTimestamp land after it.
+	l1BlockBeforeBatches := sys.L1EL.BlockRefByLabel(eth.Unsafe)
 	execMsg := aliceB.SendInvalidExecMessage(initMsg)
+	sys.Supernode().ResumeInterop()
 
 	endTimestamp := sys.L2ChainB.TimestampForBlockNum(bigs.Uint64Strict(execMsg.BlockNumber()))
 	startTimestamp := endTimestamp - 1
@@ -1275,19 +1330,11 @@ func RunInvalidBlockTest(t devtest.T, sys *presets.SimpleInterop) {
 		},
 	}
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, true, runners),
+	}, runners...)
 }
 
 // RunMessageExpiryTest verifies that when a cross-chain message expires (the
@@ -1298,7 +1345,7 @@ func RunInvalidBlockTest(t devtest.T, sys *presets.SimpleInterop) {
 //
 // msgExpiryWindow is the configured message expiry window in seconds; it must
 // match the value passed to WithMessageExpiryWindow when creating the system.
-func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWindow uint64) {
+func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWindow uint64, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 	rng := rand.New(rand.NewSource(1234))
 
@@ -1340,7 +1387,7 @@ func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWind
 	sys.L2BatcherB.Stop()
 
 	// Build the exec tx without submitting to the mempool.
-	// InteropMempoolFiltering would reject the expired message, so we
+	// The mempool's interop filter would reject the expired message, so we
 	// bypass the mempool by injecting the raw tx via the test sequencer.
 	// This models a malicious sequencer force-including an invalid tx.
 	rawExecTx, execTxHash := aliceB.PrepareExecTx(initMsg)
@@ -1360,7 +1407,7 @@ func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWind
 	execBlockNum := newHeadB.Number
 
 	// Verify the expired exec tx is actually in the injected block before consolidation.
-	sys.L2ELB.AssertTxInBlock(execBlockNum, execTxHash)
+	sys.L2ELB.AssertUserTxInBlock(execBlockNum, execTxHash)
 
 	// Restart batcher B so batch data gets submitted to L1.
 	sys.L2BatcherB.Start()
@@ -1376,7 +1423,7 @@ func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWind
 	sys.L2CLB.Reached(safety.CrossSafe, execBlockNum, 30)
 
 	// Verify the expired exec tx was reorged out during consolidation.
-	sys.L2ELB.AssertTxNotInBlock(execBlockNum, execTxHash)
+	sys.L2ELB.AssertUserTxNotInBlock(execBlockNum, execTxHash)
 
 	l1HeadCurrent := latestRequiredL1(sys.SuperRoots.SuperRootAtTimestamp(endTimestamp))
 
@@ -1415,24 +1462,16 @@ func RunMessageExpiryTest(t devtest.T, sys *presets.SimpleInterop, msgExpiryWind
 		},
 	}
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, true, runners),
+	}, runners...)
 }
 
 // RunDepositMessageTest verifies that the fault proof system correctly handles
 // consolidation when a cross-chain message is initiated via an L1 deposit transaction.
-func RunDepositMessageTest(t devtest.T, sys *presets.SimpleInterop) {
+func RunDepositMessageTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 	rng := rand.New(rand.NewSource(5678))
 
@@ -1486,26 +1525,18 @@ func RunDepositMessageTest(t devtest.T, sys *presets.SimpleInterop) {
 		},
 	}
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, false, runners),
+	}, runners...)
 }
 
 // RunDepositMessageInvalidExecutionTest verifies that the fault proof system correctly
 // detects an invalid executing message when the initiating message was sent via an L1
 // deposit transaction. The executing message uses an invalid identifier, so consolidation
 // must replace the optimistic block with the cross-safe result.
-func RunDepositMessageInvalidExecutionTest(t devtest.T, sys *presets.SimpleInterop) {
+func RunDepositMessageInvalidExecutionTest(t devtest.T, sys *presets.SimpleInterop, runners ...ProofRunner) {
 	t.Require().NotNil(sys.SuperRoots, "supernode is required for this test")
 	rng := rand.New(rand.NewSource(9012))
 
@@ -1521,7 +1552,10 @@ func RunDepositMessageInvalidExecutionTest(t devtest.T, sys *presets.SimpleInter
 	eventLogger := aliceA.DeployEventLogger()
 	depositEOA := aliceA.ViaDepositTx(aliceL1, sys.L2ELA, sys.L2ChainA)
 	initMsg := depositEOA.SendRandomInitMessage(rng, eventLogger)
+	// Pause interop below the executing block so the receipt read precedes its replacement.
+	sys.Supernode().EnsureInteropPaused(10, sys.L2CLA, sys.L2CLB)
 	execMsg := aliceB.SendInvalidExecMessage(initMsg)
+	sys.Supernode().ResumeInterop()
 
 	endTimestamp := sys.L2ChainB.TimestampForBlockNum(bigs.Uint64Strict(execMsg.BlockNumber()))
 	startTimestamp := endTimestamp - 1
@@ -1575,17 +1609,9 @@ func RunDepositMessageInvalidExecutionTest(t devtest.T, sys *presets.SimpleInter
 		},
 	}
 
-	challengerCfg := sys.L2ChainA.Escape().L2Challengers()[0].Config()
-	gameDepth := sys.DisputeGameFactory().GameImpl(gameTypes.SuperCannonKonaGameType).SplitDepth()
-	for _, test := range tests {
-		t.Run(test.Name+"-fpp", func(t devtest.T) {
-			runKonaInteropProgram(t, challengerCfg.CannonKona, test.L1Head.Hash,
-				test.AgreedClaim, crypto.Keccak256Hash(test.DisputedClaim),
-				test.ClaimTimestamp, test.ExpectValid)
-		})
-
-		t.Run(test.Name+"-challenger", func(t devtest.T) {
-			runChallengerProviderTest(t, sys.SuperRoots.QueryAPI(), gameDepth, startTimestamp, test.ClaimTimestamp, test)
-		})
-	}
+	runScenarioProofs(t, &sys.SingleChainInterop, chains, &scenarioProofData{
+		fpvmTransitions:    tests,
+		fpvmStartTimestamp: startTimestamp,
+		zkCheckpoint:       newZKCheckpointForRunners(t, &sys.SingleChainInterop, endTimestamp, true, runners),
+	}, runners...)
 }
