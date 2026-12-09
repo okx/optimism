@@ -14,6 +14,8 @@ use revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, Precompi
 
 pub(crate) const ECRECOVER_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000001");
+const ML_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000100");
+const SLH_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000101");
 
 /// `XLayer` precompile set built on top of the OP precompile baseline.
 #[derive(Debug)]
@@ -26,9 +28,21 @@ impl XLayerPrecompiles {
     pub fn new(spec_id: OpSpecId) -> Self {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
-        inner.map_precompile(&ECRECOVER_ADDRESS, |_| {
-            DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
-        });
+        if should_xlayer_precompile(&ECRECOVER_ADDRESS) {
+            inner.map_precompile(&ECRECOVER_ADDRESS, |_| {
+                DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
+            });
+        }
+        if should_xlayer_precompile(&ML_DSA_PRECOMPILE_ADDRESS) {
+            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
+                Some(DynPrecompile::new(PrecompileId::custom("xlayer-ml-dsa"), ml_dsa_precompile))
+            });
+        }
+        if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
+            inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
+                Some(DynPrecompile::new(PrecompileId::custom("xlayer-slh-dsa"), slh_dsa_precompile))
+            });
+        }
         Self { inner }
     }
 
@@ -95,6 +109,21 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>) -> PrecompileResult {
     Ok(output)
 }
 
+const fn should_xlayer_precompile(_address: &Address) -> bool {
+    // TODO: replace with the XLayer precompile configuration contract check.
+    true
+}
+
+fn ml_dsa_precompile(_input: PrecompileInput<'_>) -> PrecompileResult {
+    // TODO: implement the ML-DSA precompile.
+    Err(PrecompileError::Fatal("ML-DSA precompile not implemented".into()))
+}
+
+fn slh_dsa_precompile(_input: PrecompileInput<'_>) -> PrecompileResult {
+    // TODO: implement the SLH-DSA precompile.
+    Err(PrecompileError::Fatal("SLH-DSA precompile not implemented".into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -158,6 +187,13 @@ mod tests {
 
         let precompiles = precompiles.into_inner();
         assert!(precompiles.addresses().any(|address| *address == future_precompile));
+    }
+
+    #[test]
+    fn xlayer_registers_pq_precompiles() {
+        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN).into_inner();
+        assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
+        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
     }
 
     #[test]
