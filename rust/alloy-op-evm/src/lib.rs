@@ -34,8 +34,8 @@ use op_revm::{
     transaction::OpTxTr,
     xlayer_config::{
         FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_ADDRESS_FORCE_TX_BLACKLIST_SLOT,
-        FEATURE_FORCE_TX_BLACKLIST, PRECOMPILE_ECRECOVER_POLICY, read_config_snapshot,
-        read_feature_address,
+        FEATURE_FORCE_TX_BLACKLIST, FEATURE_GASLESS, PRECOMPILE_ECRECOVER_POLICY,
+        read_config_snapshot, read_feature_address,
     },
     xlayer_eoa_policy::xlayer_eoa_policy_contract,
 };
@@ -450,6 +450,23 @@ where
         }
 
         let op_tx = OpTx(tx.into());
+        if op_tx.is_gasless {
+            let config = self.ctx().chain.xlayer_config.clone();
+            if let Some(config) = config.as_ref() {
+                if config.config_enabled() {
+                    let address = read_feature_address(
+                        &mut self.ctx_mut().journaled_state.database,
+                        op_revm::xlayer_config::FEATURE_ADDRESS_GASLESS_SLOT,
+                    )
+                    .map_err(EVMError::Database)?;
+                    if !config.feature_enabled(FEATURE_GASLESS) || address.is_zero() {
+                        return Err(EVMError::Transaction(OpTxError(OpTransactionError::Base(
+                            InvalidTransaction::Str("gasless not enabled".into()),
+                        ))));
+                    }
+                }
+            }
+        }
 
         // A gasless transaction must bypass ONLY the EIP-1559 base-fee validation
         // (`max_fee_per_gas >= block.basefee`). We do this by temporarily enabling the revm

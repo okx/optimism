@@ -22,7 +22,12 @@ use crate::{OpEthApi, OpEthApiError};
 use alloy_consensus::transaction::Transaction as ConsensusTransaction;
 use alloy_eips::{eip2718::Typed2718, eip2930::AccessList, eip7702::SignedAuthorization};
 use alloy_primitives::{B256, Bytes, ChainId, TxKind, U256};
-use op_revm::transaction::OpTxTr;
+use op_revm::{
+    transaction::OpTxTr,
+    xlayer_config::{
+        FEATURE_ADDRESS_GASLESS_SLOT, FEATURE_GASLESS, read_config_snapshot, read_feature_address,
+    },
+};
 use reth_chainspec::{ChainSpecProvider, EthChainSpec};
 use reth_evm::{ConfigureEvm, Database, EvmEnvFor, TxEnvFor};
 use reth_optimism_evm::{GaslessContract, OpTxEnv, xlayer_gasless_contract};
@@ -142,6 +147,32 @@ where
         xlayer_gasless_contract(self.provider().chain_spec().chain().id()).map(GaslessContract::new)
     }
 
+    /// Resolves the gasless contract for the current database state. A deployed XLayer config
+    /// state takes precedence; zero/legacy state falls back to the chain-id mapping.
+    fn gasless_contract_from_db<DB>(
+        &self,
+        db: &mut DB,
+    ) -> Result<Option<GaslessContract>, OpEthApiError>
+    where
+        DB: Database,
+    {
+        let snapshot = read_config_snapshot(db).map_err(|_| {
+            OpEthApiError::Eth(EthApiError::EvmCustom("XLayer config state read failed".into()))
+        })?;
+        if !snapshot.config_enabled() {
+            return Ok(self.gasless_contract());
+        }
+        if !snapshot.feature_enabled(FEATURE_GASLESS) {
+            return Ok(None);
+        }
+        let address = read_feature_address(db, FEATURE_ADDRESS_GASLESS_SLOT).map_err(|_| {
+            OpEthApiError::Eth(EthApiError::EvmCustom(
+                "XLayer gasless feature address read failed".into(),
+            ))
+        })?;
+        Ok((!address.is_zero()).then(|| GaslessContract::new(address)))
+    }
+
     /// Runs the same gasless detection block execution uses, over `db`, without committing.
     ///
     /// Returns `Ok(false)` immediately for create txs, deposits, non-zero-priced txs, or chains
@@ -150,7 +181,7 @@ where
     /// real (and possibly inspected) execution.
     pub(crate) fn detect_gasless<DB>(
         &self,
-        db: DB,
+        mut db: DB,
         evm_env: EvmEnvFor<N::Evm>,
         tx_env: &TxEnvFor<N::Evm>,
     ) -> Result<bool, OpEthApiError>
@@ -162,7 +193,7 @@ where
         if tx_env.is_deposit() || RevmTransaction::max_fee_per_gas(tx_env) != 0 {
             return Ok(false);
         }
-        let Some(contract) = self.gasless_contract() else {
+        let Some(contract) = self.gasless_contract_from_db(&mut db)? else {
             return Ok(false);
         };
 

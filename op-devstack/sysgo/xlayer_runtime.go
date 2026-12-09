@@ -121,13 +121,23 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 	require.NoError(err, "read XLayer SystemConfig owner nonce")
 	require.Equal(uint64(0), nonce, "XLayerSystemConfig must be deployed from the owner's first nonce")
 
-	contracts, err := contractPaths()
-	require.NoError(err, "find XLayer contract artifacts")
-	artifact, err := foundry.ReadArtifact(filepath.Join(
-		contracts.FoundryArtifacts,
-		"XLayerSystemConfig.sol",
-		"XLayerSystemConfig.json",
-	))
+	artifactPath := ""
+	if world.ContractArtifactsPath != "" {
+		artifactPath = filepath.Join(
+			world.ContractArtifactsPath,
+			"XLayerSystemConfig.sol",
+			"XLayerSystemConfig.json",
+		)
+	} else {
+		contracts, err := contractPaths()
+		require.NoError(err, "find XLayer contract artifacts")
+		artifactPath = filepath.Join(
+			contracts.FoundryArtifacts,
+			"XLayerSystemConfig.sol",
+			"XLayerSystemConfig.json",
+		)
+	}
+	artifact, err := foundry.ReadArtifact(artifactPath)
 	require.NoError(err, "read XLayerSystemConfig artifact")
 	deployOpts, err := bind.NewKeyedTransactorWithChainID(ownerKey, world.L1Network.ChainID().ToBig())
 	require.NoError(err, "create XLayerSystemConfig deploy signer")
@@ -255,7 +265,11 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	injectXLayerConfigState(t, l2Net, cfg.LocalContractArtifactsPath, configStateAuthorizedL1)
 	repinXLayerGenesisL2Hash(l2Net) // exactly once, after all predeploys
 
-	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
+	return singleChainRuntimeWorld{
+		L1Network:             l1Net,
+		L2Network:             l2Net,
+		ContractArtifactsPath: cfg.LocalContractArtifactsPath,
+	}
 }
 
 // repinXLayerGenesisL2Hash finalizes the XLayer L2 genesis after all predeploys are written.
