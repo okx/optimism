@@ -11,10 +11,10 @@
 Consumers:
 
 - `op-revm` (`src/precompiles/mldsa65.rs`, feature `xlayer-mldsa65`) checks every vector against
-  the verifier with the vector's context, and every vector through the `0x13` precompile ABI, whose
+  the verifier with the vector's context, and every vector through the ML-DSA precompile ABI, whose
   context is fixed to empty (so the two valid non-empty-context vectors must return `0` there).
 - `rust/kona/tests/proofs/sp1_mldsa65_test.go` replays the empty-context vectors (203 vectors, 196
-  distinct inputs) as `0x13` calls in an L2 range and requires the native and SP1 range replays to
+  distinct inputs) as ML-DSA precompile calls in an L2 range and requires the native and SP1 range replays to
   reproduce the reference output root.
 
 To refresh, replace the file, update the commit and hash above, and update the vector counts asserted

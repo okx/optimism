@@ -42,6 +42,8 @@ test-case.workspace = true
 
 [features]
 default = ["std"]
+# X Layer prototype: real ML-DSA-65 verification at the XLayer ML-DSA address (Karst and later).
+xlayer-mldsa65 = ["op-revm/xlayer-mldsa65"]
 std = [
 	"alloy-primitives/std",
 	"revm/std",

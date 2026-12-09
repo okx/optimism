@@ -14,7 +14,7 @@ use revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, Precompi
 
 pub(crate) const ECRECOVER_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000001");
-const ML_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000100");
+const ML_DSA_PRECOMPILE_ADDRESS: Address = op_revm::precompiles::XLAYER_MLDSA65_ADDRESS;
 const SLH_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000101");
 
 /// `XLayer` precompile set built on top of the OP precompile baseline.
@@ -34,8 +34,17 @@ impl XLayerPrecompiles {
             });
         }
         if should_xlayer_precompile(&ML_DSA_PRECOMPILE_ADDRESS) {
-            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(DynPrecompile::new(PrecompileId::custom("xlayer-ml-dsa"), ml_dsa_precompile))
+            // Keep the op-revm ML-DSA-65 precompile when `OpPrecompiles` already registers it
+            // (`xlayer-mldsa65` feature, Karst and later): the SP1 guest and kona-client build
+            // their precompile sets from `OpPrecompiles`, so replacing it here would make the node
+            // diverge from proof replay. Otherwise fall back to the scaffold stub.
+            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |existing| {
+                existing.or_else(|| {
+                    Some(DynPrecompile::new(
+                        PrecompileId::custom("xlayer-ml-dsa"),
+                        ml_dsa_precompile,
+                    ))
+                })
             });
         }
         if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
@@ -194,6 +203,65 @@ mod tests {
         let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN).into_inner();
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
+    }
+
+    #[test]
+    fn ml_dsa_prefers_op_revm_precompile_over_stub() {
+        for spec in [OpSpecId::JOVIAN, OpSpecId::KARST, OpSpecId::INTEROP] {
+            let expected = OpPrecompiles::new_with_spec(spec)
+                .precompiles()
+                .get(&ML_DSA_PRECOMPILE_ADDRESS)
+                .map_or_else(|| PrecompileId::custom("xlayer-ml-dsa"), |p| p.id().clone());
+            let precompiles = XLayerPrecompiles::new(spec).into_inner();
+            let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
+            assert_eq!(precompile.precompile_id(), &expected, "{spec:?}");
+        }
+    }
+
+    #[cfg(feature = "xlayer-mldsa65")]
+    #[test]
+    fn ml_dsa_keeps_op_revm_precompile_from_karst() {
+        use op_revm::precompiles::mldsa65;
+
+        assert_eq!(mldsa65::ADDRESS, ML_DSA_PRECOMPILE_ADDRESS);
+        for spec in [OpSpecId::KARST, OpSpecId::INTEROP] {
+            let precompiles = XLayerPrecompiles::new(spec).into_inner();
+            let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
+            assert_eq!(precompile.precompile_id(), mldsa65::MLDSA65_VERIFY.id());
+        }
+        // Before Karst op-revm does not register it, so the scaffold stub stays in place.
+        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN).into_inner();
+        let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
+        assert_eq!(precompile.precompile_id(), &PrecompileId::custom("xlayer-ml-dsa"));
+    }
+
+    #[cfg(feature = "xlayer-mldsa65")]
+    #[test]
+    fn ml_dsa_runs_through_xlayer_evm_on_karst() {
+        let mut cfg = CfgEnv::new_with_spec(OpSpecId::KARST);
+        cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
+        let env = EvmEnv::new(cfg, BlockEnv { gas_limit: 1_000_000, ..Default::default() });
+        let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env);
+        let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
+        let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
+        // A short input is rejected (not a fatal error) and charged the base gas.
+        let result = precompile
+            .call(PrecompileInput {
+                data: &[0x01],
+                gas: 100_000,
+                reservoir: 0,
+                caller: Address::repeat_byte(0x11),
+                value: U256::ZERO,
+                is_static: true,
+                target_address: ML_DSA_PRECOMPILE_ADDRESS,
+                bytecode_address: ML_DSA_PRECOMPILE_ADDRESS,
+                internals: alloy_evm::EvmInternals::from_context(ctx),
+            })
+            .unwrap();
+
+        assert!(result.is_success());
+        assert_eq!(result.gas_used, op_revm::precompiles::mldsa65::BASE_GAS);
+        assert_eq!(result.bytes.as_ref(), &[0u8; 32]);
     }
 
     #[test]

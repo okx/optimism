@@ -24,13 +24,13 @@ import (
 )
 
 // Environment knobs for TestSP1RangeXLayerMLDSA65. The defaults are the baseline fixture: one
-// measured L2 block (block 2) with 16 calls to 0x13, proven over the range 1 -> 2.
+// measured L2 block (block 2) with 16 ML-DSA precompile calls, proven over the range 1 -> 2.
 const (
 	// Must be "1": the range ELF and executor were built with the xlayer-mldsa65 feature.
 	envMLDSA65Enabled = "KONA_SP1_XLAYER_MLDSA65"
 	// Number of measured L2 blocks after the deployment block (default 1).
 	envMLDSA65Blocks = "KONA_SP1_MLDSA65_BLOCKS"
-	// Number of 0x13 calls per measured block (default 16).
+	// Number of ML-DSA precompile calls per measured block (default 16).
 	envMLDSA65CallsPerBlock = "KONA_SP1_MLDSA65_CALLS_PER_BLOCK"
 	// "1" runs only the native range core, for executors built without guest ELFs.
 	envMLDSA65NativeOnly = "KONA_SP1_MLDSA65_NATIVE_ONLY"
@@ -46,12 +46,18 @@ const (
 	mldsa65CallGasOverhead = 132
 )
 
-var mldsa65Address = common.HexToAddress("0x13")
+// The X Layer ML-DSA-65 precompile address (op_revm::precompiles::XLAYER_MLDSA65_ADDRESS).
+var mldsa65Address = common.HexToAddress("0x786c617965720000000000000000000000000100")
+
+// mldsa65CallerRuntime copies calldata, STATICCALLs the ML-DSA precompile (PUSH20 mldsa65Address at
+// offset 11), requires a 32-byte return, and logs the result word and the measured call gas delta.
+// Both are committed by receiptsRoot.
+var mldsa65CallerRuntime = common.FromHex("0x365f5f375a60205f365f73786c6179657200000000000000000000000001005afa156038575a90036020523d6020141560385760405fa0005b5f5ffd")
 
 // The Wycheproof vectors shared with the op-revm unit tests; see the README next to the file.
 var mldsa65VectorsPath = filepath.Join("..", "..", "..", "op-revm", "testdata", "wycheproof", "mldsa_65_verify_test.json")
 
-// mldsa65Call is one 0x13 call: the precompile input and the expected verdict.
+// mldsa65Call is one ML-DSA precompile call: the precompile input and the expected verdict.
 type mldsa65Call struct {
 	name  string
 	input []byte
@@ -141,7 +147,7 @@ func mldsa65RequiredGas(input []byte) uint64 {
 	return mldsa65BaseGas + mldsa65GasPerWord*uint64(words)
 }
 
-// mldsa65Oracle stands in for 0x13 in the in-process Go reference sequencer. It answers from the
+// mldsa65Oracle stands in for the ML-DSA precompile in the in-process Go reference sequencer. It answers from the
 // Wycheproof labels rather than from any ML-DSA implementation, so the reference output root is
 // independent of the Rust code under test, which must reproduce it natively and in the SP1 guest.
 type mldsa65Oracle struct {
@@ -204,9 +210,7 @@ func runSP1RangeMLDSA65(gt *testing.T, cfg *helpers.TestCfg[any]) {
 		return orig
 	}
 
-	// Runtime copies calldata, STATICCALLs 0x13, requires a 32-byte return, and logs the result word
-	// and the measured call gas delta. Both are committed by receiptsRoot.
-	runtime := common.FromHex("0x365f5f375a60205f365f60135afa156025575a90036020523d6020141560255760405fa0005b5f5ffd")
+	runtime := mldsa65CallerRuntime
 	// Init code returns the runtime following its 12-byte prefix.
 	initCode := append([]byte{0x60, byte(len(runtime)), 0x60, 0x0c, 0x60, 0x00, 0x39, 0x60, byte(len(runtime)), 0x60, 0x00, 0xf3}, runtime...)
 	env.Alice.L2.ActResetTxOpts(t)
@@ -232,7 +236,7 @@ func runSP1RangeMLDSA65(gt *testing.T, cfg *helpers.TestCfg[any]) {
 		env.Sequencer.ActL2StartBlock(t)
 		txs := make([]*types.Transaction, 0, len(calls))
 		for _, call := range calls {
-			// Warm 0x13 explicitly so the reference sequencer, which only knows it by override, and
+			// Warm the precompile explicitly so the reference sequencer, which only knows it by override, and
 			// the Rust EVM charge the same access cost.
 			tx, err := types.SignNewTx(env.Alice.L2.Secret(), types.LatestSignerForChainID(chainID), &types.DynamicFeeTx{
 				ChainID: chainID, Nonce: nonce, To: &contract, Gas: mldsa65TxGasLimit,
@@ -323,6 +327,8 @@ func TestMLDSA65Workload(gt *testing.T) {
 	require.Equal(t, 8, valid)
 	require.Equal(t, []byte{0x01}, baseline[0].input)
 	require.Equal(t, uint64(mldsa65BaseGas), mldsa65RequiredGas(baseline[0].input))
+	require.Equal(t, byte(0x73), mldsa65CallerRuntime[10], "PUSH20")
+	require.Equal(t, mldsa65Address.Bytes(), mldsa65CallerRuntime[11:31], "caller runtime must call mldsa65Address")
 
 	// One full cycle covers the short input and every distinct empty-context input exactly once.
 	cycle := mldsa65Workload(vectors, len(vectors)+1)

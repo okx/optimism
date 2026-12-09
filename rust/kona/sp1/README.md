@@ -131,8 +131,10 @@ proven). Do **not** write an SP1 negative test by passing a junk `WithL2Claim(..
 
 ## X Layer ML-DSA-65 precompile (prototype)
 
-`op-revm` can register an ML-DSA-65 (FIPS 204) verification precompile at `0x13`, following
-the EIP-8355 draft ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
+`op-revm` can register an ML-DSA-65 (FIPS 204) verification precompile at the X Layer address
+`0x786c617965720000000000000000000000000100` (`op_revm::precompiles::XLAYER_MLDSA65_ADDRESS`, shared
+with the `XLayerPrecompiles` PQ scaffold in `alloy-op-evm`), using the EIP-8355 draft input/output
+ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
 
 | | |
 |---|---|
@@ -141,8 +143,11 @@ the EIP-8355 draft ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
 | Gas | `9000 + 6 * ceil(len(message) / 32)`; inputs shorter than 5261 bytes cost `9000` and return `0`; a lower gas limit halts with `OutOfGas` |
 | Activation | only with the `xlayer-mldsa65` Cargo feature **and** a Karst (or later) spec |
 
-The feature is off by default; with it off, or on a pre-Karst spec, `0x13` behaves as before. It
-is forwarded by `op-reth` → `reth-optimism-evm` → `op-revm`, and on the proof side by
+The feature is off by default; with it off, or on a pre-Karst spec, op-revm registers nothing at
+that address and the `alloy-op-evm` scaffold keeps its not-implemented stub there (op-reth only). With
+it on and Karst, the scaffold keeps the op-revm implementation instead of replacing it, so op-reth, the
+SP1 guest and kona-client run the same code. It is forwarded by `op-reth` → `reth-optimism-evm` →
+`op-revm` / `alloy-op-evm`, and on the proof side by
 `kona-sp1-range` / `kona-sp1-range-executor` → `kona-sp1-client-utils` → `op-revm`. The
 SP1 guest uses the same `op-revm` code; `OpZkvmPrecompiles` takes its precompile set from
 `OpPrecompiles`.
@@ -164,9 +169,9 @@ needs a separate review before any mainnet use.
   vector (`rust/op-revm/testdata/wycheproof`) and the gas, short-input, out-of-gas and
   fork-registration rules.
 - `TestSP1RangeXLayerMLDSA65` (`rust/kona/tests/proofs/sp1_mldsa65_test.go`) builds L2 block 1
-  (a caller contract) and block 2 with 16 `0x13` calls: a short input plus 8 valid and 7 invalid
+  (a caller contract) and block 2 with 16 ML-DSA precompile calls: a short input plus 8 valid and 7 invalid
   Wycheproof vectors. It then replays the range 1 → 2 with `--native-core` and in the SP1 guest;
-  both must reproduce the reference output root. The in-process Go sequencer answers `0x13` from
+  both must reproduce the reference output root. The in-process Go sequencer answers the precompile from
   the Wycheproof labels via `PrecompileOverrides`, so the reference does not depend on the Rust
   code under test. Each call logs its result and gas delta into the receipts, so the per-call
   verdict and gas are committed to the output root.

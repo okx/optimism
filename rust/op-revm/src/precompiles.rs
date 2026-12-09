@@ -16,6 +16,13 @@ use std::string::String;
 #[cfg(feature = "xlayer-mldsa65")]
 pub mod mldsa65;
 
+/// Address of the X Layer ML-DSA-65 verification precompile (`"xlayer"` ASCII prefix + `0x0100`).
+///
+/// Defined unconditionally so the `XLayer` precompile scaffold in `alloy-op-evm` shares one
+/// address with [`mldsa65`], which is only compiled with the `xlayer-mldsa65` feature.
+pub const XLAYER_MLDSA65_ADDRESS: Address =
+    revm::primitives::address!("0x786c617965720000000000000000000000000100");
+
 /// Optimism precompile provider
 #[derive(Debug, Clone)]
 pub struct OpPrecompiles {
@@ -102,7 +109,7 @@ pub fn karst() -> &'static Precompiles {
         precompiles.difference(&to_remove);
 
         precompiles.extend([modexp::OSAKA, secp256r1::P256VERIFY_OSAKA, bn254_pair::KARST]);
-        // X Layer prototype: ML-DSA-65 verification at 0x13 (EIP-8355 draft), opt-in only.
+        // X Layer prototype: ML-DSA-65 verification at `XLAYER_MLDSA65_ADDRESS`, opt-in only.
         #[cfg(feature = "xlayer-mldsa65")]
         precompiles.extend([mldsa65::MLDSA65_VERIFY]);
 

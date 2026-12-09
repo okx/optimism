@@ -1,8 +1,9 @@
 //! Experimental X Layer ML-DSA-65 (FIPS 204) verification precompile.
 //!
-//! The ABI follows the EIP-8355 draft:
+//! The input/output ABI follows the EIP-8355 draft; the address is X Layer specific:
 //!
-//! - Address: `0x13`.
+//! - Address: `0x786c617965720000000000000000000000000100` ([`super::XLAYER_MLDSA65_ADDRESS`]),
+//!   shared with the `XLayer` PQ precompile scaffold in `alloy-op-evm`.
 //! - Input: `public_key (1952 bytes) || signature (3309 bytes) || message`. The FIPS 204 context
 //!   string is fixed to the empty string.
 //! - Output: one 32-byte word, `1` if the signature is valid and `0` otherwise.
@@ -24,12 +25,12 @@ use revm::{
         EthPrecompileOutput, EthPrecompileResult, Precompile, PrecompileHalt, PrecompileId,
         eth_precompile_fn,
     },
-    primitives::{Address, Bytes, address},
+    primitives::{Address, Bytes},
 };
 use std::borrow::Cow;
 
-/// Address of the ML-DSA-65 verification precompile (EIP-8355 draft).
-pub const ADDRESS: Address = address!("0000000000000000000000000000000000000013");
+/// Address of the ML-DSA-65 verification precompile.
+pub const ADDRESS: Address = super::XLAYER_MLDSA65_ADDRESS;
 /// Length of an encoded ML-DSA-65 public (verification) key.
 pub const PUBLIC_KEY_LEN: usize = 1952;
 /// Length of an encoded ML-DSA-65 signature.
