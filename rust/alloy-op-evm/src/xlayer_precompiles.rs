@@ -1,6 +1,6 @@
 //! XLayer-specific precompile set.
 
-use crate::xlayer_slh_dsa::{SLH_DSA_SHA2_128S_ADDRESS, slh_dsa_sha2_128s_precompile};
+use crate::xlayer_slh_dsa::slh_dsa_sha2_128s_precompile;
 use alloc::string::ToString;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
 use alloy_primitives::{Address, Bytes, U256, address};
@@ -16,6 +16,8 @@ use revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, Precompi
 pub(crate) const ECRECOVER_ADDRESS: Address =
     address!("0x0000000000000000000000000000000000000001");
 const ML_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000100");
+pub(crate) const SLH_DSA_PRECOMPILE_ADDRESS: Address =
+    address!("0x786c617965720000000000000000000000000101");
 
 /// `XLayer` precompile set built on top of the OP precompile baseline.
 #[derive(Debug)]
@@ -40,8 +42,8 @@ impl XLayerPrecompiles {
                 Some(DynPrecompile::new(PrecompileId::custom("xlayer-ml-dsa"), ml_dsa_precompile))
             });
         }
-        if should_xlayer_precompile(&SLH_DSA_SHA2_128S_ADDRESS) {
-            inner.apply_precompile(&SLH_DSA_SHA2_128S_ADDRESS, |_| {
+        if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
+            inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
                 Some(slh_dsa_sha2_128s_precompile())
             });
         }
@@ -190,7 +192,7 @@ mod tests {
     fn xlayer_registers_pq_precompiles() {
         let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN).into_inner();
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
-        assert!(precompiles.get(&SLH_DSA_SHA2_128S_ADDRESS).is_some());
+        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
     }
 
     #[test]

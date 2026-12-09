@@ -10,20 +10,12 @@
 //! FIPS 205 `slh-verify` with an empty context string.
 
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
-use alloy_primitives::{Address, B256, Bytes, address};
+use alloy_primitives::{B256, Bytes};
 use revm::precompile::{
     EthPrecompileOutput, EthPrecompileResult, PrecompileHalt, PrecompileId, PrecompileOutput,
     PrecompileResult,
 };
 use slh_dsa::{Sha2_128s, Signature, VerifyingKey};
-
-/// Address of the SLH-DSA-SHA2-128s verification precompile.
-///
-/// The `0x786c61796572` prefix is ASCII `xlayer`, which keeps the address far from the OP and
-/// Ethereum precompile ranges (`0x01..=0x11`, `0x100`) so upstream additions cannot collide with
-/// it.
-pub const SLH_DSA_SHA2_128S_ADDRESS: Address =
-    address!("0x786c617965720000000000000000000000000101");
 
 /// Length in bytes of an SLH-DSA-SHA2-128s public key.
 pub const SLH_DSA_SHA2_128S_PK_LEN: usize = 32;

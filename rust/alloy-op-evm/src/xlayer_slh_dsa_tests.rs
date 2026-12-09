@@ -5,10 +5,12 @@
 //! registration is checked both on the precompile map and through whole transactions.
 
 use super::*;
-use crate::xlayer_slh_dsa::{
-    SLH_DSA_SHA2_128S_ADDRESS, SLH_DSA_SHA2_128S_GAS, SLH_DSA_SHA2_128S_INPUT_LEN,
-    SLH_DSA_SHA2_128S_MSG_LEN, SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN,
-    slh_dsa_sha2_128s_run, verify,
+use crate::{
+    xlayer_precompiles::SLH_DSA_PRECOMPILE_ADDRESS,
+    xlayer_slh_dsa::{
+        SLH_DSA_SHA2_128S_GAS, SLH_DSA_SHA2_128S_INPUT_LEN, SLH_DSA_SHA2_128S_MSG_LEN,
+        SLH_DSA_SHA2_128S_PK_LEN, SLH_DSA_SHA2_128S_SIG_LEN, slh_dsa_sha2_128s_run, verify,
+    },
 };
 use alloy_evm::{
     Evm, EvmEnv, EvmFactory, EvmInternals,
@@ -255,7 +257,7 @@ fn insufficient_gas_is_out_of_gas() {
 fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
     let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env());
     let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
-    let precompile = precompiles.get(&SLH_DSA_SHA2_128S_ADDRESS).unwrap();
+    let precompile = precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).unwrap();
     precompile
         .call(PrecompileInput {
             data,
@@ -264,8 +266,8 @@ fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
             caller: SENDER,
             value: U256::ZERO,
             is_static: false,
-            target_address: SLH_DSA_SHA2_128S_ADDRESS,
-            bytecode_address: SLH_DSA_SHA2_128S_ADDRESS,
+            target_address: SLH_DSA_PRECOMPILE_ADDRESS,
+            bytecode_address: SLH_DSA_PRECOMPILE_ADDRESS,
             internals: EvmInternals::from_context(ctx),
         })
         .unwrap()
@@ -283,7 +285,7 @@ fn precompile_is_registered_for_every_spec() {
     for spec in [OpSpecId::BEDROCK, OpSpecId::ECOTONE, OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
         let precompiles = XLayerPrecompiles::new(spec).into_inner();
         assert!(
-            precompiles.addresses().any(|address| *address == SLH_DSA_SHA2_128S_ADDRESS),
+            precompiles.addresses().any(|address| *address == SLH_DSA_PRECOMPILE_ADDRESS),
             "{spec:?}"
         );
     }
@@ -295,7 +297,7 @@ fn address_does_not_collide_with_op_precompiles() {
         assert!(
             !op_revm::precompiles::OpPrecompiles::new_with_spec(spec)
                 .precompiles()
-                .contains(&SLH_DSA_SHA2_128S_ADDRESS),
+                .contains(&SLH_DSA_PRECOMPILE_ADDRESS),
             "{spec:?}"
         );
     }
@@ -307,7 +309,7 @@ fn call_precompile(data: Vec<u8>) -> Bytes {
             caller: SENDER,
             chain_id: None,
             gas_limit: 1_000_000,
-            kind: TxKind::Call(SLH_DSA_SHA2_128S_ADDRESS),
+            kind: TxKind::Call(SLH_DSA_PRECOMPILE_ADDRESS),
             data: Bytes::from(data),
             ..Default::default()
         },
