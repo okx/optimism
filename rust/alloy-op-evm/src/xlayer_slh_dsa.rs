@@ -19,10 +19,11 @@ use slh_dsa::{Sha2_128s, Signature, VerifyingKey};
 
 /// Address of the SLH-DSA-SHA2-128s verification precompile.
 ///
-/// Placeholder value, subject to change. Chosen far above the OP / Ethereum precompile ranges
-/// (`0x01..=0x11`, `0x100`) so that upstream additions do not collide with it.
+/// The `0x786c61796572` prefix is ASCII `xlayer`, which keeps the address far from the OP and
+/// Ethereum precompile ranges (`0x01..=0x11`, `0x100`) so upstream additions cannot collide with
+/// it.
 pub const SLH_DSA_SHA2_128S_ADDRESS: Address =
-    address!("0x0000000000000000000000000000000000ff0102");
+    address!("0x786c617965720000000000000000000000000101");
 
 /// Length in bytes of an SLH-DSA-SHA2-128s public key.
 pub const SLH_DSA_SHA2_128S_PK_LEN: usize = 32;
