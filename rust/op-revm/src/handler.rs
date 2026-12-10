@@ -908,8 +908,7 @@ mod tests {
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
                 da_footprint_gas_scalar: None,
-                xlayer_config: None,
-                xlayer_config_read_failed: false,
+                xlayer_config: Some(Default::default()),
             }
         );
     }
@@ -991,8 +990,7 @@ mod tests {
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
                 da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR as u16),
-                xlayer_config: None,
-                xlayer_config_read_failed: false,
+                xlayer_config: Some(Default::default()),
             }
         );
     }

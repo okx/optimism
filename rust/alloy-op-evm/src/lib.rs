@@ -82,27 +82,28 @@ fn load_xlayer_evm_config<DB: Database>(
     let snapshot = match read_config_snapshot(db) {
         Ok(snapshot) => snapshot,
         Err(_) => {
-            chain.xlayer_config_read_failed = true;
+            chain.xlayer_config = None;
             return (chain, None);
         }
     };
 
     let legacy = !snapshot.config_enabled();
+    let eoa_policy_precompile_enabled = snapshot.precompile_enabled(PRECOMPILE_ECRECOVER_POLICY);
+    chain.xlayer_config = Some(snapshot);
     let eoa_policy = if legacy {
         xlayer_eoa_policy_contract(chain_id)
-    } else if snapshot.precompile_enabled(PRECOMPILE_ECRECOVER_POLICY) {
+    } else if eoa_policy_precompile_enabled {
         match read_feature_address(db, FEATURE_ADDRESS_EOA_POLICY_SLOT) {
             Ok(address) if !address.is_zero() => Some(address),
             Ok(_) => None,
             Err(_) => {
-                chain.xlayer_config_read_failed = true;
+                chain.xlayer_config = None;
                 None
             }
         }
     } else {
         None
     };
-    chain.xlayer_config = Some(snapshot);
     (chain, eoa_policy)
 }
 
@@ -445,7 +446,7 @@ where
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
         self.last_tx_post_exec_result = post_exec::PostExecExecutedTx::default();
 
-        if self.ctx().chain.xlayer_config_read_failed {
+        if self.ctx().chain.xlayer_config.is_none() {
             return Err(EVMError::Custom("XLayer config state read failed".into()));
         }
 

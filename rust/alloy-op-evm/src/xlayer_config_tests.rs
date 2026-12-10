@@ -59,11 +59,17 @@ fn seed_words(
 fn zero_state_keeps_legacy_policy_resolution() {
     let mut db = InMemoryDB::default();
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    let config = chain.xlayer_config.expect("zero state still produces a snapshot");
+    let config = chain.xlayer_config.as_ref().expect("zero state still produces a snapshot");
 
     assert!(!config.config_enabled());
     assert_eq!(policy, Some(XLAYER_DEVNET_EOA_POLICY_CONTRACT));
-    assert!(!chain.xlayer_config_read_failed);
+    assert!(chain.xlayer_config.is_some());
+}
+
+#[test]
+fn default_l1_block_info_has_successful_legacy_snapshot() {
+    let chain = L1BlockInfo::default();
+    assert_eq!(chain.xlayer_config, Some(Default::default()));
 }
 
 #[test]
@@ -74,21 +80,21 @@ fn enabled_config_reads_policy_only_when_ecrecover_flag_is_on() {
     seed_words(&mut db, &[feature_on], &[ecrecover_on], Some(Address::repeat_byte(0x42)));
 
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    assert!(chain.xlayer_config.expect("snapshot").config_enabled());
+    assert!(chain.xlayer_config.as_ref().expect("snapshot").config_enabled());
     assert_eq!(policy, Some(Address::repeat_byte(0x42)));
-    assert!(!chain.xlayer_config_read_failed);
+    assert!(chain.xlayer_config.is_some());
 
     let mut db = InMemoryDB::default();
     seed_words(&mut db, &[feature_on], &[U256::ZERO], Some(Address::repeat_byte(0x43)));
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
     assert_eq!(policy, None);
-    assert!(!chain.xlayer_config_read_failed);
+    assert!(chain.xlayer_config.is_some());
 
     let mut db = InMemoryDB::default();
     seed_words(&mut db, &[feature_on], &[ecrecover_on], Some(Address::ZERO));
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
     assert_eq!(policy, None);
-    assert!(!chain.xlayer_config_read_failed);
+    assert!(chain.xlayer_config.is_some());
 }
 
 #[test]
@@ -144,7 +150,7 @@ fn feature_policy_flag_does_not_require_feature_address_read() {
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
 
     assert_eq!(policy, None);
-    assert!(!chain.xlayer_config_read_failed);
+    assert!(chain.xlayer_config.is_some());
 }
 
 #[test]
@@ -183,7 +189,6 @@ fn config_storage_failure_is_marked_fatal() {
 
     let mut db = FailingDb;
     let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    assert!(chain.xlayer_config_read_failed);
     assert!(chain.xlayer_config.is_none());
     assert_eq!(policy, None);
 }
