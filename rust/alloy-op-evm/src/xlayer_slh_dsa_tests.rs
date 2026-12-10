@@ -328,3 +328,22 @@ fn transaction_reaches_precompile() {
     assert_eq!(call_precompile(input).as_ref(), VALID.as_slice());
     assert_eq!(call_precompile(Vec::new()).as_ref(), INVALID.as_slice());
 }
+
+/// Regenerates the fixture read by the end-to-end proof test
+/// (`rust/kona/tests/proofs/sp1_slh_dsa_test.go`):
+/// `cargo test -p alloy-op-evm print_e2e_input -- --ignored --nocapture`
+#[test]
+#[ignore = "prints the end-to-end fixture instead of testing anything"]
+fn print_e2e_input() {
+    std::println!("E2E_INPUT={}", hex::encode(valid_vector().input()));
+}
+
+/// The committed fixture is what [`valid_vector`] produces, and verifies, so the Go end-to-end
+/// test and these tests exercise the same bytes.
+#[test]
+fn e2e_input_fixture_is_current_and_valid() {
+    let fixture = include_str!("../testdata/slh_dsa_sha2_128s_e2e_input.hex");
+    let input = hex::decode(fixture.trim()).unwrap();
+    assert_eq!(input, valid_vector().input());
+    assert_eq!(run(&input), (VALID, SLH_DSA_SHA2_128S_GAS));
+}
