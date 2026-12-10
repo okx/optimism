@@ -1,15 +1,21 @@
 //! [`PrecompileProvider`] for FPVM-accelerated OP Stack precompiles.
 
 use alloc::{format, string::String};
+use alloy_evm::{
+    Database, EvmInternals,
+    precompiles::{Precompile, PrecompileInput, PrecompilesMap},
+};
+use alloy_op_evm::XLayerPrecompiles;
 use alloy_primitives::Address;
-use op_revm::{OpSpecId, precompiles::OpPrecompiles};
+use op_revm::OpSpecId;
 #[cfg(target_os = "zkvm")]
 use revm::precompile::PrecompileId;
 use revm::{
-    context::{Cfg, ContextTr, LocalContextTr},
+    Context, Journal,
+    context::{Block, Cfg, ContextTr, LocalContextTr, Transaction},
     context_interface::JournalTr,
-    handler::{EthPrecompiles, PrecompileProvider, precompile_output_to_interpreter_result},
-    interpreter::{CallInput, CallInputs, InterpreterResult},
+    handler::{PrecompileProvider, precompile_output_to_interpreter_result},
+    interpreter::{CallInputs, InterpreterResult},
     precompile::PrecompileError,
     primitives::AddressSet,
 };
@@ -72,10 +78,14 @@ fn get_precompile_tracker_name(id: &PrecompileId) -> Option<&'static str> {
 }
 
 /// The ZKVM-cycle-tracking precompiles.
+///
+/// The precompile set is the [`XLayerPrecompiles`] set for the spec, so the range program executes
+/// exactly the precompiles the node does (including the `XLayer` PQ precompiles). None of them are
+/// accelerated: everything runs as plain guest code.
 #[derive(Debug)]
 pub struct OpZkvmPrecompiles {
-    /// The default [`EthPrecompiles`] provider.
-    inner: EthPrecompiles,
+    /// The `XLayer` precompile set for [`Self::spec`].
+    inner: PrecompilesMap,
     /// The [`OpSpecId`] of the precompiles.
     spec: OpSpecId,
 }
@@ -84,20 +94,22 @@ impl OpZkvmPrecompiles {
     /// Create a new precompile provider with the given [`OpSpecId`].
     #[inline]
     pub fn new_with_spec(spec: OpSpecId) -> Self {
-        let precompiles = OpPrecompiles::new_with_spec(spec).precompiles();
-
-        Self { inner: EthPrecompiles { precompiles, spec: spec.into_eth_spec() }, spec }
+        Self { inner: XLayerPrecompiles::new(spec).into_inner(), spec }
     }
 }
 
-impl<CTX> PrecompileProvider<CTX> for OpZkvmPrecompiles
+impl<BLOCK, TX, CFG, DB, CHAIN> PrecompileProvider<Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>>
+    for OpZkvmPrecompiles
 where
-    CTX: ContextTr<Cfg: Cfg<Spec = OpSpecId>>,
+    BLOCK: Block,
+    TX: Transaction,
+    CFG: Cfg<Spec = OpSpecId>,
+    DB: Database,
 {
     type Output = InterpreterResult;
 
     #[inline]
-    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
+    fn set_spec(&mut self, spec: CFG::Spec) -> bool {
         if spec == self.spec {
             return false;
         }
@@ -108,25 +120,18 @@ where
     #[inline]
     fn run(
         &mut self,
-        context: &mut CTX,
+        context: &mut Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>,
         inputs: &CallInputs,
     ) -> Result<Option<Self::Output>, String> {
-        let Some(precompile) = self.inner.precompiles.get(&inputs.bytecode_address) else {
+        let Some(precompile) = self.inner.get(&inputs.bytecode_address) else {
             return Ok(None);
         };
 
         #[cfg(target_os = "zkvm")]
-        let tracker_name = get_precompile_tracker_name(precompile.id());
+        let tracker_name = get_precompile_tracker_name(precompile.precompile_id());
 
         let output = {
-            let shared_buffer;
-            let input_bytes = match &inputs.input {
-                CallInput::Bytes(bytes) => bytes.as_ref(),
-                CallInput::SharedBuffer(range) => {
-                    shared_buffer = context.local().shared_memory_buffer_slice(range.clone());
-                    shared_buffer.as_deref().unwrap_or(&[])
-                }
-            };
+            let (block, tx, cfg, journal, _, local) = context.all_mut();
 
             #[cfg(target_os = "zkvm")]
             if let Some(name) = tracker_name {
@@ -134,7 +139,17 @@ where
             }
 
             let output = precompile
-                .execute(input_bytes, inputs.gas_limit, inputs.reservoir)
+                .call(PrecompileInput {
+                    data: inputs.input.as_bytes_local(local).as_ref(),
+                    gas: inputs.gas_limit,
+                    reservoir: inputs.reservoir,
+                    caller: inputs.caller,
+                    value: inputs.call_value(),
+                    is_static: inputs.is_static,
+                    internals: EvmInternals::new(journal, block, cfg, tx),
+                    target_address: inputs.target_address,
+                    bytecode_address: inputs.bytecode_address,
+                })
                 .map_err(|e| match e {
                     PrecompileError::Fatal(e) => e,
                     PrecompileError::FatalAny(e) => format!("{e:?}"),
@@ -161,12 +176,14 @@ where
 
     #[inline]
     fn warm_addresses(&self) -> &AddressSet {
-        self.inner.warm_addresses()
+        PrecompileProvider::<Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>>::warm_addresses(
+            &self.inner,
+        )
     }
 
     #[inline]
     fn contains(&self, address: &Address) -> bool {
-        self.inner.contains(address)
+        self.inner.get(address).is_some()
     }
 }
 
@@ -174,7 +191,10 @@ where
 mod tests {
     use alloc::vec;
 
-    use op_revm::{DefaultOp, precompiles::bn254_pair};
+    use op_revm::{
+        DefaultOp,
+        precompiles::{OpPrecompiles, bn254_pair},
+    };
     use revm::{
         Context,
         bytecode::Bytecode,
@@ -189,9 +209,8 @@ mod tests {
 
     #[test]
     fn karst_bn254_pairing_uses_fork_input_cap() {
-        let precompiles = OpZkvmPrecompiles::new_with_spec(OpSpecId::KARST);
-        let bn254_pair_precompile =
-            precompiles.inner.precompiles.get(&bn254::pair::ADDRESS).unwrap();
+        let precompiles = OpPrecompiles::new_with_spec(OpSpecId::KARST);
+        let bn254_pair_precompile = precompiles.precompiles().get(&bn254::pair::ADDRESS).unwrap();
 
         let bad_input_len = bn254_pair::KARST_MAX_INPUT_SIZE + 1;
         assert!(bad_input_len < bn254_pair::JOVIAN_MAX_INPUT_SIZE);
