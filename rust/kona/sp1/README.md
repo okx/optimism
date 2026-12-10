@@ -70,10 +70,6 @@ The guest programs (`programs/range` and `programs/aggregation`) are isolated in
 generated ELFs get zkVM precompile-accelerated crypto without changing the host
 `rust/` workspace dependency graph.
 
-The nested workspace also patches `libcrux-sha3` to the vendored copy in `vendor/` (see
-[X Layer ML-DSA-65 precompile](#x-layer-ml-dsa-65-precompile-prototype)). The patch only takes
-effect when the guest enables `xlayer-mldsa65`.
-
 The range guest also enables `revm`'s `bn` feature in the nested workspace. That
 forwards to `revm-precompile`'s `substrate-bn` backend for EIP-196/197 bn128
 precompiles. EIP-2537 BLS pairing still uses arkworks and is not SP1 accelerated.
@@ -156,10 +152,9 @@ is forwarded by `op-reth` → `reth-optimism-evm` → `alloy-op-evm`, and on the
 
 Verification uses `libcrux-ml-dsa =0.0.12` with `default-features = false` and only `mldsa65`,
 calling the portable implementation explicitly, so all nodes and the guest run the same
-deterministic code. In the guest workspace only, `[patch.crates-io]` points `libcrux-sha3` at
-`vendor/libcrux-sha3-0.0.12`, which routes the portable scalar Keccak-f[1600] permutation to
-SP1's `keccak_permute` syscall through `vendor/sp1-keccak-bridge`. Native builds use the
-unmodified crates.io release. See [`vendor/README.md`](./vendor/README.md).
+deterministic code. The guest uses the unmodified crates.io `libcrux-sha3`, so its SHAKE
+Keccak-f[1600] runs as plain RISC-V code rather than SP1's `keccak_permute` precompile. Routing it
+to the syscall is a later cycle-count optimisation and is not part of this change.
 
 Status and limits: prototype only. Gas is not final, testnet/mainnet activation is not
 approved, and `libcrux-ml-dsa` is a pre-release that has not been independently audited; it

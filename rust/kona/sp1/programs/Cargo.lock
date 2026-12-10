@@ -2159,12 +2159,13 @@ dependencies = [
 [[package]]
 name = "libcrux-sha3"
 version = "0.0.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "90b0cf80f6519037036d7a6ccfb9e0e38364584f185c03ee53a09f593578fa32"
 dependencies = [
  "hax-lib 0.4.2",
  "libcrux-intrinsics",
  "libcrux-platform",
  "libcrux-traits",
- "sp1-keccak-bridge",
 ]
 
 [[package]]
@@ -3689,10 +3690,6 @@ checksum = "67b1b7a3b5fe4f1376887184045fcf45c69e92af734b7aaddc05fb777b6fbd03"
 dependencies = [
  "serde",
 ]
-
-[[package]]
-name = "sp1-keccak-bridge"
-version = "0.1.0"
 
 [[package]]
 name = "sp1-lib"
