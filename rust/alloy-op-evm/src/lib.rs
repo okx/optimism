@@ -63,6 +63,9 @@ pub mod post_exec;
 pub mod xlayer_precompiles;
 pub use xlayer_precompiles::XLayerPrecompiles;
 
+#[cfg(feature = "xlayer-mldsa65")]
+pub mod xlayer_ml_dsa;
+
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
@@ -560,6 +563,9 @@ mod xlayer_blacklist_tests;
 
 #[cfg(test)]
 mod xlayer_eoa_policy_tests;
+
+#[cfg(test)]
+mod xlayer_ml_dsa_tests;
 
 #[cfg(test)]
 mod tests {
