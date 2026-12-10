@@ -45,13 +45,7 @@ func runOracleServer(t require.TestingT, logger log.Logger, component string, ar
 	cmd.Dir = dir
 	cmd.Env = append(os.Environ(), "KONA_LOG_STDOUT_FORMAT=json", "NO_COLOR=1")
 
-	minLevel := log.LevelWarn
-	// X Layer ML-DSA-65 measurement runs: surface the range executor's info logs
-	// (guest instruction count, proving time).
-	if component == "kona-sp1-range-executor" && os.Getenv("KONA_SP1_XLAYER_MLDSA65") == "1" {
-		minLevel = log.LevelInfo
-	}
-	logOut := logpipe.ToLoggerWithMinLevel(logger.New("component", component, "src", "stdout"), minLevel)
+	logOut := logpipe.ToLoggerWithMinLevel(logger.New("component", component, "src", "stdout"), log.LevelWarn)
 	logErr := logpipe.ToLoggerWithMinLevel(logger.New("component", component, "src", "stderr"), log.LevelWarn)
 	cmd.Stdout = logpipe.NewLineBuffer(logpipe.LogCallback(func(line []byte) {
 		logOut(logpipe.ParseRustStructuredLogs(line))

@@ -286,28 +286,6 @@ action-tests-sp1 test_name='TestSP1.*':
   cd {{SOURCE}}/proofs
   go test -count=1 -timeout=60m -run "{{test_name}}" .
 
-# Run the X Layer ML-DSA-65 SP1 range action test (`TestSP1RangeXLayerMLDSA65`).
-#
-# Builds the range ELF and the range-executor with the `xlayer-mldsa65` feature, then replays the
-# range natively and in the SP1 guest. Extra knobs (see the test): KONA_SP1_MLDSA65_BLOCKS,
-# KONA_SP1_MLDSA65_CALLS_PER_BLOCK, KONA_SP1_MLDSA65_NATIVE_ONLY, KONA_SP1_RANGE_PROVE_CORE.
-action-tests-sp1-mldsa65:
-  #!/bin/bash
-  set -euo pipefail
-
-  echo "Building SP1 range ELF with xlayer-mldsa65 (Dockerized SP1 toolchain)..."
-  ( cd {{SOURCE}}/../sp1 && just build-range-elfs xlayer-mldsa65 )
-
-  echo "Building kona-sp1-range-executor with xlayer-mldsa65..."
-  ( cd {{SOURCE}}/../sp1 && just build-range-executor xlayer-mldsa65 )
-
-  export KONA_SP1_RANGE_EXECUTOR_PATH="{{SOURCE}}/../../target/release/kona-sp1-range-executor"
-  export KONA_SP1_XLAYER_MLDSA65=1
-  echo "KONA_SP1_RANGE_EXECUTOR_PATH: $KONA_SP1_RANGE_EXECUTOR_PATH"
-
-  cd {{SOURCE}}/proofs
-  go test -count=1 -timeout=60m -run 'TestSP1RangeXLayerMLDSA65|TestMLDSA65Workload' -v .
-
 update-packages:
     #!/bin/bash
     cd {{SOURCE}}/optimism/op-deployer && just build-contracts copy-contract-artifacts

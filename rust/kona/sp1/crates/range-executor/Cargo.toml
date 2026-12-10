@@ -36,8 +36,5 @@ tokio = { workspace = true, features = ["full"] }
 tracing.workspace = true
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 
-[features]
-xlayer-mldsa65 = ["kona-sp1-client-utils/xlayer-mldsa65"]
-
 [lints]
 workspace = true
