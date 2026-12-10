@@ -12,7 +12,6 @@ use op_revm::{
 };
 use revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult};
 
-#[cfg(feature = "xlayer-mldsa65")]
 use crate::xlayer_ml_dsa::ml_dsa_precompile;
 
 pub(crate) const ECRECOVER_ADDRESS: Address =
@@ -124,21 +123,13 @@ pub(crate) const ML_DSA_STUB_ID: &str = "xlayer-ml-dsa";
 
 /// Selects the precompile served at [`ML_DSA_PRECOMPILE_ADDRESS`] for `spec_id`.
 ///
-/// The ML-DSA-65 verifier is active only with the `xlayer-mldsa65` feature on Karst and later.
-/// Otherwise the scaffold stub is kept.
-#[cfg(feature = "xlayer-mldsa65")]
+/// The ML-DSA-65 verifier is active on Karst and later; earlier specs keep the scaffold stub.
 fn ml_dsa_for_spec(spec_id: OpSpecId) -> DynPrecompile {
     if spec_id.is_enabled_in(OpSpecId::KARST) {
         DynPrecompile::new(PrecompileId::custom(ML_DSA_PRECOMPILE_ID), ml_dsa_precompile)
     } else {
         ml_dsa_stub()
     }
-}
-
-/// Without the `xlayer-mldsa65` feature the verifier is not compiled in; the stub is kept.
-#[cfg(not(feature = "xlayer-mldsa65"))]
-fn ml_dsa_for_spec(_spec_id: OpSpecId) -> DynPrecompile {
-    ml_dsa_stub()
 }
 
 fn ml_dsa_stub() -> DynPrecompile {

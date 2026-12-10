@@ -63,7 +63,6 @@ pub mod post_exec;
 pub mod xlayer_precompiles;
 pub use xlayer_precompiles::XLayerPrecompiles;
 
-#[cfg(feature = "xlayer-mldsa65")]
 pub mod xlayer_ml_dsa;
 
 /// The OP EVM context type.

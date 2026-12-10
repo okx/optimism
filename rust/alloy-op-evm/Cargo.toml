@@ -30,7 +30,7 @@ op-alloy = { workspace = true, features = ["consensus"] }
 revm = { workspace = true, features = ["optional_no_base_fee"] }
 op-revm = { workspace = true }
 # X Layer prototype: ML-DSA-65 verification (FIPS 204), portable backend only.
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"], optional = true }
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 thiserror = { workspace = true }
 
@@ -45,8 +45,6 @@ test-case.workspace = true
 
 [features]
 default = ["std"]
-# X Layer prototype: real ML-DSA-65 verification at the XLayer ML-DSA address (Karst and later).
-xlayer-mldsa65 = ["dep:libcrux-ml-dsa"]
 std = [
 	"alloy-primitives/std",
 	"revm/std",

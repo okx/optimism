@@ -44,7 +44,6 @@ fn call_ml_dsa(spec: OpSpecId, data: &[u8], gas: u64) -> PrecompileResult {
 
 #[test]
 fn ml_dsa_registration_per_spec() {
-    let active = cfg!(feature = "xlayer-mldsa65");
     for (spec, from_karst) in [
         (OpSpecId::ISTHMUS, false),
         (OpSpecId::JOVIAN, false),
@@ -61,7 +60,7 @@ fn ml_dsa_registration_per_spec() {
         );
         let precompiles = XLayerPrecompiles::new(spec).into_inner();
         let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
-        let expected = if active && from_karst { ML_DSA_PRECOMPILE_ID } else { ML_DSA_STUB_ID };
+        let expected = if from_karst { ML_DSA_PRECOMPILE_ID } else { ML_DSA_STUB_ID };
         assert_eq!(precompile.precompile_id(), &PrecompileId::custom(expected), "{spec:?}");
     }
 }
@@ -72,7 +71,6 @@ fn ml_dsa_stub_is_fatal_before_karst() {
     assert!(matches!(result, Err(PrecompileError::Fatal(_))));
 }
 
-#[cfg(feature = "xlayer-mldsa65")]
 mod ml_dsa {
     use super::*;
     use crate::xlayer_ml_dsa::{
