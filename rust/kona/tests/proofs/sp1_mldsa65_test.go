@@ -46,7 +46,7 @@ const (
 	mldsa65CallGasOverhead = 132
 )
 
-// The X Layer ML-DSA-65 precompile address (op_revm::precompiles::XLAYER_MLDSA65_ADDRESS).
+// The X Layer ML-DSA-65 precompile address (alloy_op_evm ML_DSA_PRECOMPILE_ADDRESS).
 var mldsa65Address = common.HexToAddress("0x786c617965720000000000000000000000000100")
 
 // mldsa65CallerRuntime copies calldata, STATICCALLs the ML-DSA precompile (PUSH20 mldsa65Address at
@@ -54,8 +54,8 @@ var mldsa65Address = common.HexToAddress("0x786c61796572000000000000000000000000
 // Both are committed by receiptsRoot.
 var mldsa65CallerRuntime = common.FromHex("0x365f5f375a60205f365f73786c6179657200000000000000000000000001005afa156038575a90036020523d6020141560385760405fa0005b5f5ffd")
 
-// The Wycheproof vectors shared with the op-revm unit tests; see the README next to the file.
-var mldsa65VectorsPath = filepath.Join("..", "..", "..", "op-revm", "testdata", "wycheproof", "mldsa_65_verify_test.json")
+// The Wycheproof vectors shared with the alloy-op-evm unit tests; see the README next to the file.
+var mldsa65VectorsPath = filepath.Join("..", "..", "..", "alloy-op-evm", "testdata", "wycheproof", "mldsa_65_verify_test.json")
 
 // mldsa65Call is one ML-DSA precompile call: the precompile input and the expected verdict.
 type mldsa65Call struct {

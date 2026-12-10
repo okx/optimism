@@ -5,7 +5,7 @@ The guest workspace (`programs/Cargo.toml`) patches that version locally to disp
 scalar 24-round Keccak-f[1600] permutation to SP1. The typed bridge accepts exactly 25 aligned u64
 lanes. It leaves other backends and native builds on the original code path.
 
-The native op-revm build uses the unmodified crates.io dependency. This directory is applied only by
+The native alloy-op-evm build uses the unmodified crates.io dependency. This directory is applied only by
 the nested SP1 guest workspace patch.
 
 ## Changes from the crates.io release

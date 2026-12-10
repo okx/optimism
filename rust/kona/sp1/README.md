@@ -131,10 +131,10 @@ proven). Do **not** write an SP1 negative test by passing a junk `WithL2Claim(..
 
 ## X Layer ML-DSA-65 precompile (prototype)
 
-`op-revm` can register an ML-DSA-65 (FIPS 204) verification precompile at the X Layer address
-`0x786c617965720000000000000000000000000100` (`op_revm::precompiles::XLAYER_MLDSA65_ADDRESS`, shared
-with the `XLayerPrecompiles` PQ scaffold in `alloy-op-evm`), using the EIP-8355 draft input/output
-ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
+The `XLayerPrecompiles` set in `alloy-op-evm` (`rust/alloy-op-evm/src/xlayer_precompiles.rs`)
+serves an ML-DSA-65 (FIPS 204) verification precompile at the X Layer address
+`0x786c617965720000000000000000000000000100` (`ML_DSA_PRECOMPILE_ADDRESS`), using the EIP-8355 draft
+input/output ABI:
 
 | | |
 |---|---|
@@ -143,14 +143,16 @@ ABI (`rust/op-revm/src/precompiles/mldsa65.rs`):
 | Gas | `9000 + 6 * ceil(len(message) / 32)`; inputs shorter than 5261 bytes cost `9000` and return `0`; a lower gas limit halts with `OutOfGas` |
 | Activation | only with the `xlayer-mldsa65` Cargo feature **and** a Karst (or later) spec |
 
-The feature is off by default; with it off, or on a pre-Karst spec, op-revm registers nothing at
-that address and the `alloy-op-evm` scaffold keeps its not-implemented stub there (op-reth only). With
-it on and Karst, the scaffold keeps the op-revm implementation instead of replacing it, so op-reth, the
-SP1 guest and kona-client run the same code. It is forwarded by `op-reth` → `reth-optimism-evm` →
-`op-revm` / `alloy-op-evm`, and on the proof side by
-`kona-sp1-range` / `kona-sp1-range-executor` → `kona-sp1-client-utils` → `op-revm`. The
-SP1 guest uses the same `op-revm` code; `OpZkvmPrecompiles` takes its precompile set from
-`OpPrecompiles`.
+The feature is off by default; with it off, or on a pre-Karst spec, the scaffold keeps its
+not-activated stub at that address. `op-revm` is unchanged and registers nothing there. The feature
+is forwarded by `op-reth` → `reth-optimism-evm` → `alloy-op-evm`, and on the proof side by
+`kona-sp1-range` / `kona-sp1-range-executor` → `kona-sp1-client-utils` → `alloy-op-evm`.
+
+> **Proof replay gap.** The SP1 guest (`OpZkvmPrecompiles`), its op-succinct counterpart and
+> kona-client build their precompile sets from op-revm's `OpPrecompiles`, not from
+> `XLayerPrecompiles`, so they do not serve this precompile yet. Until they are switched to
+> `XLayerPrecompiles`, a block that calls it is not provable and `TestSP1RangeXLayerMLDSA65` is
+> expected to fail.
 
 Verification uses `libcrux-ml-dsa =0.0.12` with `default-features = false` and only `mldsa65`,
 calling the portable implementation explicitly, so all nodes and the guest run the same
@@ -165,8 +167,8 @@ needs a separate review before any mainnet use.
 
 ### Tests
 
-- `cargo test -p op-revm --features xlayer-mldsa65 mldsa65` checks every Wycheproof ML-DSA-65
-  vector (`rust/op-revm/testdata/wycheproof`) and the gas, short-input, out-of-gas and
+- `cargo test -p alloy-op-evm --features xlayer-mldsa65 xlayer_precompiles` checks every Wycheproof
+  ML-DSA-65 vector (`rust/alloy-op-evm/testdata/wycheproof`) and the gas, short-input, out-of-gas and
   fork-registration rules.
 - `TestSP1RangeXLayerMLDSA65` (`rust/kona/tests/proofs/sp1_mldsa65_test.go`) builds L2 block 1
   (a caller contract) and block 2 with 16 ML-DSA precompile calls: a short input plus 8 valid and 7 invalid

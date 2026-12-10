@@ -10,7 +10,7 @@
 
 Consumers:
 
-- `op-revm` (`src/precompiles/mldsa65.rs`, feature `xlayer-mldsa65`) checks every vector against
+- `alloy-op-evm` (`src/xlayer_precompiles.rs`, feature `xlayer-mldsa65`) checks every vector against
   the verifier with the vector's context, and every vector through the ML-DSA precompile ABI, whose
   context is fixed to empty (so the two valid non-empty-context vectors must return `0` there).
 - `rust/kona/tests/proofs/sp1_mldsa65_test.go` replays the empty-context vectors (203 vectors, 196

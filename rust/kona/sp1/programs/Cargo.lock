@@ -256,6 +256,7 @@ dependencies = [
  "alloy-op-hardforks",
  "alloy-primitives",
  "auto_impl",
+ "libcrux-ml-dsa",
  "op-alloy",
  "op-revm",
  "revm",
@@ -2515,7 +2516,6 @@ name = "op-revm"
 version = "20.0.0"
 dependencies = [
  "auto_impl",
- "libcrux-ml-dsa",
  "revm",
  "serde",
 ]

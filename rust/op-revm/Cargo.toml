@@ -22,7 +22,6 @@ revm.workspace = true
 auto_impl.workspace = true
 
 # Optional
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"], optional = true }
 serde = { workspace = true, features = ["derive", "rc"], optional = true }
 
 [dev-dependencies]
@@ -34,9 +33,6 @@ serde = { workspace = true, features = ["derive"] }
 alloy-primitives.workspace = true
 
 [features]
-# X Layer prototype: ML-DSA-65 verification precompile at 0x786c…0100, registered only from Karst.
-# Opt-in for X Layer devnet and range integration tests; off by default.
-xlayer-mldsa65 = ["dep:libcrux-ml-dsa"]
 default = ["std", "c-kzg", "secp256k1", "portable", "blst"]
 std = [
 	"serde?/std",
