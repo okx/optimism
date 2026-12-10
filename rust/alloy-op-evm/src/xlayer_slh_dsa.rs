@@ -9,11 +9,10 @@
 //! precompile never reverts; running out of gas is the only failure mode. Verification is the pure
 //! FIPS 205 `slh-verify` with an empty context string.
 
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput};
+use alloy_evm::precompiles::PrecompileInput;
 use alloy_primitives::{B256, Bytes};
 use revm::precompile::{
-    EthPrecompileOutput, EthPrecompileResult, PrecompileHalt, PrecompileId, PrecompileOutput,
-    PrecompileResult,
+    EthPrecompileOutput, EthPrecompileResult, PrecompileHalt, PrecompileOutput, PrecompileResult,
 };
 use slh_dsa::{Sha2_128s, Signature, VerifyingKey};
 
@@ -36,12 +35,8 @@ pub const SLH_DSA_SHA2_128S_INPUT_LEN: usize =
 /// the `xlayer_slh_dsa` bench.
 pub const SLH_DSA_SHA2_128S_GAS: u64 = 60_000;
 
-/// Builds the SLH-DSA-SHA2-128s precompile.
-pub fn slh_dsa_sha2_128s_precompile() -> DynPrecompile {
-    DynPrecompile::new(PrecompileId::custom("XLAYER_SLH_DSA_SHA2_128S"), slh_dsa_sha2_128s)
-}
-
-fn slh_dsa_sha2_128s(input: PrecompileInput<'_>) -> PrecompileResult {
+/// SLH-DSA-SHA2-128s precompile entry point, to be wrapped in a `DynPrecompile` at registration.
+pub fn slh_dsa_precompile(input: PrecompileInput<'_>) -> PrecompileResult {
     Ok(PrecompileOutput::from_eth_result(
         slh_dsa_sha2_128s_run(input.data, input.gas),
         input.reservoir,

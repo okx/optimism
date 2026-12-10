@@ -1,6 +1,6 @@
 //! XLayer-specific precompile set.
 
-use crate::xlayer_slh_dsa::slh_dsa_sha2_128s_precompile;
+use crate::xlayer_slh_dsa::slh_dsa_precompile;
 use alloc::string::ToString;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
 use alloy_primitives::{Address, Bytes, U256, address};
@@ -11,11 +11,19 @@ use op_revm::{
         ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key, xlayer_eoa_policy_contract,
     },
 };
-use revm::precompile::{PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult};
+use revm::precompile::{
+    PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, secp256k1::ECRECOVER,
+};
 
-pub(crate) const ECRECOVER_ADDRESS: Address =
-    address!("0x0000000000000000000000000000000000000001");
-const ML_DSA_PRECOMPILE_ADDRESS: Address = address!("0x786c617965720000000000000000000000000100");
+/// Address of the stock `ecrecover` precompile, read from revm rather than duplicated.
+///
+/// A function, not a `const`: `ECRECOVER` owns a destructor, so it cannot be evaluated in a const
+/// context (E0493).
+pub(crate) fn ecrecover_address() -> Address {
+    *ECRECOVER.address()
+}
+pub(crate) const ML_DSA_PRECOMPILE_ADDRESS: Address =
+    address!("0x786c617965720000000000000000000000000100");
 pub(crate) const SLH_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000101");
 
@@ -32,8 +40,9 @@ impl XLayerPrecompiles {
     pub fn new(spec_id: OpSpecId) -> Self {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
-        if should_xlayer_precompile(&ECRECOVER_ADDRESS) {
-            inner.map_precompile(&ECRECOVER_ADDRESS, |_| {
+        let ecrecover = ecrecover_address();
+        if should_xlayer_precompile(&ecrecover) {
+            inner.map_precompile(&ecrecover, |_| {
                 DynPrecompile::new_stateful(PrecompileId::EcRec, policy_ecrecover)
             });
         }
@@ -44,7 +53,7 @@ impl XLayerPrecompiles {
         }
         if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
             inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(slh_dsa_sha2_128s_precompile())
+                Some(DynPrecompile::new(PrecompileId::custom("xlayer-slh-dsa"), slh_dsa_precompile))
             });
         }
         Self { inner }
@@ -199,7 +208,7 @@ mod tests {
     fn policy_blocks_disabled_ecrecover() {
         let mut evm = OpEvmFactory::<OpTx>::default().create_evm(disabled_policy_db(), test_env());
         let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
-        let precompile = precompiles.get(&ECRECOVER_ADDRESS).unwrap();
+        let precompile = precompiles.get(&ecrecover_address()).unwrap();
         let result = precompile
             .call(PrecompileInput {
                 data: &ecrecover_input(),
@@ -208,8 +217,8 @@ mod tests {
                 caller: Address::repeat_byte(0x11),
                 value: U256::ZERO,
                 is_static: false,
-                target_address: ECRECOVER_ADDRESS,
-                bytecode_address: ECRECOVER_ADDRESS,
+                target_address: ecrecover_address(),
+                bytecode_address: ecrecover_address(),
                 internals: alloy_evm::EvmInternals::from_context(ctx),
             })
             .unwrap();
@@ -228,7 +237,7 @@ mod tests {
             U256::from(1),
         );
         let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
-        let precompile = precompiles.get(&ECRECOVER_ADDRESS).unwrap();
+        let precompile = precompiles.get(&ecrecover_address()).unwrap();
         let result = precompile
             .call(PrecompileInput {
                 data: &ecrecover_input(),
@@ -237,8 +246,8 @@ mod tests {
                 caller,
                 value: U256::ZERO,
                 is_static: false,
-                target_address: ECRECOVER_ADDRESS,
-                bytecode_address: ECRECOVER_ADDRESS,
+                target_address: ecrecover_address(),
+                bytecode_address: ecrecover_address(),
                 internals: alloy_evm::EvmInternals::from_context(ctx),
             })
             .unwrap();
@@ -254,7 +263,7 @@ mod tests {
         let env = EvmEnv::new(cfg, BlockEnv { gas_limit: 1_000_000, ..Default::default() });
         let mut evm = OpEvmFactory::<OpTx>::default().create_evm(disabled_policy_db(), env);
         let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
-        let precompile = precompiles.get(&ECRECOVER_ADDRESS).unwrap();
+        let precompile = precompiles.get(&ecrecover_address()).unwrap();
         let result = precompile
             .call(PrecompileInput {
                 data: &ecrecover_input(),
@@ -263,8 +272,8 @@ mod tests {
                 caller: Address::repeat_byte(0x33),
                 value: U256::ZERO,
                 is_static: false,
-                target_address: ECRECOVER_ADDRESS,
-                bytecode_address: ECRECOVER_ADDRESS,
+                target_address: ecrecover_address(),
+                bytecode_address: ecrecover_address(),
                 internals: alloy_evm::EvmInternals::from_context(ctx),
             })
             .unwrap();
@@ -282,7 +291,7 @@ mod tests {
     ) -> PrecompileOutput {
         let mut evm = OpEvmFactory::<OpTx>::default().create_evm(db, test_env());
         let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
-        let precompile = precompiles.get(&ECRECOVER_ADDRESS).unwrap();
+        let precompile = precompiles.get(&ecrecover_address()).unwrap();
         precompile
             .call(PrecompileInput {
                 data,
@@ -291,8 +300,8 @@ mod tests {
                 caller,
                 value: U256::ZERO,
                 is_static: false,
-                target_address: ECRECOVER_ADDRESS,
-                bytecode_address: ECRECOVER_ADDRESS,
+                target_address: ecrecover_address(),
+                bytecode_address: ecrecover_address(),
                 internals: alloy_evm::EvmInternals::from_context(ctx),
             })
             .unwrap()
@@ -305,7 +314,7 @@ mod tests {
         let reservoir = 7;
         let caller = Address::repeat_byte(0x44);
         let op_precompiles = OpPrecompiles::new_with_spec(OpSpecId::JOVIAN);
-        let regular = op_precompiles.precompiles().get(&ECRECOVER_ADDRESS).unwrap();
+        let regular = op_precompiles.precompiles().get(&ecrecover_address()).unwrap();
 
         let cases = [
             ("valid signature", &valid_input[..], 100_000),
