@@ -63,6 +63,7 @@ pub mod post_exec;
 pub mod xlayer_precompiles;
 pub use xlayer_precompiles::XLayerPrecompiles;
 
+pub mod xlayer_ml_dsa;
 pub mod xlayer_slh_dsa;
 
 /// The OP EVM context type.
@@ -562,6 +563,9 @@ mod xlayer_blacklist_tests;
 
 #[cfg(test)]
 mod xlayer_eoa_policy_tests;
+
+#[cfg(test)]
+mod xlayer_ml_dsa_tests;
 
 #[cfg(test)]
 mod xlayer_slh_dsa_tests;
