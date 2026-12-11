@@ -32,12 +32,15 @@ op-revm = { workspace = true }
 
 thiserror = { workspace = true }
 
+slh-dsa = { workspace = true }
+
 auto_impl = { workspace = true }
 
 tracing = { workspace = true }
 
 [dev-dependencies]
 alloy-hardforks = { workspace = true }
+criterion = { workspace = true }
 test-case.workspace = true
 
 [features]
@@ -63,3 +66,7 @@ arbitrary = [
 	"op-alloy/arbitrary",
 	"revm/arbitrary",
 ]
+
+[[bench]]
+name = "xlayer_slh_dsa"
+harness = false
