@@ -1,9 +1,9 @@
 //! X Layer ML-DSA-65 precompile tests.
 //!
-//! Positive and negative verification cases use the Wycheproof `mldsa_65_verify` vectors in
-//! `testdata/wycheproof/`, checked directly, through the precompile ABI and through an `XLayer`
-//! EVM. Registration is checked on every spec; gas and boundary cases call the precompile
-//! directly.
+//! Positive and negative verification cases use the public ML-DSA-65 verification test vectors in
+//! `testdata/ml_dsa_65_verify_vectors.json`, checked directly, through the precompile ABI and
+//! through an `XLayer` EVM. Registration is checked on every spec; gas and boundary cases call the
+//! precompile directly.
 
 use crate::{
     OpEvmFactory, OpTx, XLayerPrecompiles,
@@ -81,8 +81,9 @@ mod ml_dsa {
     use libcrux_ml_dsa::ml_dsa_65::portable;
     use revm::precompile::{PrecompileHalt, PrecompileOutput};
 
-    /// Wycheproof `mldsa_65_verify_test.json`, see `testdata/wycheproof/README.md`.
-    const WYCHEPROOF: &str = include_str!("../testdata/wycheproof/mldsa_65_verify_test.json");
+    /// Public ML-DSA-65 verification test vectors; source and counts in
+    /// `testdata/ml_dsa_65_verify_vectors.md`.
+    const VERIFY_VECTORS: &str = include_str!("../testdata/ml_dsa_65_verify_vectors.json");
 
     struct Case {
         tc_id: u64,
@@ -99,8 +100,8 @@ mod ml_dsa {
         }
     }
 
-    fn wycheproof() -> Vec<Case> {
-        let suite: serde_json::Value = serde_json::from_str(WYCHEPROOF).unwrap();
+    fn verify_vectors() -> Vec<Case> {
+        let suite: serde_json::Value = serde_json::from_str(VERIFY_VECTORS).unwrap();
         let hex_field = |value: &serde_json::Value, key: &str| {
             hex::decode(value.get(key).and_then(|v| v.as_str()).unwrap_or("")).unwrap()
         };
@@ -128,7 +129,7 @@ mod ml_dsa {
     }
 
     fn valid_case() -> Case {
-        wycheproof().into_iter().find(|case| case.valid && case.context.is_empty()).unwrap()
+        verify_vectors().into_iter().find(|case| case.valid && case.context.is_empty()).unwrap()
     }
 
     fn word(valid: bool) -> [u8; 32] {
@@ -138,8 +139,8 @@ mod ml_dsa {
     }
 
     #[test]
-    fn wycheproof_vectors_match_expected_results() {
-        let cases = wycheproof();
+    fn verify_vectors_match_expected_results() {
+        let cases = verify_vectors();
         for case in &cases {
             assert_eq!(
                 verify(&case.public_key, &case.signature, &case.message, &case.context),
@@ -154,15 +155,15 @@ mod ml_dsa {
     }
 
     #[test]
-    fn wycheproof_vectors_through_precompile_abi() {
+    fn verify_vectors_through_precompile_abi() {
         let mut empty_context = 0;
-        for case in wycheproof() {
+        for case in verify_vectors() {
             let input = case.precompile_input();
             let gas = required_gas(input.len());
             let output = run(&input, gas).unwrap();
             assert_eq!(output.gas_used, gas, "tcId {}", case.tc_id);
             // The ABI fixes the context to empty, so a vector signed with a non-empty context
-            // must be rejected even if Wycheproof labels it valid for that context.
+            // must be rejected even if the vector labels it valid for that context.
             let expected = word(case.valid && case.context.is_empty());
             assert_eq!(output.bytes.as_ref(), &expected, "tcId {}", case.tc_id);
             empty_context += usize::from(case.context.is_empty());
@@ -171,10 +172,10 @@ mod ml_dsa {
     }
 
     #[test]
-    fn wycheproof_vectors_through_xlayer_evm() {
+    fn verify_vectors_through_xlayer_evm() {
         // Not tied to a fork: Jovian serves the verifier too.
         let mut accepted = 0;
-        for case in wycheproof() {
+        for case in verify_vectors() {
             let input = case.precompile_input();
             let gas = required_gas(input.len());
             let output = call_ml_dsa(OpSpecId::JOVIAN, &input, gas).unwrap();
