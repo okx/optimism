@@ -132,7 +132,7 @@ const fn should_xlayer_precompile(_address: &Address) -> bool {
 }
 
 /// [`PrecompileId`] of the ML-DSA-65 verification precompile.
-pub const ML_DSA_PRECOMPILE_ID: &str = "xlayer-mldsa65-verify";
+pub const ML_DSA_PRECOMPILE_ID: &str = "xlayer-ml-dsa";
 
 #[cfg(test)]
 mod tests {
