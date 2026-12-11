@@ -41,10 +41,6 @@ pub const FEATURE_WORDS_LABEL: &[u8] = b"xlayer.config.state.feature.words";
 pub const FEATURE_CONFIG_WORD_COUNT_LABEL: &[u8] = b"xlayer.config.state.feature.data.count";
 /// Storage label for the encoded `FeatureAddress[]` words.
 pub const FEATURE_CONFIG_DATA_LABEL: &[u8] = b"xlayer.config.state.feature.data";
-/// Storage label for per-feature value counts.
-pub const FEATURE_VALUES_COUNT_LABEL: &[u8] = b"xlayer.config.state.feature.values.count";
-/// Storage label for per-feature bytes32 values.
-pub const FEATURE_VALUES_LABEL: &[u8] = b"xlayer.config.state.feature.values";
 /// Storage label for the current owner.
 pub const OWNER_LABEL: &[u8] = b"xlayer.config.state.owner";
 
@@ -90,23 +86,6 @@ pub fn flag_enabled(words: &[U256], bit: usize) -> bool {
     let word = bit / 255;
     let offset = bit % 255;
     word < words.len() && (words[word] & (U256::from(1) << offset)) != U256::ZERO
-}
-
-/// Returns the storage slot containing the number of bytes32 values for one feature bit.
-pub fn feature_value_count_slot(bit_index: usize) -> U256 {
-    indexed_mapping_slot(FEATURE_VALUES_COUNT_LABEL, bit_index)
-}
-
-/// Returns the storage slot for one bytes32 value of a feature bit.
-pub fn feature_value_slot(bit_index: usize, value_index: usize) -> U256 {
-    indexed_mapping_slot(FEATURE_VALUES_LABEL, bit_index) + U256::from(value_index)
-}
-
-fn indexed_mapping_slot(label: &[u8], index: usize) -> U256 {
-    let mut encoded = [0u8; 64];
-    encoded[..32].copy_from_slice(&U256::from(index).to_be_bytes::<32>());
-    encoded[32..].copy_from_slice(&keccak256(label).0);
-    U256::from_be_bytes(keccak256(encoded).0)
 }
 
 /// Reads the feature-word sequence directly from the database.

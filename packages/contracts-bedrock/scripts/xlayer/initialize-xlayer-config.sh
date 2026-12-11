@@ -76,7 +76,7 @@ fi
 expected_policy_lc=$(printf '%s' "${XLAYER_EOA_POLICY_ADDRESS}" | tr '[:upper:]' '[:lower:]')
 
 for bit in 5 6 7; do
-  actual_policy=$(cast call "${xlayer_config}" "getFeatureEnabled(uint256)(bool,address)" "${bit}" --rpc-url "${L2_RPC_URL}" | tail -n 1)
+  actual_policy=$(cast call "${xlayer_config}" "getFeatureEnabled(uint256)(bool,bytes32[])" "${bit}" --rpc-url "${L2_RPC_URL}" | tail -n 1 | tr -d '[] ')
   actual_policy_lc=$(printf '%s' "${actual_policy}" | tr '[:upper:]' '[:lower:]')
   if [[ "${actual_policy_lc}" != "${expected_policy_lc}" ]]; then
     echo "unexpected EOA policy address for bit ${bit}: ${actual_policy}" >&2

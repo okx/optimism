@@ -20,5 +20,5 @@ interface IXLayerConfig {
     function getFeatureEnabled(uint256 featureBit)
         external
         view
-        returns (bool enabled, address featureAddress);
+        returns (bool enabled, bytes32[] memory values);
 }

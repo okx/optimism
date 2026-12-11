@@ -143,15 +143,23 @@ type featureAddress struct {
 
 func waitForFeatureEnabled(
 	t devtest.T,
-	contract *bind.BoundContract,
+	client *ethclient.Client,
+	artifact *foundry.Artifact,
 	featureBit int64,
 	expected bool,
 ) {
 	deadline := time.Now().Add(configTestTimeout)
 	for time.Now().Before(deadline) {
-		var values []any
-		err := contract.Call(&bind.CallOpts{Context: t.Ctx()}, &values, "getFeatureEnabled", big.NewInt(featureBit))
+		data, err := artifact.ABI.Pack("getFeatureEnabled", big.NewInt(featureBit))
+		t.Require().NoError(err, "pack feature state read")
+		output, err := client.CallContract(
+			t.Ctx(),
+			ethereum.CallMsg{To: &sysgo.XLayerConfig, Data: data},
+			nil,
+		)
 		t.Require().NoError(err, "read feature state")
+		values, err := artifact.ABI.Unpack("getFeatureEnabled", output)
+		t.Require().NoError(err, "decode feature state")
 		enabled, ok := values[0].(bool)
 		t.Require().True(ok, "decode feature state")
 		if enabled == expected {
@@ -385,7 +393,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		[]*big.Int{big.NewInt(1)},
 		oneTimeFeatureAddresses,
 	)
-	waitForFeatureEnabled(dt, stateContract, 0, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 0, true)
 
 	for _, call := range [][]byte{
 		packAddressCall("initialize(address)", gaslessOwner),
@@ -400,18 +408,18 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	waitMined(dt, l2, gaslessTx)
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(1<<3), policy)
-	waitForFeatureEnabled(dt, stateContract, 3, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 3, true)
 	mldsaOutput, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
 	dt.Require().NoError(err, "registered ML-DSA precompile must execute")
 	dt.Require().Equal(make([]byte, 32), mldsaOutput, "empty ML-DSA input must return false")
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(0), policy)
-	waitForFeatureEnabled(dt, stateContract, 3, false)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 3, false)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
 	dt.Require().NoError(err, "unregistered ML-DSA address must behave as an empty account")
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(1<<4), policy)
-	waitForFeatureEnabled(dt, stateContract, 4, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 4, true)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestSLHDSAAddress}, nil)
 	dt.Require().NoError(err, "registered SLH-DSA precompile call must succeed")
 
@@ -433,7 +441,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	waitMined(dt, l2, normalTx)
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt((1<<4)|(1<<5)), policy)
-	waitForFeatureEnabled(dt, stateContract, 5, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 5, true)
 	blockedTx, err := submitL2Call(dt, l2, senderBKey, configTestGaslessTarget, nil)
 	if err == nil {
 		waitCtx, cancel := context.WithTimeout(dt.Ctx(), 3*time.Second)
@@ -474,7 +482,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		big.NewInt((1<<4)|(1<<7)|(1<<5)),
 		policy,
 	)
-	waitForFeatureEnabled(dt, stateContract, 7, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 7, true)
 	recoverOn, err := l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &verifier, Data: ecrecoverData}, nil)
 	dt.Require().NoError(err, "ecrecover policy-on call")
 	var recoveredOn common.Address
@@ -495,7 +503,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		big.NewInt((1<<4)|(1<<7)|(1<<6)|(1<<5)),
 		policy,
 	)
-	waitForFeatureEnabled(dt, stateContract, 6, true)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 6, true)
 	authorityNonce, err := l2.PendingNonceAt(dt.Ctx(), authorityDisabled)
 	dt.Require().NoError(err, "read disabled authority nonce")
 	setCodeTx, err := submitSetCodeTx(
@@ -521,7 +529,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		big.NewInt((1<<4)|(1<<7)|(1<<5)),
 		policy,
 	)
-	waitForFeatureEnabled(dt, stateContract, 6, false)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 6, false)
 	cleanAuthorityKey := keys.Secret(configTestOwnerKey + 4)
 	cleanAuthorityNonce, err := l2.PendingNonceAt(
 		dt.Ctx(),
@@ -539,5 +547,5 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	waitMined(dt, l2, allowedSetCode)
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt((1<<4)|(1<<5)), policy)
-	waitForFeatureEnabled(dt, stateContract, 7, false)
+	waitForFeatureEnabled(dt, l2, stateArtifact, 7, false)
 }
