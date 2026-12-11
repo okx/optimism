@@ -5,8 +5,8 @@ use alloy_primitives::{B256, U256, keccak256};
 use alloy_sol_types::{SolValue, sol};
 use op_revm::xlayer_config::{
     FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
-    FEATURE_ECRECOVER_POLICY, FEATURE_EOA_SIGN_POLICY, FEATURE_GASLESS, FEATURE_ML_DSA,
-    FEATURE_SLH_DSA, FEATURE_WORDS_LABEL, XLAYER_CONFIG_STATE,
+    FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY,
+    FEATURE_GASLESS, FEATURE_ML_DSA, FEATURE_SLH_DSA, FEATURE_WORDS_LABEL, XLAYER_CONFIG_STATE,
 };
 use revm::{
     Database,
@@ -35,11 +35,15 @@ fn seed_config(db: &mut InMemoryDB, feature_words: &[U256], policy: Option<Addre
         .unwrap();
     }
     if let Some(policy) = policy {
-        let entries = vec![TestFeatureAddress {
-            bitIndex: U256::from(FEATURE_EOA_SIGN_POLICY),
-            values: vec![policy.into_word()],
-        }]
-        .abi_encode();
+        let entries =
+            [FEATURE_EOA_SIGN_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_ECRECOVER_POLICY]
+                .into_iter()
+                .map(|bit| TestFeatureAddress {
+                    bitIndex: U256::from(bit),
+                    values: vec![policy.into_word()],
+                })
+                .collect::<Vec<_>>()
+                .abi_encode();
         let words: Vec<U256> = entries
             .chunks(32)
             .map(|chunk| {
@@ -93,8 +97,8 @@ fn global_enable_uses_stored_feature_words() {
     let config = chain.xlayer_config.expect("XLayer chain has a config snapshot");
     assert!(config.feature_enabled(FEATURE_CONFIG_ENABLED).0);
     assert!(!config.feature_enabled(FEATURE_ML_DSA).0);
-    assert!(config.feature_enabled(FEATURE_ECRECOVER_POLICY).0);
-    assert_eq!(config.feature_enabled(FEATURE_EOA_SIGN_POLICY), (false, &[policy.into_word()][..]));
+    assert_eq!(config.feature_enabled(FEATURE_ECRECOVER_POLICY), (true, &[policy.into_word()][..]));
+    assert_eq!(config.feature_enabled(FEATURE_EOA_SIGN_POLICY), (false, &[][..]));
 }
 
 #[test]

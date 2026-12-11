@@ -11,8 +11,8 @@ use op_revm::{
     OpSpecId,
     precompiles::OpPrecompiles,
     xlayer_config::{
-        FEATURE_ECRECOVER_POLICY, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA,
-        XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
+        FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA, XLAYER_CONFIG_ADDRESS,
+        XLayerConfigSnapshot,
     },
     xlayer_eoa_policy::{ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key},
 };
@@ -50,39 +50,46 @@ impl XLayerPrecompiles {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
         let ecrecover = ecrecover_address();
-        let eoa_policy = config.and_then(|snapshot| {
-            let (ecrecover_enabled, _) = snapshot.feature_enabled(FEATURE_ECRECOVER_POLICY);
-            let (_, values) = snapshot.feature_enabled(FEATURE_EOA_SIGN_POLICY);
-            ecrecover_enabled.then(|| first_value_address(values)).flatten()
-        });
-        inner.apply_precompile(&XLAYER_CONFIG_STATE, |_| {
+        inner.apply_precompile(&XLAYER_CONFIG_ADDRESS, |_| {
             Some(DynPrecompile::new_stateful(
                 PrecompileId::custom("xlayer-config"),
                 xlayer_config_precompile,
             ))
         });
-        if let Some(policy) = eoa_policy {
-            inner.map_precompile(&ecrecover, move |_| {
-                DynPrecompile::new_stateful(PrecompileId::EcRec, move |input| {
-                    policy_ecrecover(input, policy)
-                })
-            });
-        }
-        if config.is_some_and(|snapshot| snapshot.feature_enabled(FEATURE_ML_DSA).0) {
-            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(DynPrecompile::new(
-                    PrecompileId::custom(ML_DSA_PRECOMPILE_ID),
-                    ml_dsa_precompile,
-                ))
-            });
-        }
-        if config.is_some_and(|snapshot| snapshot.feature_enabled(FEATURE_SLH_DSA).0) {
-            inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(DynPrecompile::new(
-                    PrecompileId::custom(SLH_DSA_PRECOMPILE_ID),
-                    slh_dsa_precompile,
-                ))
-            });
+
+        if let Some(config) = config {
+            let (ecrecover_enabled, ecrecover_values) =
+                config.feature_enabled(FEATURE_ECRECOVER_POLICY);
+
+            if ecrecover_enabled {
+                if let Some(policy) = first_value_address(ecrecover_values) {
+                    inner.map_precompile(&ecrecover, move |_| {
+                        DynPrecompile::new_stateful(PrecompileId::EcRec, move |input| {
+                            policy_ecrecover(input, policy)
+                        })
+                    });
+                }
+            }
+
+            let (ml_dsa_enabled, _) = config.feature_enabled(FEATURE_ML_DSA);
+            if ml_dsa_enabled {
+                inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
+                    Some(DynPrecompile::new(
+                        PrecompileId::custom(ML_DSA_PRECOMPILE_ID),
+                        ml_dsa_precompile,
+                    ))
+                });
+            }
+
+            let (slh_dsa_enabled, _) = config.feature_enabled(FEATURE_SLH_DSA);
+            if slh_dsa_enabled {
+                inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
+                    Some(DynPrecompile::new(
+                        PrecompileId::custom(SLH_DSA_PRECOMPILE_ID),
+                        slh_dsa_precompile,
+                    ))
+                });
+            }
         }
         Self { inner }
     }
@@ -161,8 +168,8 @@ mod tests {
     use op_revm::{
         xlayer_config::{
             FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
-            FEATURE_ECRECOVER_POLICY, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA,
-            FEATURE_WORDS_LABEL, SolFeatureAddress, XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
+            FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA, FEATURE_WORDS_LABEL,
+            SolFeatureAddress, XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
         },
         xlayer_eoa_policy::{
             ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT,
@@ -226,7 +233,7 @@ mod tests {
         )
         .unwrap();
         let entries = vec![SolFeatureAddress {
-            bitIndex: U256::from(FEATURE_EOA_SIGN_POLICY),
+            bitIndex: U256::from(FEATURE_ECRECOVER_POLICY),
             values: vec![XLAYER_DEVNET_EOA_POLICY_CONTRACT.into_word()],
         }]
         .abi_encode();

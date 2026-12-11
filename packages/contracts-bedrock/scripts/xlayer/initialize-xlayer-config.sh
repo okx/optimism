@@ -45,7 +45,7 @@ fi
 calldata=$(cast calldata \
   "setConfig(uint256[],(uint256,bytes32[])[])" \
   "[${feature_word}]" \
-  "[(5,[${policy_value}])]")
+  "[(5,[${policy_value}]),(6,[${policy_value}]),(7,[${policy_value}])]")
 
 echo "XLayerConfig: ${xlayer_config}"
 echo "Init EOA: ${XLAYER_CONFIG_INIT_EOA}"
@@ -61,7 +61,7 @@ fi
 cast send "${xlayer_config}" \
   "setConfig(uint256[],(uint256,bytes32[])[])" \
   "[${feature_word}]" \
-  "[(5,[${policy_value}])]" \
+  "[(5,[${policy_value}]),(6,[${policy_value}]),(7,[${policy_value}])]" \
   --rpc-url "${L2_RPC_URL}" \
   --private-key "${XLAYER_CONFIG_INIT_PRIVATE_KEY}" \
   --confirmations 1
@@ -73,14 +73,16 @@ if [[ "${actual_owner_lc}" != "${expected_owner_lc}" ]]; then
   exit 1
 fi
 
-actual_policy=$(cast call "${xlayer_config}" "getFeatureEnabled(uint256)(bool,address)" 5 --rpc-url "${L2_RPC_URL}" | tail -n 1)
-actual_policy_lc=$(printf '%s' "${actual_policy}" | tr '[:upper:]' '[:lower:]')
 expected_policy_lc=$(printf '%s' "${XLAYER_EOA_POLICY_ADDRESS}" | tr '[:upper:]' '[:lower:]')
 
-if [[ "${actual_policy_lc}" != "${expected_policy_lc}" ]]; then
-  echo "unexpected EOA policy address: ${actual_policy}" >&2
-  exit 1
-fi
+for bit in 5 6 7; do
+  actual_policy=$(cast call "${xlayer_config}" "getFeatureEnabled(uint256)(bool,address)" "${bit}" --rpc-url "${L2_RPC_URL}" | tail -n 1)
+  actual_policy_lc=$(printf '%s' "${actual_policy}" | tr '[:upper:]' '[:lower:]')
+  if [[ "${actual_policy_lc}" != "${expected_policy_lc}" ]]; then
+    echo "unexpected EOA policy address for bit ${bit}: ${actual_policy}" >&2
+    exit 1
+  fi
+done
 
 cast call "${xlayer_config}" "getConfig()((uint256[],(uint256,bytes32[])[]))" --rpc-url "${L2_RPC_URL}"
 echo "XLayerConfig initialization verified."

@@ -7,8 +7,10 @@ use revm::{
 };
 use std::{collections::BTreeMap, vec::Vec};
 
-/// `XLayer` L2 config predeploy. The `xlayer` prefix is encoded in the high 40 bits.
-pub const XLAYER_CONFIG_STATE: Address = address!("0x786c617965720000000000000000000000000000");
+/// `XLayer` L2 config precompile address. The `xlayer` prefix is encoded in the high 40 bits.
+pub const XLAYER_CONFIG_ADDRESS: Address = address!("0x786c617965720000000000000000000000000000");
+/// Backward-compatible alias for the config precompile address.
+pub const XLAYER_CONFIG_STATE: Address = XLAYER_CONFIG_ADDRESS;
 /// At most eight 255-bit feature words are read per sequence.
 pub const MAX_FEATURE_WORDS: usize = 8;
 /// Feature word bit 255 indicates that another word follows.
@@ -76,10 +78,10 @@ pub enum XLayerConfigReadError<E> {
 impl XLayerConfigSnapshot {
     /// Returns whether a feature is enabled and its configured bytes32 values.
     pub fn feature_enabled(&self, bit: usize) -> (bool, &[B256]) {
-        (
-            flag_enabled(&self.feature_words, bit),
-            self.feature_values.get(&bit).map(Vec::as_slice).unwrap_or(&[]),
-        )
+        if !flag_enabled(&self.feature_words, bit) {
+            return (false, &[]);
+        }
+        (true, self.feature_values.get(&bit).map(Vec::as_slice).unwrap_or(&[]))
     }
 }
 
@@ -224,6 +226,17 @@ mod tests {
     fn zero_state_has_no_features() {
         let snapshot = read_config_snapshot(&mut InMemoryDB::default()).unwrap();
         assert_eq!(snapshot.feature_words, vec![U256::ZERO]);
+    }
+
+    #[test]
+    fn disabled_feature_does_not_return_values() {
+        let policy = Address::repeat_byte(0x42);
+        let snapshot = XLayerConfigSnapshot {
+            feature_words: vec![U256::ZERO],
+            feature_values: BTreeMap::from([(FEATURE_EOA_SIGN_POLICY, vec![policy.into_word()])]),
+        };
+
+        assert_eq!(snapshot.feature_enabled(FEATURE_EOA_SIGN_POLICY), (false, &[][..]));
     }
 
     #[test]

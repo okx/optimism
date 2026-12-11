@@ -202,11 +202,15 @@ fn seed_xlayer_config(db: &mut InMemoryDB, feature_bits: U256) {
         feature_bits | (U256::from(1u8) << FEATURE_CONFIG_ENABLED),
     )
     .unwrap();
-    let entries = vec![SolFeatureAddress {
-        bitIndex: U256::from(FEATURE_EOA_SIGN_POLICY),
-        values: vec![POLICY.into_word()],
-    }]
-    .abi_encode();
+    let entries =
+        [FEATURE_EOA_SIGN_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_ECRECOVER_POLICY]
+            .into_iter()
+            .map(|bit| SolFeatureAddress {
+                bitIndex: U256::from(bit),
+                values: vec![POLICY.into_word()],
+            })
+            .collect::<Vec<_>>()
+            .abi_encode();
     let data_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_DATA_LABEL).0);
     let count_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_WORD_COUNT_LABEL).0);
     let words: Vec<U256> = entries

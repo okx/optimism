@@ -173,10 +173,11 @@ func sendFeatureBits(
 	word := new(big.Int).Set(featureBits)
 	word.SetBit(word, 0, 1)
 	policyValue := [32]byte(common.BytesToHash(common.LeftPadBytes(policy.Bytes(), 32)))
-	addresses := []featureAddress{{
-		BitIndex: big.NewInt(5),
-		Values:   [][32]byte{policyValue},
-	}}
+	addresses := []featureAddress{
+		{BitIndex: big.NewInt(5), Values: [][32]byte{policyValue}},
+		{BitIndex: big.NewInt(6), Values: [][32]byte{policyValue}},
+		{BitIndex: big.NewInt(7), Values: [][32]byte{policyValue}},
+	}
 	sendOwnerConfig(t, client, key, artifact, "setConfig", []*big.Int{word}, addresses)
 }
 
@@ -370,10 +371,11 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 
 	// The bootstrap EOA performs the one-time config distribution directly on L2.
 	policyValue := [32]byte(common.BytesToHash(common.LeftPadBytes(policy.Bytes(), 32)))
-	oneTimeFeatureAddresses := []featureAddress{{
-		BitIndex: big.NewInt(5),
-		Values:   [][32]byte{policyValue},
-	}}
+	oneTimeFeatureAddresses := []featureAddress{
+		{BitIndex: big.NewInt(5), Values: [][32]byte{policyValue}},
+		{BitIndex: big.NewInt(6), Values: [][32]byte{policyValue}},
+		{BitIndex: big.NewInt(7), Values: [][32]byte{policyValue}},
+	}
 	sendOwnerConfig(
 		dt,
 		l2,

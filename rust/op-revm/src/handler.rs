@@ -149,11 +149,11 @@ where
 
         let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
             Some(config) => {
-                let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+                let (_, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
                 let policy = values
                     .first()
                     .map(|value| Address::from_word(*value))
-                    .filter(|address| enabled && !address.is_zero());
+                    .filter(|address| !address.is_zero());
                 if let Some(policy) = policy {
                     eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
                 } else {

@@ -1,9 +1,6 @@
 //! `XLayer` EOA sign-disable policy.
 
-use crate::{
-    api::exec::OpContextTr,
-    xlayer_config::{FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY},
-};
+use crate::{api::exec::OpContextTr, xlayer_config::FEATURE_EIP7702_AUTHORITY_GUARD};
 use revm::{
     context_interface::{
         Cfg, ContextTr, Database, JournalTr, Transaction,
@@ -154,10 +151,9 @@ where
     }
 
     let policy = config.as_ref().and_then(|config| {
-        let (_, eoa_values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
-        let (guard_enabled, _) = config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD);
+        let (guard_enabled, guard_values) = config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD);
         guard_enabled
-            .then(|| eoa_values.first().map(|value| Address::from_word(*value)))
+            .then(|| guard_values.first().map(|value| Address::from_word(*value)))
             .flatten()
             .filter(|address| !address.is_zero())
     });
