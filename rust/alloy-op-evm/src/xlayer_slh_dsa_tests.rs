@@ -224,7 +224,7 @@ fn wrong_input_length_returns_zero_and_charges_the_flat_gas() {
 
 #[test]
 fn gas_is_flat_for_valid_and_invalid_input() {
-    assert_eq!(SLH_DSA_SHA2_128S_GAS, 60_000);
+    assert_eq!(SLH_DSA_SHA2_128S_GAS, 30_000);
     let valid = valid_vector().input();
     let mut bad_sig = valid.clone();
     flip_bit(&mut bad_sig, SLH_DSA_SHA2_128S_INPUT_LEN - 1);

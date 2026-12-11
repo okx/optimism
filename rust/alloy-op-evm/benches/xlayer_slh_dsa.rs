@@ -1,6 +1,8 @@
 #![allow(missing_docs)]
 //! Compares one SLH-DSA-SHA2-128s verification with one `ecrecover` and prints the ratio, as input
-//! for recalibrating the flat `SLH_DSA_SHA2_128S_GAS` constant (currently copied from BEP-736).
+//! for recalibrating the flat `SLH_DSA_SHA2_128S_GAS` constant. Run with the backend the node uses:
+//! `cargo bench -p alloy-op-evm --bench xlayer_slh_dsa --features revm/secp256k1`. Without it
+//! revm falls back to the much slower pure-Rust `k256` and the ratio is badly understated.
 
 use alloy_op_evm::xlayer_slh_dsa::{SLH_DSA_SHA2_128S_GAS, slh_dsa_sha2_128s_run};
 use alloy_primitives::{hex, keccak256};

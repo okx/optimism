@@ -354,8 +354,9 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	dt.Require().Equal(owner, initialOwner, "precompile must expose the hardcoded initial owner")
 
 	// Empty config storage has global bit 0 disabled, so ML-DSA and SLH-DSA follow legacy defaults.
-	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: owner, To: &configTestMLDSAAddress}, nil)
-	dt.Require().Error(err, "legacy default must register ML-DSA")
+	mldsaOutput, err := l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: owner, To: &configTestMLDSAAddress}, nil)
+	dt.Require().NoError(err, "legacy default must register ML-DSA")
+	dt.Require().Equal(make([]byte, 32), mldsaOutput, "empty ML-DSA input must return false")
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: owner, To: &configTestSLHDSAAddress}, nil)
 	dt.Require().NoError(err, "legacy default must register SLH-DSA")
 
@@ -398,8 +399,9 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(1<<3), policy)
 	waitForFeatureEnabled(dt, stateContract, 3, true)
-	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
-	dt.Require().Error(err, "registered ML-DSA precompile must return its stub error")
+	mldsaOutput, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
+	dt.Require().NoError(err, "registered ML-DSA precompile must execute")
+	dt.Require().Equal(make([]byte, 32), mldsaOutput, "empty ML-DSA input must return false")
 
 	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(0), policy)
 	waitForFeatureEnabled(dt, stateContract, 3, false)

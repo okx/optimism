@@ -1,7 +1,8 @@
 //! XLayer-specific precompile set.
 
 use crate::{
-    xlayer_config_precompile::xlayer_config_precompile, xlayer_slh_dsa::slh_dsa_precompile,
+    xlayer_config_precompile::xlayer_config_precompile, xlayer_ml_dsa::ml_dsa_precompile,
+    xlayer_slh_dsa::slh_dsa_precompile,
 };
 use alloc::string::ToString;
 use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
@@ -19,6 +20,11 @@ use revm::precompile::{
     PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, secp256k1::ECRECOVER,
 };
 
+/// [`PrecompileId`] of the ML-DSA-65 verification precompile.
+pub const ML_DSA_PRECOMPILE_ID: &str = "xlayer-ml-dsa";
+/// [`PrecompileId`] of the SLH-DSA-SHA2-128s verification precompile.
+pub const SLH_DSA_PRECOMPILE_ID: &str = "xlayer-slh-dsa";
+
 /// Address of the stock `ecrecover` precompile, read from revm rather than duplicated.
 ///
 /// A function, not a `const`: `ECRECOVER` owns a destructor, so it cannot be evaluated in a const
@@ -26,6 +32,7 @@ use revm::precompile::{
 pub(crate) fn ecrecover_address() -> Address {
     *ECRECOVER.address()
 }
+/// Address of the `XLayer` ML-DSA-65 verification precompile (`"xlayer"` ASCII prefix + `0x0100`).
 pub(crate) const ML_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000100");
 pub(crate) const SLH_DSA_PRECOMPILE_ADDRESS: Address =
@@ -63,12 +70,18 @@ impl XLayerPrecompiles {
         }
         if config.is_some_and(|snapshot| snapshot.feature_enabled(FEATURE_ML_DSA).0) {
             inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(DynPrecompile::new(PrecompileId::custom("xlayer-ml-dsa"), ml_dsa_precompile))
+                Some(DynPrecompile::new(
+                    PrecompileId::custom(ML_DSA_PRECOMPILE_ID),
+                    ml_dsa_precompile,
+                ))
             });
         }
         if config.is_some_and(|snapshot| snapshot.feature_enabled(FEATURE_SLH_DSA).0) {
             inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
-                Some(DynPrecompile::new(PrecompileId::custom("xlayer-slh-dsa"), slh_dsa_precompile))
+                Some(DynPrecompile::new(
+                    PrecompileId::custom(SLH_DSA_PRECOMPILE_ID),
+                    slh_dsa_precompile,
+                ))
             });
         }
         Self { inner }
@@ -136,11 +149,6 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
 
 fn first_value_address(values: &[B256]) -> Option<Address> {
     values.first().map(|value| Address::from_word(*value)).filter(|value| !value.is_zero())
-}
-
-fn ml_dsa_precompile(_input: PrecompileInput<'_>) -> PrecompileResult {
-    // TODO: implement the ML-DSA precompile.
-    Err(PrecompileError::Fatal("ML-DSA precompile not implemented".into()))
 }
 
 #[cfg(test)]

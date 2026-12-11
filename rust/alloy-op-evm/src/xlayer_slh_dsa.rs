@@ -31,9 +31,18 @@ pub const SLH_DSA_SHA2_128S_INPUT_LEN: usize =
 
 /// Flat gas charged for every call, whatever the input and whether or not the signature is valid.
 ///
-/// Copied from BEP-736 (`SLHDSASHA2128SVERIFY`). NOT benchmarked on this stack; recalibrate with
-/// the `xlayer_slh_dsa` bench.
-pub const SLH_DSA_SHA2_128S_GAS: u64 = 60_000;
+/// Calibrated with the `xlayer_slh_dsa` bench (AWS Linux instance, release build, `revm/secp256k1`
+/// as in xlayer-reth, valid signature only):
+///
+/// | operation                   | time      |
+/// |-----------------------------|-----------|
+/// | SLH-DSA-SHA2-128s verify    | ~193 us   |
+/// | `ecrecover` (3000 gas)      | ~31.7 us  |
+///
+/// The ratio is ~6.2x, i.e. ~18600 gas at the `ecrecover` price. 30000 leaves a ~1.6x margin for
+/// slower node hardware. Not yet covered: invalid-input worst case and zkVM (SP1) proving cost.
+/// BEP-736 specifies 60000, so this deliberately deviates from it.
+pub const SLH_DSA_SHA2_128S_GAS: u64 = 30_000;
 
 /// SLH-DSA-SHA2-128s precompile entry point, to be wrapped in a `DynPrecompile` at registration.
 pub fn slh_dsa_precompile(input: PrecompileInput<'_>) -> PrecompileResult {
