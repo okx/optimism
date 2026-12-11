@@ -34,12 +34,15 @@ libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["m
 
 thiserror = { workspace = true }
 
+slh-dsa = { workspace = true }
+
 auto_impl = { workspace = true }
 
 tracing = { workspace = true }
 
 [dev-dependencies]
 alloy-hardforks = { workspace = true }
+criterion = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }
 test-case.workspace = true
 
@@ -66,3 +69,7 @@ arbitrary = [
 	"op-alloy/arbitrary",
 	"revm/arbitrary",
 ]
+
+[[bench]]
+name = "xlayer_slh_dsa"
+harness = false
