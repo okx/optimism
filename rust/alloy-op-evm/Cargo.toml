@@ -73,3 +73,7 @@ arbitrary = [
 [[bench]]
 name = "xlayer_slh_dsa"
 harness = false
+
+[[bench]]
+name = "xlayer_ml_dsa"
+harness = false
