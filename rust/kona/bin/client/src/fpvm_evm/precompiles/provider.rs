@@ -4,26 +4,27 @@ use crate::fpvm_evm::precompiles::{
     ecrecover::ECRECOVER_ADDR, kzg_point_eval::KZG_POINT_EVAL_ADDR,
 };
 use alloc::{string::String, vec, vec::Vec};
-use alloy_evm::{Database, precompiles::PrecompilesMap};
-use alloy_op_evm::XLayerPrecompiles;
 use alloy_primitives::{Address, Bytes};
 use kona_preimage::{HintWriterClient, PreimageOracleClient};
-use op_revm::OpSpecId;
+use op_revm::{
+    OpSpecId,
+    precompiles::{fjord, granite, isthmus, jovian, karst},
+};
 use revm::{
-    Context, Journal,
-    context::{Block, Cfg, ContextTr, Transaction},
-    handler::PrecompileProvider,
+    context::{Cfg, ContextTr},
+    handler::{EthPrecompiles, PrecompileProvider},
     interpreter::{CallInputs, Gas, InstructionResult, InterpreterResult},
-    precompile::{EthPrecompileResult, PrecompileOutput, bls12_381_const, bn254},
-    primitives::{AddressSet, hash_map::HashMap},
+    precompile::{
+        EthPrecompileResult, PrecompileError, PrecompileOutput, Precompiles, bls12_381_const, bn254,
+    },
+    primitives::{AddressSet, hardfork::SpecId, hash_map::HashMap},
 };
 
 /// The FPVM-accelerated precompiles.
 #[derive(Debug)]
 pub struct OpFpvmPrecompiles<H, O> {
-    /// The [`XLayerPrecompiles`] set for the current [`OpSpecId`]. Precompiles that are not in
-    /// [`Self::accelerated_precompiles`] run in the FPVM exactly as the node runs them.
-    inner: PrecompilesMap,
+    /// The default [`EthPrecompiles`] provider.
+    inner: EthPrecompiles,
     /// The accelerated precompiles for the current [`OpSpecId`].
     accelerated_precompiles: HashMap<Address, AcceleratedPrecompileFn<H, O>>,
     /// The [`OpSpecId`] of the precompiles.
@@ -42,6 +43,18 @@ where
     /// Create a new precompile provider with the given [`OpSpecId`].
     #[inline]
     pub fn new_with_spec(spec: OpSpecId, hint_writer: H, oracle_reader: O) -> Self {
+        let precompiles = match spec {
+            spec @ (OpSpecId::BEDROCK |
+            OpSpecId::REGOLITH |
+            OpSpecId::CANYON |
+            OpSpecId::ECOTONE) => Precompiles::new(spec.into_eth_spec().into()),
+            OpSpecId::FJORD => fjord(),
+            OpSpecId::GRANITE | OpSpecId::HOLOCENE => granite(),
+            OpSpecId::ISTHMUS => isthmus(),
+            OpSpecId::JOVIAN => jovian(),
+            OpSpecId::KARST | OpSpecId::INTEROP => karst(),
+        };
+
         let accelerated_precompiles = match spec {
             OpSpecId::BEDROCK | OpSpecId::REGOLITH | OpSpecId::CANYON => {
                 accelerated_bedrock::<H, O>()
@@ -54,7 +67,7 @@ where
         };
 
         Self {
-            inner: XLayerPrecompiles::new(spec).into_inner(),
+            inner: EthPrecompiles { precompiles, spec: SpecId::default() },
             accelerated_precompiles: accelerated_precompiles
                 .into_iter()
                 .map(|p| (p.address, p.precompile))
@@ -66,20 +79,16 @@ where
     }
 }
 
-impl<BLOCK, TX, CFG, DB, CHAIN, H, O>
-    PrecompileProvider<Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>> for OpFpvmPrecompiles<H, O>
+impl<CTX, H, O> PrecompileProvider<CTX> for OpFpvmPrecompiles<H, O>
 where
     H: HintWriterClient + Clone + Send + Sync + 'static,
     O: PreimageOracleClient + Clone + Send + Sync + 'static,
-    BLOCK: Block,
-    TX: Transaction,
-    CFG: Cfg<Spec = OpSpecId>,
-    DB: Database,
+    CTX: ContextTr<Cfg: Cfg<Spec = OpSpecId>>,
 {
     type Output = InterpreterResult;
 
     #[inline]
-    fn set_spec(&mut self, spec: CFG::Spec) -> bool {
+    fn set_spec(&mut self, spec: <CTX::Cfg as Cfg>::Spec) -> bool {
         if spec == self.spec {
             return false;
         }
@@ -90,15 +99,13 @@ where
     #[inline]
     fn run(
         &mut self,
-        context: &mut Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>,
+        context: &mut CTX,
         inputs: &CallInputs,
     ) -> Result<Option<Self::Output>, String> {
-        // Priority:
-        // 1. If the precompile has an accelerated version, use that.
-        // 2. If the precompile is not accelerated, run it from the `XLayer` precompile set.
-        // 3. If the precompile is not found, return None.
-        let Some(accelerated) = self.accelerated_precompiles.get(&inputs.bytecode_address) else {
-            return self.inner.run(context, inputs);
+        let mut result = InterpreterResult {
+            result: InstructionResult::Return,
+            gas: Gas::new(inputs.gas_limit),
+            output: Bytes::new(),
         };
 
         use revm::context::LocalContextTr;
@@ -111,15 +118,25 @@ where
                 .unwrap_or_default(),
         };
 
-        let eth_result =
-            (accelerated)(&input, inputs.gas_limit, &self.hint_writer, &self.oracle_reader);
-        let output = PrecompileOutput::from_eth_result(eth_result, inputs.reservoir);
+        // Priority:
+        // 1. If the precompile has an accelerated version, use that.
+        // 2. If the precompile is not accelerated, use the default version.
+        // 3. If the precompile is not found, return None.
+        let output =
+            if let Some(accelerated) = self.accelerated_precompiles.get(&inputs.bytecode_address) {
+                let eth_result =
+                    (accelerated)(&input, inputs.gas_limit, &self.hint_writer, &self.oracle_reader);
+                PrecompileOutput::from_eth_result(eth_result, inputs.reservoir)
+            } else if let Some(precompile) = self.inner.precompiles.get(&inputs.bytecode_address) {
+                match precompile.execute(&input, inputs.gas_limit, inputs.reservoir) {
+                    Ok(output) => output,
+                    Err(PrecompileError::Fatal(e)) => return Err(e),
+                    Err(PrecompileError::FatalAny(e)) => return Err(alloc::format!("{e:?}")),
+                }
+            } else {
+                return Ok(None);
+            };
 
-        let mut result = InterpreterResult {
-            result: InstructionResult::Return,
-            gas: Gas::new(inputs.gas_limit),
-            output: Bytes::new(),
-        };
         if output.is_halt() {
             result.result = if output.halt_reason().is_some_and(|r| r.is_oog()) {
                 InstructionResult::PrecompileOOG
@@ -138,14 +155,12 @@ where
 
     #[inline]
     fn warm_addresses(&self) -> &AddressSet {
-        PrecompileProvider::<Context<BLOCK, TX, CFG, DB, Journal<DB>, CHAIN>>::warm_addresses(
-            &self.inner,
-        )
+        self.inner.warm_addresses()
     }
 
     #[inline]
     fn contains(&self, address: &Address) -> bool {
-        self.inner.get(address).is_some()
+        self.inner.contains(address)
     }
 }
 
@@ -475,8 +490,13 @@ mod test {
             hint_writer.clone(),
             oracle_reader.clone(),
         );
-        let karst_provider =
-            OpFpvmPrecompiles::new_with_spec(OpSpecId::KARST, hint_writer, oracle_reader);
+        let karst_provider = OpFpvmPrecompiles::new_with_spec(
+            OpSpecId::KARST,
+            hint_writer.clone(),
+            oracle_reader.clone(),
+        );
+        let isthmus_provider =
+            OpFpvmPrecompiles::new_with_spec(OpSpecId::ISTHMUS, hint_writer, oracle_reader);
 
         // Each post-Jovian spec accelerates the same set of addresses as the previous fork.
         // The dispatched function at a given address may still change (e.g. KARST swaps the
@@ -507,90 +527,24 @@ mod test {
             karst_addrs, interop_addrs,
             "INTEROP should accelerate the same addresses as KARST (functions may differ)"
         );
-    }
 
-    /// `PrecompileProvider::contains`, with the context type inferred from `_ctx`.
-    fn is_precompile<C: ContextTr, P: PrecompileProvider<C>>(
-        provider: &P,
-        _ctx: &C,
-        address: &Address,
-    ) -> bool {
-        provider.contains(address)
-    }
-
-    /// `PrecompileProvider::warm_addresses`, with the context type inferred from `_ctx`.
-    fn warm_addresses<'a, C: ContextTr, P: PrecompileProvider<C>>(
-        provider: &'a P,
-        _ctx: &C,
-    ) -> &'a AddressSet {
-        provider.warm_addresses()
-    }
-
-    /// Sorted addresses of every precompile the given `XLayer` set exposes.
-    fn xlayer_addresses(spec: OpSpecId) -> Vec<Address> {
-        let mut addrs: Vec<_> =
-            XLayerPrecompiles::new(spec).into_inner().addresses().copied().collect();
-        addrs.sort();
-        addrs
-    }
-
-    #[test]
-    fn test_provider_exposes_the_xlayer_precompile_set_for_every_spec() {
-        let (hint_chan, preimage_chan) = (
-            kona_preimage::BidirectionalChannel::new().unwrap(),
-            kona_preimage::BidirectionalChannel::new().unwrap(),
+        // Verify the non-accelerated precompile sets point to the correct static instances.
+        assert!(
+            core::ptr::eq(jovian_provider.inner.precompiles, jovian()),
+            "JOVIAN should use jovian() precompiles"
         );
-        let hint_writer = kona_preimage::HintWriter::new(hint_chan.client);
-        let oracle_reader = kona_preimage::OracleReader::new(preimage_chan.client);
-
-        for spec in [
-            OpSpecId::BEDROCK,
-            OpSpecId::ECOTONE,
-            OpSpecId::FJORD,
-            OpSpecId::GRANITE,
-            OpSpecId::ISTHMUS,
-            OpSpecId::JOVIAN,
-            OpSpecId::KARST,
-            OpSpecId::INTEROP,
-        ] {
-            let provider =
-                OpFpvmPrecompiles::new_with_spec(spec, hint_writer.clone(), oracle_reader.clone());
-            let mut addrs: Vec<_> = provider.inner.addresses().copied().collect();
-            addrs.sort();
-            assert_eq!(addrs, xlayer_addresses(spec), "{spec:?}");
-        }
-    }
-
-    #[test]
-    fn test_slh_dsa_precompile_is_warm_and_runs_in_the_fpvm() {
-        let (hint_chan, preimage_chan) = (
-            kona_preimage::BidirectionalChannel::new().unwrap(),
-            kona_preimage::BidirectionalChannel::new().unwrap(),
+        assert!(
+            core::ptr::eq(isthmus_provider.inner.precompiles, isthmus()),
+            "ISTHMUS should use isthmus() precompiles"
         );
-        let hint_writer = kona_preimage::HintWriter::new(hint_chan.client);
-        let oracle_reader = kona_preimage::OracleReader::new(preimage_chan.client);
-
-        let mut ctx = create_test_context();
-        let mut precompiles =
-            OpFpvmPrecompiles::new_with_spec(OpSpecId::JOVIAN, hint_writer, oracle_reader);
-        let slh_dsa = alloy_primitives::address!("0x786c617965720000000000000000000000000101");
-
-        assert!(is_precompile(&precompiles, &ctx, &slh_dsa));
-        assert!(warm_addresses(&precompiles, &ctx).contains(&slh_dsa));
-
-        // Wrong input length is rejected with a zero word and still charges the flat gas.
-        let call_inputs = create_call_inputs(slh_dsa, Bytes::from_static(&[0x01]), 100_000);
-        let result =
-            precompiles.run(&mut ctx, &call_inputs).unwrap().expect("SLH-DSA is a precompile");
-        assert_eq!(result.result, InstructionResult::Return);
-        assert_eq!(result.output.as_ref(), &[0u8; 32]);
-        assert_eq!(result.gas.total_gas_spent(), 60_000);
-
-        // Below the flat gas it runs out of gas.
-        let call_inputs = create_call_inputs(slh_dsa, Bytes::from_static(&[0x01]), 59_999);
-        let result =
-            precompiles.run(&mut ctx, &call_inputs).unwrap().expect("SLH-DSA is a precompile");
-        assert_eq!(result.result, InstructionResult::PrecompileOOG);
+        assert!(
+            core::ptr::eq(karst_provider.inner.precompiles, karst()),
+            "KARST should use karst() precompiles"
+        );
+        assert!(
+            core::ptr::eq(interop_provider.inner.precompiles, karst()),
+            "INTEROP should use karst() precompiles"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
