@@ -8,10 +8,18 @@
 use super::*;
 use alloy_eips::eip7702::{Authorization, RecoveredAuthority, RecoveredAuthorization};
 use alloy_evm::{Evm, EvmEnv, EvmFactory};
-use alloy_primitives::{B256, TxKind, U256, address, hex};
-use op_revm::xlayer_eoa_policy::{
-    ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
-    eoa_sign_disabled_key,
+use alloy_primitives::{B256, TxKind, U256, address, hex, keccak256};
+use alloy_sol_types::SolValue;
+use op_revm::{
+    xlayer_config::{
+        FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
+        FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY,
+        FEATURE_WORDS_LABEL, SolFeatureAddress, XLAYER_CONFIG_STATE,
+    },
+    xlayer_eoa_policy::{
+        ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
+        eoa_sign_disabled_key,
+    },
 };
 use revm::{
     Database,
@@ -177,7 +185,47 @@ fn policy_db(state: PolicyState) -> InMemoryDB {
     if let Some(authority) = state.authority_disabled {
         set(eoa_sign_disabled_key(authority));
     }
+    seed_xlayer_config(
+        &mut db,
+        (U256::from(1u8) << FEATURE_EOA_SIGN_POLICY) |
+            (U256::from(1u8) << FEATURE_EIP7702_AUTHORITY_GUARD) |
+            (U256::from(1u8) << FEATURE_ECRECOVER_POLICY),
+    );
     db
+}
+
+fn seed_xlayer_config(db: &mut InMemoryDB, feature_bits: U256) {
+    let word_slot = U256::from_be_bytes(keccak256(FEATURE_WORDS_LABEL).0);
+    db.insert_account_storage(
+        XLAYER_CONFIG_STATE,
+        word_slot,
+        feature_bits | (U256::from(1u8) << FEATURE_CONFIG_ENABLED),
+    )
+    .unwrap();
+    let entries =
+        [FEATURE_EOA_SIGN_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_ECRECOVER_POLICY]
+            .into_iter()
+            .map(|bit| SolFeatureAddress {
+                bitIndex: U256::from(bit),
+                values: vec![POLICY.into_word()],
+            })
+            .collect::<Vec<_>>()
+            .abi_encode();
+    let data_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_DATA_LABEL).0);
+    let count_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_WORD_COUNT_LABEL).0);
+    let words: Vec<U256> = entries
+        .chunks(32)
+        .map(|chunk| {
+            let mut word = [0u8; 32];
+            word[..chunk.len()].copy_from_slice(chunk);
+            U256::from_be_bytes(word)
+        })
+        .collect();
+    db.insert_account_storage(XLAYER_CONFIG_STATE, count_slot, U256::from(words.len())).unwrap();
+    for (index, word) in words.into_iter().enumerate() {
+        db.insert_account_storage(XLAYER_CONFIG_STATE, data_slot + U256::from(index), word)
+            .unwrap();
+    }
 }
 
 fn env(chain_id: u64) -> EvmEnv<OpSpecId, BlockEnv> {
@@ -398,6 +446,20 @@ fn sender_is_accepted_when_not_disabled_policy_off_or_other_chain() {
     assert!(other_chain[0].is_ok());
 }
 
+#[test]
+fn config_feature_flag_short_circuits_eoa_sender_policy() {
+    let tx = call_tx(SENDER, 0, Address::repeat_byte(0xee), vec![]);
+    let disabled = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let mut feature_off = policy_db(disabled);
+    seed_xlayer_config(&mut feature_off, U256::ZERO);
+    assert!(run(feature_off, XLAYER_DEVNET_CHAIN_ID, vec![tx.clone()])[0].is_ok());
+
+    let mut feature_on = policy_db(disabled);
+    seed_xlayer_config(&mut feature_on, U256::from(1u8) << FEATURE_EOA_SIGN_POLICY);
+    let error = run(feature_on, XLAYER_DEVNET_CHAIN_ID, vec![tx]).remove(0).unwrap_err();
+    assert!(error.to_string().contains("eoa sign disabled"));
+}
+
 // --- EIP-7702 authorization list ---------------------------------------------------------------
 
 #[test]
@@ -439,6 +501,20 @@ fn disabled_authority_is_applied_when_policy_is_off_or_chain_is_not_xlayer() {
     assert!(run(policy_db(policy_off), XLAYER_DEVNET_CHAIN_ID, vec![tx])[0].is_ok());
     let other_chain_tx = set_code_tx(1, &[AUTHORITY_CLEAN, AUTHORITY_CLEAN_2]);
     assert!(run(policy_db(state), 1, vec![other_chain_tx])[0].is_ok());
+}
+
+#[test]
+fn config_feature_flag_short_circuits_7702_authority_guard() {
+    let state = PolicyState { authority_disabled: Some(AUTHORITY_CLEAN_2), ..POLICY_ON };
+    let tx = set_code_tx(XLAYER_DEVNET_CHAIN_ID, &[AUTHORITY_CLEAN, AUTHORITY_CLEAN_2]);
+    let mut feature_off = policy_db(state);
+    seed_xlayer_config(&mut feature_off, U256::ZERO);
+    assert!(run(feature_off, XLAYER_DEVNET_CHAIN_ID, vec![tx.clone()])[0].is_ok());
+
+    let mut feature_on = policy_db(state);
+    seed_xlayer_config(&mut feature_on, U256::from(1u8) << FEATURE_EIP7702_AUTHORITY_GUARD);
+    let error = run(feature_on, XLAYER_DEVNET_CHAIN_ID, vec![tx]).remove(0).unwrap_err();
+    assert!(error.to_string().contains("eoa authorization signer disabled"));
 }
 
 #[test]

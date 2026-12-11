@@ -974,8 +974,9 @@ where
             0
         };
 
+        let gasless_contract = self.gasless_contract;
         let is_gasless = if !is_deposit && tx.tx().max_fee_per_gas() == 0 {
-            match self.gasless_contract {
+            match gasless_contract {
                 Some(gasless_contract) => gasless_contract.is_gasless(&mut self.evm, tx.tx())?,
                 None => false,
             }

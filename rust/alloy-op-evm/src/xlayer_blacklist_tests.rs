@@ -3,7 +3,7 @@
 use super::*;
 use alloy_consensus::{SignableTransaction, TxLegacy};
 use alloy_evm::{Evm, EvmEnv, EvmFactory, FromRecoveredTx};
-use alloy_primitives::{B256, Signature, TxKind, U256};
+use alloy_primitives::{B256, Signature, TxKind, U256, keccak256};
 use op_alloy::consensus::TxDeposit;
 use op_revm::transaction::{OpTxTr, deposit::DepositTransactionParts};
 use revm::{

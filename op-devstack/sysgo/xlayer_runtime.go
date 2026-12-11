@@ -72,7 +72,7 @@ func WithXLayerL2GenesisHeight(height uint64) DeployerOption {
 }
 
 // WithXLayerFeeMarketConfig configures the L2 genesis half of XLayer's toolkit
-// fee market. configureXLayerSystemConfig applies the matching values through
+// fee market. configureXLayerFeeMarket applies the matching values through
 // the typed L1 SystemConfig API before any L2 components start.
 func WithXLayerFeeMarketConfig() DeployerOption {
 	return func(_ devtest.T, _ devkeys.Keys, builder intentbuilder.Builder) {
@@ -94,7 +94,7 @@ func WithXLayerFeeMarketConfig() DeployerOption {
 	}
 }
 
-// configureXLayerSystemConfig applies the L1 half of XLayer's fee-market
+// configureXLayerFeeMarket applies the L1 half of XLayer's fee-market
 // configuration through SystemConfig's typed owner API.
 //
 // UPSTREAM(optimism): DeployOPChainInput currently initializes only the Ecotone
@@ -102,7 +102,7 @@ func WithXLayerFeeMarketConfig() DeployerOption {
 // scalar are not part of the typed OPCM deployment input, despite being present
 // in ChainIntent. Until that initialization path is extended, configure these
 // values as owner transactions after L1 starts and before any L2 component does.
-func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth) {
+func configureXLayerFeeMarket(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth) {
 	require := t.Require()
 	client, err := ethclient.DialContext(t.Ctx(), l1EL.UserRPC())
 	require.NoError(err, "dial L1 for XLayer SystemConfig initialization")
@@ -203,21 +203,25 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	}
 
 	// Install the XLayer system predeploys, then finalize the genesis hash exactly
-	// once. Order matters: both predeploys must be present before the single re-pin.
-	// Neither injector re-pins.
+	// once. Order matters: every XLayer predeploy must be present before the single re-pin.
+	// None of the injectors re-pin.
 	injectXLayerGaslessPredeploys(t, l2Net, cfg.LocalContractArtifactsPath) // gasless only, no re-pin
 	injectXLayerTxBlacklist(t, l2Net, cfg.LocalContractArtifactsPath)       // blacklist only, no re-pin
-	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after both
+	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after all predeploys
 
-	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
+	return singleChainRuntimeWorld{
+		L1Network:             l1Net,
+		L2Network:             l2Net,
+		ContractArtifactsPath: cfg.LocalContractArtifactsPath,
+	}
 }
 
 // repinXLayerGenesisL2Hash finalizes the XLayer L2 genesis after all predeploys are written.
 // Adding accounts changes the genesis state root (and therefore the genesis block hash), so the
 // rollup config's genesis L2 hash/number must be re-derived from the mutated genesis block or the
-// consensus client rejects the execution client's genesis. This is genesis finalization — neither a
-// gasless nor a blacklist concern — so it is called exactly once by buildXLayerWorld after both
-// injectors. It nil-guards l2, l2.genesis, and l2.rollupCfg (the original re-pin was protected by
+// consensus client rejects the execution client's genesis. This is genesis finalization, so it is
+// called exactly once by buildXLayerWorld after all XLayer injectors. It nil-guards l2, l2.genesis,
+// and l2.rollupCfg (the original re-pin was protected by
 // injectXLayerGaslessPredeploys's top-of-function nil guard; extracting it must reproduce that or
 // it panics on a nil genesis via ToBlock()).
 func repinXLayerGenesisL2Hash(l2 *L2Network) {
@@ -287,7 +291,7 @@ func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRunti
 
 	runtime := newSingleChainRuntimeWithConfig(t, cfg, singleChainRuntimeSpec{
 		BuildWorld:      buildXLayerWorld,
-		ConfigureL1:     configureXLayerSystemConfig,
+		ConfigureL1:     configureXLayerFeeMarket,
 		StartPrimary:    xlayerSequencerPrimary(producerOpts),
 		StartBatcher:    true,
 		StartProposer:   true,

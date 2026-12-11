@@ -1,5 +1,6 @@
 //! `XLayer` EOA sign-disable policy.
 
+use crate::{api::exec::OpContextTr, xlayer_config::FEATURE_EIP7702_AUTHORITY_GUARD};
 use revm::{
     context_interface::{
         Cfg, ContextTr, Database, JournalTr, Transaction,
@@ -77,6 +78,15 @@ where
     E: From<InvalidTransaction> + From<<J::Database as Database>::Error>,
 {
     let Some(policy) = xlayer_eoa_policy_contract(chain_id) else { return Ok(false) };
+    policy_enabled_at(journal, policy)
+}
+
+/// Returns whether the supplied policy contract has its global switch enabled.
+pub fn policy_enabled_at<J, E>(journal: &mut J, policy: Address) -> Result<bool, E>
+where
+    J: JournalTr,
+    E: From<InvalidTransaction> + From<<J::Database as Database>::Error>,
+{
     let _ = journal.load_account(policy)?;
     Ok(journal.sload(policy, storage_key(ENABLED_SLOT))?.data == U256::from(1))
 }
@@ -88,7 +98,20 @@ where
     E: From<InvalidTransaction> + From<<J::Database as Database>::Error>,
 {
     let Some(policy) = xlayer_eoa_policy_contract(chain_id) else { return Ok(false) };
-    if !policy_enabled::<J, E>(journal, chain_id)? {
+    eoa_sign_disabled_at(journal, policy, account)
+}
+
+/// Returns whether `account` is disabled by the supplied policy contract.
+pub fn eoa_sign_disabled_at<J, E>(
+    journal: &mut J,
+    policy: Address,
+    account: Address,
+) -> Result<bool, E>
+where
+    J: JournalTr,
+    E: From<InvalidTransaction> + From<<J::Database as Database>::Error>,
+{
+    if !policy_enabled_at::<J, E>(journal, policy)? {
         return Ok(false);
     }
     Ok(journal.sload(policy, storage_key(eoa_sign_disabled_key(account)))?.data == U256::from(1))
@@ -96,14 +119,14 @@ where
 
 fn reject_if_authority_disabled<J, E>(
     journal: &mut J,
-    chain_id: u64,
+    policy: Address,
     authority: Address,
 ) -> Result<(), E>
 where
     J: JournalTr,
     E: From<InvalidTransaction> + From<<J::Database as Database>::Error>,
 {
-    if eoa_sign_disabled::<J, E>(journal, chain_id, authority)? {
+    if eoa_sign_disabled_at::<J, E>(journal, policy, authority)? {
         return Err(InvalidTransaction::Str("eoa authorization signer disabled".into()).into());
     }
     Ok(())
@@ -115,20 +138,31 @@ pub fn apply_xlayer_eip7702_auth_list<CTX, ERROR>(
     init_and_floor_gas: &mut InitialAndFloorGas,
 ) -> Result<u64, ERROR>
 where
-    CTX: ContextTr,
+    CTX: OpContextTr,
     ERROR: From<InvalidTransaction> + From<<CTX::Db as Database>::Error>,
 {
     let chain_id = context.cfg().chain_id();
     let is_eip8037 = context.cfg().is_amsterdam_eip8037_enabled();
+    let config = context.chain().xlayer_config.clone();
     let (tx, journal) = context.tx_journal_mut();
 
     if tx.tx_type() != TransactionType::Eip7702 {
         return Ok(0);
     }
 
-    for authorization in tx.authorization_list() {
-        let Some(authority) = authorization.authority() else { continue };
-        reject_if_authority_disabled::<_, ERROR>(journal, chain_id, authority)?;
+    let policy = config.as_ref().and_then(|config| {
+        let (guard_enabled, guard_values) = config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD);
+        guard_enabled
+            .then(|| guard_values.first().map(|value| Address::from_word(*value)))
+            .flatten()
+            .filter(|address| !address.is_zero())
+    });
+
+    if let Some(policy) = policy {
+        for authorization in tx.authorization_list() {
+            let Some(authority) = authorization.authority() else { continue };
+            reject_if_authority_disabled::<_, ERROR>(journal, policy, authority)?;
+        }
     }
 
     let (refunded_accounts, refunded_bytecodes) =
@@ -205,7 +239,7 @@ mod tests {
         assert!(
             reject_if_authority_disabled::<_, TestError>(
                 &mut journal,
-                XLAYER_DEVNET_CHAIN_ID,
+                XLAYER_DEVNET_EOA_POLICY_CONTRACT,
                 authority,
             )
             .is_err()

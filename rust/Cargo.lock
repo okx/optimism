@@ -558,6 +558,7 @@ dependencies = [
  "alloy-hardforks",
  "alloy-op-hardforks",
  "alloy-primitives",
+ "alloy-sol-types",
  "auto_impl",
  "codspeed-criterion-compat",
  "libcrux-ml-dsa",

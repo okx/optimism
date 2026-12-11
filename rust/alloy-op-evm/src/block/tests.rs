@@ -2319,6 +2319,45 @@ mod xlayer_tests {
         AccountInfo { balance: uint!(1_000_000_000_000_000_000_U256), ..Default::default() }
     }
 
+    fn zero_price_gasless_result() -> Result<u64, BlockExecutionError> {
+        let mut db = prepare_jovian_db(0);
+        db.insert_account(
+            XLAYER_DEVNET_GASLESS_CONTRACT,
+            contract_account(&ALLOW_HIGH_GAS_BYTECODE),
+        );
+
+        let op_chain_hardforks = OpChainHardforks::new(
+            OpHardfork::op_mainnet()
+                .into_iter()
+                .chain(vec![(OpHardfork::Jovian, ForkCondition::Timestamp(JOVIAN_TIMESTAMP))]),
+        );
+        let receipt_builder = OpAlloyReceiptBuilder::default();
+        let mut executor = build_executor(
+            &mut db,
+            &receipt_builder,
+            &op_chain_hardforks,
+            1_000_000,
+            JOVIAN_TIMESTAMP,
+            None,
+            HEADER_BASEFEE,
+            Address::ZERO,
+        )
+        .with_gasless_contract(Some(GaslessContract::new(XLAYER_DEVNET_GASLESS_CONTRACT)));
+
+        let tx = recovered_legacy(TxLegacy {
+            gas_limit: 21_000,
+            gas_price: 0,
+            to: TxKind::Call(Address::repeat_byte(0x55)),
+            ..Default::default()
+        });
+        executor.execute_transaction(&tx).map(|gas| gas.tx_gas_used())
+    }
+
+    #[test]
+    fn gasless_uses_existing_devnet_contract_lookup() {
+        assert_eq!(zero_price_gasless_result().unwrap(), 21_000);
+    }
+
     /// The `getGaslessAllowance` whitelist system call must not inflate the transaction's or the
     /// block's reported `gas_used`: it is metered separately and excluded from both counters.
     #[test]

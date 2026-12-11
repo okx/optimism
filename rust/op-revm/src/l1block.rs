@@ -9,6 +9,7 @@ use crate::{
         OPERATOR_FEE_SCALAR_DECIMAL, OPERATOR_FEE_SCALAR_OFFSET, OPERATOR_FEE_SCALARS_SLOT,
     },
     transaction::{OpTxTr, estimate_tx_compressed_size},
+    xlayer_config::XLayerConfigSnapshot,
 };
 use revm::{
     context_interface::cfg::gas::{NON_ZERO_BYTE_MULTIPLIER_ISTANBUL, STANDARD_TOKEN_COST},
@@ -28,7 +29,7 @@ use revm::{
 /// uint64 _sequenceNumber, bytes32 _batcherHash, uint256 _l1FeeOverhead, uint256 _l1FeeScalar)
 ///
 /// For now, we only care about the fields necessary for L1 cost calculation.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct L1BlockInfo {
     /// The L2 block number. If not same as the one in the context,
     /// `L1BlockInfo` is not valid and will be reloaded from the database.
@@ -55,6 +56,30 @@ pub struct L1BlockInfo {
     pub empty_ecotone_scalars: bool,
     /// Last calculated l1 fee cost. Uses as a cache between validation and pre execution stages.
     pub tx_l1_cost: Option<U256>,
+    /// Raw `XLayer` feature and precompile flag words snapshotted when this block EVM was created.
+    ///
+    /// `None` means the snapshot could not be read and is a fatal config error. A zero-state
+    /// legacy snapshot is represented by `Some(XLayerConfigSnapshot::default())`.
+    pub xlayer_config: Option<XLayerConfigSnapshot>,
+}
+
+impl Default for L1BlockInfo {
+    fn default() -> Self {
+        Self {
+            l2_block: None,
+            l1_base_fee: U256::ZERO,
+            l1_fee_overhead: None,
+            l1_base_fee_scalar: U256::ZERO,
+            l1_blob_base_fee: None,
+            l1_blob_base_fee_scalar: None,
+            operator_fee_scalar: None,
+            operator_fee_constant: None,
+            da_footprint_gas_scalar: None,
+            empty_ecotone_scalars: false,
+            tx_l1_cost: None,
+            xlayer_config: Some(XLayerConfigSnapshot::default()),
+        }
+    }
 }
 
 impl L1BlockInfo {
@@ -166,6 +191,19 @@ impl L1BlockInfo {
         }
 
         Ok(out)
+    }
+
+    /// Reloads OP L1 block fields while preserving the block-scoped `XLayer` config snapshot.
+    pub fn try_reload_preserving_xlayer_config<DB: Database>(
+        &mut self,
+        db: &mut DB,
+        l2_block: U256,
+        spec_id: OpSpecId,
+    ) -> Result<(), DB::Error> {
+        let xlayer_config = self.xlayer_config.take();
+        *self = Self::try_fetch(db, l2_block, spec_id)?;
+        self.xlayer_config = xlayer_config;
+        Ok(())
     }
 
     /// Calculate the operator fee for executing this transaction.

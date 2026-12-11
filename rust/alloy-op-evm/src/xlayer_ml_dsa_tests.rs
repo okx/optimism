@@ -14,7 +14,12 @@ use alloy_evm::{
     precompiles::{Precompile, PrecompileInput},
 };
 use alloy_primitives::{Address, U256};
-use op_revm::{OpSpecId, precompiles::OpPrecompiles, xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID};
+use op_revm::{
+    OpSpecId,
+    precompiles::OpPrecompiles,
+    xlayer_config::{FEATURE_ML_DSA, XLayerConfigSnapshot},
+    xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
+};
 use revm::{
     context::{BlockEnv, CfgEnv},
     database::InMemoryDB,
@@ -45,6 +50,10 @@ fn call_ml_dsa(spec: OpSpecId, data: &[u8], gas: u64) -> PrecompileResult {
 /// Like the SLH-DSA precompile, the verifier is registered on every spec, not gated by a fork.
 #[test]
 fn ml_dsa_is_registered_for_every_spec() {
+    let config = XLayerConfigSnapshot {
+        feature_words: vec![U256::from(1u8) << FEATURE_ML_DSA],
+        feature_values: Default::default(),
+    };
     for spec in [
         OpSpecId::BEDROCK,
         OpSpecId::ECOTONE,
@@ -61,7 +70,7 @@ fn ml_dsa_is_registered_for_every_spec() {
                 .is_none(),
             "{spec:?}"
         );
-        let precompiles = XLayerPrecompiles::new(spec).into_inner();
+        let precompiles = XLayerPrecompiles::new(spec, Some(&config)).into_inner();
         let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
         assert_eq!(
             precompile.precompile_id(),

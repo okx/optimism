@@ -20,7 +20,7 @@ pub mod error;
 pub use error::{OpTxError, map_op_err};
 
 use alloy_evm::{Database, Evm, EvmEnv, EvmFactory, IntoTxEnv, precompiles::PrecompilesMap};
-use alloy_primitives::{Address, Bytes, keccak256};
+use alloy_primitives::{Address, Bytes, U256, keccak256};
 use core::{
     fmt::Debug,
     marker::PhantomData,
@@ -32,6 +32,8 @@ use op_revm::{
     handler::OpHandler,
     precompiles::OpPrecompiles,
     transaction::OpTxTr,
+    xlayer_config::{FEATURE_CONFIG_ENABLED, LEGACY_FEATURE_BITS, read_config_snapshot},
+    xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
 };
 use revm::{
     Context, ExecuteEvm, InspectEvm, Inspector, Journal, MainContext, SystemCallEvm,
@@ -47,6 +49,8 @@ use revm::{
 
 pub mod tx;
 pub use tx::OpTx;
+
+mod xlayer_config_precompile;
 
 pub mod block;
 pub use block::{
@@ -68,6 +72,31 @@ pub mod xlayer_slh_dsa;
 
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
+
+fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64) -> L1BlockInfo {
+    let mut chain = L1BlockInfo::default();
+    if !matches!(
+        chain_id,
+        XLAYER_DEVNET_CHAIN_ID | XLAYER_TESTNET_CHAIN_ID | XLAYER_MAINNET_CHAIN_ID
+    ) {
+        return chain;
+    }
+
+    let mut snapshot = match read_config_snapshot(db) {
+        Ok(snapshot) => snapshot,
+        Err(_) => {
+            chain.xlayer_config = None;
+            return chain;
+        }
+    };
+
+    if !snapshot.feature_enabled(FEATURE_CONFIG_ENABLED).0 {
+        snapshot.feature_words = alloc::vec![U256::from(LEGACY_FEATURE_BITS)];
+    }
+
+    chain.xlayer_config = Some(snapshot);
+    chain
+}
 
 /// OP EVM implementation.
 ///
@@ -210,6 +239,10 @@ impl<DB: Database, I, P, Tx> post_exec::PostExecEvm for OpEvm<DB, I, P, Tx>
 where
     Self: Evm,
 {
+    fn xlayer_config(&self) -> Option<op_revm::xlayer_config::XLayerConfigSnapshot> {
+        self.ctx().chain.xlayer_config.clone()
+    }
+
     fn begin_post_exec_tx(&mut self, ctx: post_exec::PostExecTxContext) {
         Self::begin_post_exec_tx(self, ctx);
     }
@@ -231,6 +264,16 @@ impl<Tx> post_exec::PostExecEvmFactoryHooks for OpEvmFactory<Tx>
 where
     Tx: IntoTxEnv<Tx> + Into<OpTransaction<TxEnv>> + Default + Clone + Debug,
 {
+    fn xlayer_config<DB, I>(
+        evm: &Self::Evm<DB, I>,
+    ) -> Option<op_revm::xlayer_config::XLayerConfigSnapshot>
+    where
+        DB: Database,
+        I: Inspector<Self::Context<DB>>,
+    {
+        <Self::Evm<DB, I> as post_exec::PostExecEvm>::xlayer_config(evm)
+    }
+
     fn begin_post_exec_tx<DB, I>(evm: &mut Self::Evm<DB, I>, ctx: post_exec::PostExecTxContext)
     where
         DB: Database,
@@ -378,6 +421,10 @@ where
     ) -> Result<ResultAndState<Self::HaltReason>, Self::Error> {
         self.last_tx_post_exec_result = post_exec::PostExecExecutedTx::default();
 
+        if self.ctx().chain.xlayer_config.is_none() {
+            return Err(EVMError::Custom("XLayer config state read failed".into()));
+        }
+
         let op_tx = OpTx(tx.into());
 
         // A gasless transaction must bypass ONLY the EIP-1559 base-fee validation
@@ -520,39 +567,47 @@ where
 
     fn create_evm<DB: Database>(
         &self,
-        db: DB,
+        mut db: DB,
         input: EvmEnv<OpSpecId, BlockEnv>,
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
+        let chain_id = input.cfg_env.chain_id;
+        let chain = load_xlayer_evm_config(&mut db, chain_id);
+        let precompiles =
+            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
-            .with_chain(L1BlockInfo::default())
+            .with_chain(chain)
             .with_db(db)
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(NoOpInspector {})
-            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
+            .with_precompiles(precompiles);
 
         OpEvm::new(inner, false)
     }
 
     fn create_evm_with_inspector<DB: Database, I: Inspector<Self::Context<DB>>>(
         &self,
-        db: DB,
+        mut db: DB,
         input: EvmEnv<OpSpecId, BlockEnv>,
         inspector: I,
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
+        let chain_id = input.cfg_env.chain_id;
+        let chain = load_xlayer_evm_config(&mut db, chain_id);
+        let precompiles =
+            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
-            .with_chain(L1BlockInfo::default())
+            .with_chain(chain)
             .with_db(db)
             .with_block(input.block_env)
             .with_cfg(input.cfg_env)
             .build_op_with_inspector(inspector)
-            .with_precompiles(XLayerPrecompiles::new(spec_id).into_inner());
+            .with_precompiles(precompiles);
 
         OpEvm::new(inner, true)
     }
@@ -560,6 +615,9 @@ where
 
 #[cfg(test)]
 mod xlayer_blacklist_tests;
+
+#[cfg(test)]
+mod xlayer_config_tests;
 
 #[cfg(test)]
 mod xlayer_eoa_policy_tests;
