@@ -2,7 +2,6 @@ package sysgo
 
 import (
 	"math/big"
-	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -11,7 +10,6 @@ import (
 	"github.com/ethereum/go-ethereum/ethclient"
 
 	"github.com/ethereum-optimism/optimism/op-chain-ops/devkeys"
-	"github.com/ethereum-optimism/optimism/op-chain-ops/foundry"
 	"github.com/ethereum-optimism/optimism/op-devstack/devtest"
 	bindings "github.com/ethereum-optimism/optimism/op-e2e/bindings"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/intentbuilder"
@@ -74,7 +72,7 @@ func WithXLayerL2GenesisHeight(height uint64) DeployerOption {
 }
 
 // WithXLayerFeeMarketConfig configures the L2 genesis half of XLayer's toolkit
-// fee market. configureXLayerSystemConfig applies the matching values through
+// fee market. configureXLayerFeeMarket applies the matching values through
 // the typed L1 SystemConfig API before any L2 components start.
 func WithXLayerFeeMarketConfig() DeployerOption {
 	return func(_ devtest.T, _ devkeys.Keys, builder intentbuilder.Builder) {
@@ -96,7 +94,7 @@ func WithXLayerFeeMarketConfig() DeployerOption {
 	}
 }
 
-// configureXLayerSystemConfig applies the L1 half of XLayer's fee-market
+// configureXLayerFeeMarket applies the L1 half of XLayer's fee-market
 // configuration through SystemConfig's typed owner API.
 //
 // UPSTREAM(optimism): DeployOPChainInput currently initializes only the Ecotone
@@ -104,7 +102,7 @@ func WithXLayerFeeMarketConfig() DeployerOption {
 // scalar are not part of the typed OPCM deployment input, despite being present
 // in ChainIntent. Until that initialization path is extended, configure these
 // values as owner transactions after L1 starts and before any L2 component does.
-func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth) {
+func configureXLayerFeeMarket(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth) {
 	require := t.Require()
 	client, err := ethclient.DialContext(t.Ctx(), l1EL.UserRPC())
 	require.NoError(err, "dial L1 for XLayer SystemConfig initialization")
@@ -112,61 +110,11 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 
 	systemConfig, err := bindings.NewSystemConfig(world.L2Network.deployment.SystemConfigProxyAddr(), client)
 	require.NoError(err, "bind XLayer SystemConfig")
-	portal, err := systemConfig.OptimismPortal(&bind.CallOpts{Context: t.Ctx()})
-	require.NoError(err, "read XLayer OptimismPortal")
 	ownerKey, err := keys.Secret(devkeys.SystemConfigOwner.Key(world.L2Network.ChainID().ToBig()))
 	require.NoError(err, "derive XLayer SystemConfig owner key")
 	owner := crypto.PubkeyToAddress(ownerKey.PublicKey)
 	nonce, err := client.PendingNonceAt(t.Ctx(), owner)
 	require.NoError(err, "read XLayer SystemConfig owner nonce")
-	require.Equal(uint64(0), nonce, "XLayerSystemConfig must be deployed from the owner's first nonce")
-
-	artifactPath := ""
-	if world.ContractArtifactsPath != "" {
-		artifactPath = filepath.Join(
-			world.ContractArtifactsPath,
-			"XLayerSystemConfig.sol",
-			"XLayerSystemConfig.json",
-		)
-	} else {
-		contracts, err := contractPaths()
-		require.NoError(err, "find XLayer contract artifacts")
-		artifactPath = filepath.Join(
-			contracts.FoundryArtifacts,
-			"XLayerSystemConfig.sol",
-			"XLayerSystemConfig.json",
-		)
-	}
-	artifact, err := foundry.ReadArtifact(artifactPath)
-	require.NoError(err, "read XLayerSystemConfig artifact")
-	deployOpts, err := bind.NewKeyedTransactorWithChainID(ownerKey, world.L1Network.ChainID().ToBig())
-	require.NoError(err, "create XLayerSystemConfig deploy signer")
-	deployOpts.Context = t.Ctx()
-	deployOpts.Nonce = new(big.Int).SetUint64(nonce)
-	deployOpts.GasLimit = 3_000_000
-	configAddr, deployTx, _, err := bind.DeployContract(deployOpts, artifact.ABI, artifact.Bytecode.Object, client)
-	require.NoError(err, "deploy XLayerSystemConfig")
-	require.Equal(crypto.CreateAddress(owner, nonce), configAddr, "XLayerSystemConfig address must match L2 authorization")
-	_, err = wait.ForReceiptOK(t.Ctx(), client, deployTx.Hash())
-	require.NoError(err, "wait for XLayerSystemConfig deployment")
-
-	initOpts, err := bind.NewKeyedTransactorWithChainID(ownerKey, world.L1Network.ChainID().ToBig())
-	require.NoError(err, "create XLayerSystemConfig initialize signer")
-	initOpts.Context = t.Ctx()
-	initOpts.Nonce = new(big.Int).SetUint64(nonce + 1)
-	initOpts.GasLimit = 3_000_000
-	config := bind.NewBoundContract(configAddr, artifact.ABI, client, client, client)
-	initTx, err := config.Transact(
-		initOpts,
-		"initialize",
-		owner,
-		portal,
-		new(big.Int).SetUint64(world.L2Network.ChainID().ToBig().Uint64()),
-	)
-	require.NoError(err, "initialize XLayerSystemConfig")
-	_, err = wait.ForReceiptOK(t.Ctx(), client, initTx.Hash())
-	require.NoError(err, "wait for XLayerSystemConfig initialization")
-	nonce += 2
 
 	type systemConfigCall struct {
 		name string
@@ -259,11 +207,7 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	// None of the injectors re-pin.
 	injectXLayerGaslessPredeploys(t, l2Net, cfg.LocalContractArtifactsPath) // gasless only, no re-pin
 	injectXLayerTxBlacklist(t, l2Net, cfg.LocalContractArtifactsPath)       // blacklist only, no re-pin
-	systemConfigOwnerKey, err := keys.Secret(devkeys.SystemConfigOwner.Key(l2ID.ToBig()))
-	t.Require().NoError(err, "derive XLayer SystemConfig owner for config-state authorization")
-	configStateAuthorizedL1 := crypto.CreateAddress(crypto.PubkeyToAddress(systemConfigOwnerKey.PublicKey), 0)
-	injectXLayerConfigState(t, l2Net, cfg.LocalContractArtifactsPath, configStateAuthorizedL1)
-	repinXLayerGenesisL2Hash(l2Net) // exactly once, after all predeploys
+	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after all predeploys
 
 	return singleChainRuntimeWorld{
 		L1Network:             l1Net,
@@ -347,7 +291,7 @@ func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRunti
 
 	runtime := newSingleChainRuntimeWithConfig(t, cfg, singleChainRuntimeSpec{
 		BuildWorld:      buildXLayerWorld,
-		ConfigureL1:     configureXLayerSystemConfig,
+		ConfigureL1:     configureXLayerFeeMarket,
 		StartPrimary:    xlayerSequencerPrimary(producerOpts),
 		StartBatcher:    true,
 		StartProposer:   true,

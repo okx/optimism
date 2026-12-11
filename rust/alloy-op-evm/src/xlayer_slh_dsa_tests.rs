@@ -17,6 +17,12 @@ use alloy_evm::{
     precompiles::{Precompile, PrecompileInput},
 };
 use alloy_primitives::{B256, TxKind, U256, hex, keccak256};
+use op_revm::{
+    xlayer_config::{
+        FEATURE_SLH_DSA, FEATURE_WORDS_LABEL, XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
+    },
+    xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
+};
 use revm::{
     context::{BlockEnv, CfgEnv, TxEnv},
     context_interface::result::{ExecutionResult, Output},
@@ -255,7 +261,7 @@ fn insufficient_gas_is_out_of_gas() {
 
 /// Calls the precompile registered by the EVM, as the interpreter would.
 fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
-    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env());
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(config_db(), env());
     let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
     let precompile = precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).unwrap();
     precompile
@@ -274,16 +280,29 @@ fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
 }
 
 fn env() -> EvmEnv<OpSpecId, BlockEnv> {
-    let cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
+    let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
+    cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
     EvmEnv::new(cfg, BlockEnv { gas_limit: 5_000_000, ..Default::default() })
+}
+
+fn config_db() -> InMemoryDB {
+    let mut db = InMemoryDB::default();
+    let slot = U256::from_be_bytes(keccak256(FEATURE_WORDS_LABEL).0);
+    db.insert_account_storage(XLAYER_CONFIG_STATE, slot, U256::from(1u8) << FEATURE_SLH_DSA)
+        .unwrap();
+    db
 }
 
 // --- registration -------------------------------------------------------------------------------
 
 #[test]
 fn precompile_is_registered_for_every_spec() {
+    let config = XLayerConfigSnapshot {
+        feature_words: vec![U256::from(1u8) << FEATURE_SLH_DSA],
+        feature_values: Default::default(),
+    };
     for spec in [OpSpecId::BEDROCK, OpSpecId::ECOTONE, OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
-        let precompiles = XLayerPrecompiles::new(spec).into_inner();
+        let precompiles = XLayerPrecompiles::new(spec, Some(&config)).into_inner();
         assert!(
             precompiles.addresses().any(|address| *address == SLH_DSA_PRECOMPILE_ADDRESS),
             "{spec:?}"
@@ -315,7 +334,7 @@ fn call_precompile(data: Vec<u8>) -> Bytes {
         },
         ..Default::default()
     });
-    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env());
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(config_db(), env());
     match evm.transact_raw(tx).expect("tx must execute").result {
         ExecutionResult::Success { output: Output::Call(bytes), .. } => bytes,
         other => panic!("unexpected execution result: {other:?}"),

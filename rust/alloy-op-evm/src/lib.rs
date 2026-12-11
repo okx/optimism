@@ -20,7 +20,7 @@ pub mod error;
 pub use error::{OpTxError, map_op_err};
 
 use alloy_evm::{Database, Evm, EvmEnv, EvmFactory, IntoTxEnv, precompiles::PrecompilesMap};
-use alloy_primitives::{Address, Bytes, keccak256};
+use alloy_primitives::{Address, Bytes, U256, keccak256};
 use core::{
     fmt::Debug,
     marker::PhantomData,
@@ -32,12 +32,8 @@ use op_revm::{
     handler::OpHandler,
     precompiles::OpPrecompiles,
     transaction::OpTxTr,
-    xlayer_config::{
-        FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_ADDRESS_FORCE_TX_BLACKLIST_SLOT,
-        FEATURE_FORCE_TX_BLACKLIST, FEATURE_GASLESS, PRECOMPILE_ECRECOVER_POLICY,
-        read_config_snapshot, read_feature_address,
-    },
-    xlayer_eoa_policy::xlayer_eoa_policy_contract,
+    xlayer_config::{FEATURE_CONFIG_ENABLED, LEGACY_FEATURE_BITS, read_config_snapshot},
+    xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
 };
 use revm::{
     Context, ExecuteEvm, InspectEvm, Inspector, Journal, MainContext, SystemCallEvm,
@@ -53,6 +49,8 @@ use revm::{
 
 pub mod tx;
 pub use tx::OpTx;
+
+mod xlayer_config_precompile;
 
 pub mod block;
 pub use block::{
@@ -74,37 +72,29 @@ pub mod xlayer_slh_dsa;
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
-fn load_xlayer_evm_config<DB: Database>(
-    db: &mut DB,
-    chain_id: u64,
-) -> (L1BlockInfo, Option<Address>) {
+fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64) -> L1BlockInfo {
     let mut chain = L1BlockInfo::default();
-    let snapshot = match read_config_snapshot(db) {
+    if !matches!(
+        chain_id,
+        XLAYER_DEVNET_CHAIN_ID | XLAYER_TESTNET_CHAIN_ID | XLAYER_MAINNET_CHAIN_ID
+    ) {
+        return chain;
+    }
+
+    let mut snapshot = match read_config_snapshot(db) {
         Ok(snapshot) => snapshot,
         Err(_) => {
             chain.xlayer_config = None;
-            return (chain, None);
+            return chain;
         }
     };
 
-    let legacy = !snapshot.config_enabled();
-    let eoa_policy_precompile_enabled = snapshot.precompile_enabled(PRECOMPILE_ECRECOVER_POLICY);
+    if !snapshot.feature_enabled(FEATURE_CONFIG_ENABLED).0 {
+        snapshot.feature_words = alloc::vec![U256::from(LEGACY_FEATURE_BITS)];
+    }
+
     chain.xlayer_config = Some(snapshot);
-    let eoa_policy = if legacy {
-        xlayer_eoa_policy_contract(chain_id)
-    } else if eoa_policy_precompile_enabled {
-        match read_feature_address(db, FEATURE_ADDRESS_EOA_POLICY_SLOT) {
-            Ok(address) if !address.is_zero() => Some(address),
-            Ok(_) => None,
-            Err(_) => {
-                chain.xlayer_config = None;
-                None
-            }
-        }
-    } else {
-        None
-    };
-    (chain, eoa_policy)
+    chain
 }
 
 /// OP EVM implementation.
@@ -229,29 +219,13 @@ impl<DB: Database, I, P, Tx> OpEvm<DB, I, P, Tx> {
         self.inner.0.inspector.seed_warming_state(state);
     }
 
-    fn blacklist_contract(
-        &mut self,
-    ) -> Result<Option<TxBlacklistContract>, EVMError<DB::Error, OpTxError>> {
+    fn blacklist_contract(&self) -> Option<TxBlacklistContract> {
         #[cfg(test)]
         if let Some(contract) = self.test_blacklist_contract {
-            return Ok(Some(contract));
+            return Some(contract);
         }
 
-        if let Some(config) = self.ctx().chain.xlayer_config.as_ref() {
-            if config.config_enabled() {
-                if !config.feature_enabled(FEATURE_FORCE_TX_BLACKLIST) {
-                    return Ok(None);
-                }
-                let address = read_feature_address(
-                    &mut self.ctx_mut().journaled_state.database,
-                    FEATURE_ADDRESS_FORCE_TX_BLACKLIST_SLOT,
-                )
-                .map_err(EVMError::Database)?;
-                return Ok((address != Address::ZERO).then(|| TxBlacklistContract::new(address)));
-            }
-        }
-
-        Ok(block::xlayer_blacklist_contract(self.ctx().cfg.chain_id).map(TxBlacklistContract::new))
+        block::xlayer_blacklist_contract(self.ctx().cfg.chain_id).map(TxBlacklistContract::new)
     }
 
     #[cfg(test)]
@@ -451,23 +425,6 @@ where
         }
 
         let op_tx = OpTx(tx.into());
-        if op_tx.is_gasless {
-            let config = self.ctx().chain.xlayer_config.clone();
-            if let Some(config) = config.as_ref() {
-                if config.config_enabled() {
-                    let address = read_feature_address(
-                        &mut self.ctx_mut().journaled_state.database,
-                        op_revm::xlayer_config::FEATURE_ADDRESS_GASLESS_SLOT,
-                    )
-                    .map_err(EVMError::Database)?;
-                    if !config.feature_enabled(FEATURE_GASLESS) || address.is_zero() {
-                        return Err(EVMError::Transaction(OpTxError(OpTransactionError::Base(
-                            InvalidTransaction::Str("gasless not enabled".into()),
-                        ))));
-                    }
-                }
-            }
-        }
 
         // A gasless transaction must bypass ONLY the EIP-1559 base-fee validation
         // (`max_fee_per_gas >= block.basefee`). We do this by temporarily enabling the revm
@@ -485,11 +442,10 @@ where
         });
 
         let track_post_exec = self.post_exec_tracking_active;
-        let blacklist_result = match self.blacklist_contract() {
-            Ok(Some(contract)) => self.intercept_blacklisted_deposit(&op_tx, contract),
-            Ok(None) => Ok(None),
-            Err(error) => Err(error),
-        };
+        let blacklist_result = self
+            .blacklist_contract()
+            .map(|contract| self.intercept_blacklisted_deposit(&op_tx, contract))
+            .unwrap_or(Ok(None));
 
         let result = match blacklist_result {
             Ok(Some(result)) => Ok(result),
@@ -615,9 +571,9 @@ where
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
         let chain_id = input.cfg_env.chain_id;
-        let (chain, eoa_policy) = load_xlayer_evm_config(&mut db, chain_id);
+        let chain = load_xlayer_evm_config(&mut db, chain_id);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref(), eoa_policy).into_inner();
+            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -639,9 +595,9 @@ where
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
         let chain_id = input.cfg_env.chain_id;
-        let (chain, eoa_policy) = load_xlayer_evm_config(&mut db, chain_id);
+        let chain = load_xlayer_evm_config(&mut db, chain_id);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref(), eoa_policy).into_inner();
+            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))

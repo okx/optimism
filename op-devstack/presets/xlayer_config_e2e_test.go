@@ -136,25 +136,48 @@ func submitGaslessTx(
 	return signed, nil
 }
 
-func waitForVersion(
+type featureAddress struct {
+	BitIndex *big.Int   `abi:"bitIndex"`
+	Values   [][32]byte `abi:"values"`
+}
+
+func waitForFeatureEnabled(
 	t devtest.T,
 	contract *bind.BoundContract,
-	targetVersion int64,
-) *big.Int {
+	featureBit int64,
+	expected bool,
+) {
 	deadline := time.Now().Add(configTestTimeout)
 	for time.Now().Before(deadline) {
 		var values []any
-		err := contract.Call(&bind.CallOpts{Context: t.Ctx()}, &values, "configVersion")
-		t.Require().NoError(err, "read config version")
-		current, ok := values[0].(*big.Int)
-		t.Require().True(ok, "decode config version")
-		if current.Cmp(big.NewInt(targetVersion)) >= 0 {
-			return current
+		err := contract.Call(&bind.CallOpts{Context: t.Ctx()}, &values, "getFeatureEnabled", big.NewInt(featureBit))
+		t.Require().NoError(err, "read feature state")
+		enabled, ok := values[0].(bool)
+		t.Require().True(ok, "decode feature state")
+		if enabled == expected {
+			return
 		}
 		time.Sleep(250 * time.Millisecond)
 	}
-	t.Require().Fail("timed out waiting for config version")
-	return nil
+	t.Require().Fail("timed out waiting for feature state")
+}
+
+func sendFeatureBits(
+	t devtest.T,
+	client *ethclient.Client,
+	key *ecdsa.PrivateKey,
+	artifact *foundry.Artifact,
+	featureBits *big.Int,
+	policy common.Address,
+) {
+	word := new(big.Int).Set(featureBits)
+	word.SetBit(word, 0, 1)
+	policyValue := [32]byte(common.BytesToHash(common.LeftPadBytes(policy.Bytes(), 32)))
+	addresses := []featureAddress{{
+		BitIndex: big.NewInt(5),
+		Values:   [][32]byte{policyValue},
+	}}
+	sendOwnerConfig(t, client, key, artifact, "setConfig", []*big.Int{word}, addresses)
 }
 
 func configArtifact(t devtest.T, artifactsDir, path string) *foundry.Artifact {
@@ -270,28 +293,22 @@ func configTestPaths(t devtest.T) (binary, artifacts string) {
 	return binary, artifacts
 }
 
-func transactL1Config(
+func sendOwnerConfig(
 	t devtest.T,
-	l1 *ethclient.Client,
-	contract *bind.BoundContract,
+	l2 *ethclient.Client,
 	key *ecdsa.PrivateKey,
-	chainID *big.Int,
+	artifact *foundry.Artifact,
 	method string,
 	args ...any,
 ) {
-	nonce, err := l1.PendingNonceAt(t.Ctx(), crypto.PubkeyToAddress(key.PublicKey))
-	t.Require().NoError(err, "read L1 transaction nonce")
-	opts, err := bind.NewKeyedTransactorWithChainID(key, chainID)
-	t.Require().NoError(err, "create L1 config signer")
-	opts.Context = t.Ctx()
-	opts.Nonce = new(big.Int).SetUint64(nonce)
-	opts.GasLimit = configTestGasLimit
-	tx, err := contract.Transact(opts, method, args...)
-	t.Require().NoError(err, "submit %s", method)
-	waitMined(t, l1, tx)
+	data, err := artifact.ABI.Pack(method, args...)
+	t.Require().NoError(err, "pack %s", method)
+	tx, err := submitL2Call(t, l2, key, sysgo.XLayerConfig, data)
+	t.Require().NoError(err, "submit %s from XLayerConfig owner", method)
+	waitMined(t, l2, tx)
 }
 
-func TestXLayerConfigStateFeatureGates(t *testing.T) {
+func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	if os.Getenv("RUST_BINARY_PATH_OP_RETH") == "" || os.Getenv("XLAYER_E2E_ARTIFACTS") == "" {
 		t.Skip("set RUST_BINARY_PATH_OP_RETH and XLAYER_E2E_ARTIFACTS to run the XLayer config devnet test")
 	}
@@ -302,6 +319,11 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 		presets.WithLocalContractSourcesAt(artifactsDir),
 		presets.WithOpRethOption(sysgo.OpRethWithExtraArgs("--rollup.allow-gasless")),
 		presets.WithDeployerOptions(func(t devtest.T, keys devkeys.Keys, builder intentbuilder.Builder) {
+			owner, err := keys.Address(devkeys.SystemConfigOwner.Key(big.NewInt(195)))
+			t.Require().NoError(err, "derive XLayer SystemConfig owner")
+			for _, l2 := range builder.L2s() {
+				l2.WithPrefundedAccount(owner, *eth.OneEther.ToU256())
+			}
 			for keyID := configTestOwnerKey; keyID <= configTestOwnerKey+6; keyID++ {
 				owner, err := keys.Address(keyID)
 				t.Require().NoError(err, "derive config-test owner")
@@ -314,9 +336,6 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	t.Setenv("RUST_BINARY_PATH_OP_RETH", binary)
 	sys := presets.NewXLayer(dt, opts...)
 
-	l1, err := ethclient.DialContext(dt.Ctx(), sys.L1EL.Escape().UserRPC())
-	dt.Require().NoError(err, "dial L1")
-	t.Cleanup(l1.Close)
 	l2, err := ethclient.DialContext(dt.Ctx(), sys.L2EL.Escape().UserRPC())
 	dt.Require().NoError(err, "dial L2")
 	t.Cleanup(l2.Close)
@@ -324,30 +343,47 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	keys := sys.L2Chain.Escape().Keys()
 	ownerKey := keys.Secret(devkeys.SystemConfigOwner.Key(sys.L2Chain.ChainID().ToBig()))
 	owner := crypto.PubkeyToAddress(ownerKey.PublicKey)
-	l1ChainID, err := l1.ChainID(dt.Ctx())
-	dt.Require().NoError(err, "read L1 chain ID")
 
-	cfgArtifact := configArtifact(dt, artifactsDir, "XLayerSystemConfig.sol/XLayerSystemConfig.json")
-	configContract := bind.NewBoundContract(crypto.CreateAddress(owner, 0), cfgArtifact.ABI, l1, l1, l1)
-	stateArtifact := configArtifact(dt, artifactsDir, "XLayerConfigState.sol/XLayerConfigState.json")
-	stateContract := bind.NewBoundContract(sysgo.XLayerConfigState, stateArtifact.ABI, l2, l2, l2)
+	stateArtifact := configArtifact(dt, artifactsDir, sysgo.XLayerConfigArtifact)
+	stateContract := bind.NewBoundContract(sysgo.XLayerConfig, stateArtifact.ABI, l2, l2, l2)
 
-	version := waitForVersion(dt, stateContract, 1)
-	var featureValues []any
-	dt.Require().NoError(stateContract.Call(
-		&bind.CallOpts{Context: dt.Ctx()},
-		&featureValues,
-		"featureWord",
-		big.NewInt(0),
-	))
-	featureWord, ok := featureValues[0].(*big.Int)
-	dt.Require().True(ok, "decode feature word")
-	dt.Require().Equal(uint(1), featureWord.Bit(0), "config must be enabled")
-	dt.Require().Equal(uint(1), featureWord.Bit(1), "gasless baseline must be enabled")
-	dt.Require().Equal(uint(1), featureWord.Bit(2), "blacklist baseline must be enabled")
+	var ownerValues []any
+	dt.Require().NoError(stateContract.Call(&bind.CallOpts{Context: dt.Ctx()}, &ownerValues, "owner"))
+	initialOwner, ok := ownerValues[0].(common.Address)
+	dt.Require().True(ok, "decode initial owner")
+	dt.Require().Equal(owner, initialOwner, "precompile must expose the hardcoded initial owner")
+
+	// Empty config storage has global bit 0 disabled, so ML-DSA and SLH-DSA follow legacy defaults.
+	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: owner, To: &configTestMLDSAAddress}, nil)
+	dt.Require().Error(err, "legacy default must register ML-DSA")
+	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: owner, To: &configTestSLHDSAAddress}, nil)
+	dt.Require().NoError(err, "legacy default must register SLH-DSA")
 
 	gaslessOwnerKey := keys.Secret(configTestOwnerKey)
 	gaslessOwner := crypto.PubkeyToAddress(gaslessOwnerKey.PublicKey)
+	policyArtifact := configArtifact(dt, artifactsDir, "XLayerEoaPolicyMock.sol/XLayerEoaPolicyMock.json")
+	verifierArtifact := configArtifact(dt, artifactsDir, "XLayerEcrecoverVerifierMock.sol/XLayerEcrecoverVerifierMock.json")
+	policy := deployArtifact(dt, l2, gaslessOwnerKey, policyArtifact)
+	verifier := deployArtifact(dt, l2, gaslessOwnerKey, verifierArtifact)
+	sendL2Call(dt, l2, gaslessOwnerKey, policy, configTestSelector("initialize()"))
+
+	// The bootstrap EOA performs the one-time config distribution directly on L2.
+	policyValue := [32]byte(common.BytesToHash(common.LeftPadBytes(policy.Bytes(), 32)))
+	oneTimeFeatureAddresses := []featureAddress{{
+		BitIndex: big.NewInt(5),
+		Values:   [][32]byte{policyValue},
+	}}
+	sendOwnerConfig(
+		dt,
+		l2,
+		ownerKey,
+		stateArtifact,
+		"setConfig",
+		[]*big.Int{big.NewInt(1)},
+		oneTimeFeatureAddresses,
+	)
+	waitForFeatureEnabled(dt, stateContract, 0, true)
+
 	for _, call := range [][]byte{
 		packAddressCall("initialize(address)", gaslessOwner),
 		packBoolCall("setGaslessEnabled(bool)", true),
@@ -360,29 +396,20 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	dt.Require().NoError(err, "submit gasless transaction")
 	waitMined(dt, l2, gaslessTx)
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setPrecompileEnabled", big.NewInt(1), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(1<<3), policy)
+	waitForFeatureEnabled(dt, stateContract, 3, true)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
 	dt.Require().Error(err, "registered ML-DSA precompile must return its stub error")
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setPrecompileEnabled", big.NewInt(1), false)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(0), policy)
+	waitForFeatureEnabled(dt, stateContract, 3, false)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
 	dt.Require().NoError(err, "unregistered ML-DSA address must behave as an empty account")
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setPrecompileEnabled", big.NewInt(2), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt(1<<4), policy)
+	waitForFeatureEnabled(dt, stateContract, 4, true)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestSLHDSAAddress}, nil)
-	dt.Require().Error(err, "registered SLH-DSA precompile must return its stub error")
-
-	policyArtifact := configArtifact(dt, artifactsDir, "XLayerEoaPolicyMock.sol/XLayerEoaPolicyMock.json")
-	verifierArtifact := configArtifact(dt, artifactsDir, "XLayerEcrecoverVerifierMock.sol/XLayerEcrecoverVerifierMock.json")
-	policy := deployArtifact(dt, l2, gaslessOwnerKey, policyArtifact)
-	verifier := deployArtifact(dt, l2, gaslessOwnerKey, verifierArtifact)
-	sendL2Call(dt, l2, gaslessOwnerKey, policy, configTestSelector("initialize()"))
+	dt.Require().NoError(err, "registered SLH-DSA precompile call must succeed")
 
 	senderAKey := keys.Secret(configTestOwnerKey + 1)
 	senderBKey := keys.Secret(configTestOwnerKey + 2)
@@ -397,17 +424,12 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	disableCall = append(disableCall, common.LeftPadBytes([]byte{1}, 32)...)
 	sendL2Call(dt, l2, gaslessOwnerKey, policy, disableCall)
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureAddress", big.NewInt(2), policy)
-	version = waitForVersion(dt, stateContract, version.Int64())
-
 	normalTx, err := submitL2Call(dt, l2, senderAKey, configTestGaslessTarget, nil)
 	dt.Require().NoError(err, "EOA policy-off transaction must be accepted")
 	waitMined(dt, l2, normalTx)
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(3), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt((1<<4)|(1<<5)), policy)
+	waitForFeatureEnabled(dt, stateContract, 5, true)
 	blockedTx, err := submitL2Call(dt, l2, senderBKey, configTestGaslessTarget, nil)
 	if err == nil {
 		waitCtx, cancel := context.WithTimeout(dt.Ctx(), 3*time.Second)
@@ -416,6 +438,14 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 		dt.Require().Error(waitErr, "EOA policy transaction must not be mined")
 		dt.Require().Nil(receipt, "EOA policy transaction mined unexpectedly")
 	}
+
+	disableCall = configTestSelector("setDisabled(address,bool)")
+	disableCall = append(disableCall, common.LeftPadBytes(senderB.Bytes(), 32)...)
+	disableCall = append(disableCall, common.LeftPadBytes(make([]byte, 32), 32)...)
+	sendL2Call(dt, l2, gaslessOwnerKey, policy, disableCall)
+	reenabledTx, err := submitL2Call(dt, l2, senderBKey, configTestGaslessTarget, nil)
+	dt.Require().NoError(err, "re-enabled EOA transaction must be accepted")
+	waitMined(dt, l2, reenabledTx)
 
 	hash := crypto.Keccak256Hash([]byte("xlayer-config-ecrecover"))
 	signature, err := crypto.Sign(hash[:], senderAKey)
@@ -432,9 +462,15 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	dt.Require().NoError(verifierArtifact.ABI.UnpackIntoInterface(&recoveredOff, "recover", recoverOff))
 	dt.Require().Equal(senderA, recoveredOff, "policy-off ecrecover must recover the signer")
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setPrecompileEnabled", big.NewInt(0), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(
+		dt,
+		l2,
+		ownerKey,
+		stateArtifact,
+		big.NewInt((1<<4)|(1<<7)|(1<<5)),
+		policy,
+	)
+	waitForFeatureEnabled(dt, stateContract, 7, true)
 	recoverOn, err := l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &verifier, Data: ecrecoverData}, nil)
 	dt.Require().NoError(err, "ecrecover policy-on call")
 	var recoveredOn common.Address
@@ -447,9 +483,15 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	disableCall = append(disableCall, common.LeftPadBytes(authorityDisabled.Bytes(), 32)...)
 	disableCall = append(disableCall, common.LeftPadBytes([]byte{1}, 32)...)
 	sendL2Call(dt, l2, gaslessOwnerKey, policy, disableCall)
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(4), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(
+		dt,
+		l2,
+		ownerKey,
+		stateArtifact,
+		big.NewInt((1<<4)|(1<<7)|(1<<6)|(1<<5)),
+		policy,
+	)
+	waitForFeatureEnabled(dt, stateContract, 6, true)
 	authorityNonce, err := l2.PendingNonceAt(dt.Ctx(), authorityDisabled)
 	dt.Require().NoError(err, "read disabled authority nonce")
 	setCodeTx, err := submitSetCodeTx(
@@ -467,9 +509,15 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 		dt.Require().Nil(receipt, "7702 disabled authority transaction mined unexpectedly")
 	}
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(4), false)
-	version = waitForVersion(dt, stateContract, version.Int64())
+	sendFeatureBits(
+		dt,
+		l2,
+		ownerKey,
+		stateArtifact,
+		big.NewInt((1<<4)|(1<<7)|(1<<5)),
+		policy,
+	)
+	waitForFeatureEnabled(dt, stateContract, 6, false)
 	cleanAuthorityKey := keys.Secret(configTestOwnerKey + 4)
 	cleanAuthorityNonce, err := l2.PendingNonceAt(
 		dt.Ctx(),
@@ -486,58 +534,6 @@ func TestXLayerConfigStateFeatureGates(t *testing.T) {
 	dt.Require().NoError(err, "7702 guard-off transaction must be accepted")
 	waitMined(dt, l2, allowedSetCode)
 
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setPrecompileEnabled", big.NewInt(0), false)
-	version = waitForVersion(dt, stateContract, version.Int64())
-
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(1), false)
-	version = waitForVersion(dt, stateContract, version.Int64())
-	var offFeatureValues []any
-	dt.Require().NoError(stateContract.Call(
-		&bind.CallOpts{Context: dt.Ctx()},
-		&offFeatureValues,
-		"featureWord",
-		big.NewInt(0),
-	))
-	offFeatureWord, ok := offFeatureValues[0].(*big.Int)
-	dt.Require().True(ok, "decode off feature word")
-	dt.Require().Equal(uint(0), offFeatureWord.Bit(1), "gasless feature bit must be cleared")
-	time.Sleep(2 * time.Second)
-	offTx, submitErr := submitGaslessTx(dt, l2, gaslessOwnerKey)
-	if submitErr == nil {
-		waitCtx, cancel := context.WithTimeout(dt.Ctx(), 3*time.Second)
-		defer cancel()
-		receipt, err := bind.WaitMined(waitCtx, l2, offTx)
-		dt.Require().Error(err, "gasless-off transaction must not be mined")
-		dt.Require().Nil(receipt, "gasless-off transaction mined unexpectedly")
-	}
-
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(2), false)
-	version = waitForVersion(dt, stateContract, version.Int64())
-	var blacklistOffValues []any
-	dt.Require().NoError(stateContract.Call(
-		&bind.CallOpts{Context: dt.Ctx()},
-		&blacklistOffValues,
-		"featureWord",
-		big.NewInt(0),
-	))
-	blacklistOffWord, ok := blacklistOffValues[0].(*big.Int)
-	dt.Require().True(ok, "decode blacklist-off feature word")
-	dt.Require().Equal(uint(0), blacklistOffWord.Bit(2), "blacklist feature bit must be cleared")
-
-	version = new(big.Int).Add(version, big.NewInt(1))
-	transactL1Config(dt, l1, configContract, ownerKey, l1ChainID, "setFeatureEnabled", big.NewInt(2), true)
-	version = waitForVersion(dt, stateContract, version.Int64())
-	var blacklistOnValues []any
-	dt.Require().NoError(stateContract.Call(
-		&bind.CallOpts{Context: dt.Ctx()},
-		&blacklistOnValues,
-		"featureWord",
-		big.NewInt(0),
-	))
-	blacklistOnWord, ok := blacklistOnValues[0].(*big.Int)
-	dt.Require().True(ok, "decode blacklist-on feature word")
-	dt.Require().Equal(uint(1), blacklistOnWord.Bit(2), "blacklist feature bit must be restored")
+	sendFeatureBits(dt, l2, ownerKey, stateArtifact, big.NewInt((1<<4)|(1<<5)), policy)
+	waitForFeatureEnabled(dt, stateContract, 7, false)
 }

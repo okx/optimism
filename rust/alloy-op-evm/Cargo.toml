@@ -19,6 +19,7 @@ alloy-evm = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }
+alloy-sol-types = { workspace = true }
 
 alloy-op-hardforks.workspace = true
 op-alloy = { workspace = true, features = ["consensus"] }
@@ -47,6 +48,7 @@ test-case.workspace = true
 default = ["std"]
 std = [
 	"alloy-primitives/std",
+	"alloy-sol-types/std",
 	"revm/std",
 	"alloy-evm/std",
 	"op-revm/std",

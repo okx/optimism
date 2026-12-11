@@ -2,9 +2,7 @@
 
 use crate::{
     api::exec::OpContextTr,
-    xlayer_config::{
-        FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_EIP7702_AUTHORITY_GUARD, read_feature_address,
-    },
+    xlayer_config::{FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY},
 };
 use revm::{
     context_interface::{
@@ -155,18 +153,16 @@ where
         return Ok(0);
     }
 
-    let policy = match config.as_ref() {
-        Some(config) if config.config_enabled() => {
-            if config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD) {
-                Some(read_feature_address(journal.db_mut(), FEATURE_ADDRESS_EOA_POLICY_SLOT)?)
-            } else {
-                None
-            }
-        }
-        _ => xlayer_eoa_policy_contract(chain_id),
-    };
+    let policy = config.as_ref().and_then(|config| {
+        let (_, eoa_values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+        let (guard_enabled, _) = config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD);
+        guard_enabled
+            .then(|| eoa_values.first().map(|value| Address::from_word(*value)))
+            .flatten()
+            .filter(|address| !address.is_zero())
+    });
 
-    if let Some(policy) = policy.filter(|address| !address.is_zero()) {
+    if let Some(policy) = policy {
         for authorization in tx.authorization_list() {
             let Some(authority) = authorization.authority() else { continue };
             reject_if_authority_disabled::<_, ERROR>(journal, policy, authority)?;

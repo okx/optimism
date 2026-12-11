@@ -1,13 +1,12 @@
-//! `XLayer` block-config integration tests.
+//! `XLayerConfig` block-config integration tests.
 
 use super::*;
 use alloy_primitives::{B256, U256, keccak256};
-use op_revm::{
-    xlayer_config::{
-        FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_CONFIG_ENABLED, PRECOMPILE_ECRECOVER_POLICY,
-        XLAYER_CONFIG_STATE,
-    },
-    xlayer_eoa_policy::XLAYER_DEVNET_EOA_POLICY_CONTRACT,
+use alloy_sol_types::{SolValue, sol};
+use op_revm::xlayer_config::{
+    FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
+    FEATURE_ECRECOVER_POLICY, FEATURE_EOA_SIGN_POLICY, FEATURE_GASLESS, FEATURE_ML_DSA,
+    FEATURE_SLH_DSA, FEATURE_WORDS_LABEL, XLAYER_CONFIG_STATE,
 };
 use revm::{
     Database,
@@ -15,146 +14,91 @@ use revm::{
     state::{AccountInfo, Bytecode},
 };
 
-const FEATURE_WORD_LABEL: &[u8] = b"xlayer.config.state.feature.words";
-const PRECOMPILE_WORD_LABEL: &[u8] = b"xlayer.config.state.precompile.words";
-const FEATURE_ADDRESS_LABEL: &[u8] = b"xlayer.config.state.feature.addresses";
+sol! {
+    struct TestFeatureAddress {
+        uint256 bitIndex;
+        bytes32[] values;
+    }
+}
 
-fn word_slot(label: &[u8], index: usize) -> U256 {
+fn storage_key(label: &[u8], index: usize) -> U256 {
     U256::from_be_bytes(keccak256(label).0) + U256::from(index)
 }
 
-fn seed_words(
-    db: &mut InMemoryDB,
-    feature_words: &[U256],
-    precompile_words: &[U256],
-    policy: Option<Address>,
-) {
-    for (index, value) in feature_words.iter().enumerate() {
+fn seed_config(db: &mut InMemoryDB, feature_words: &[U256], policy: Option<Address>) {
+    for (index, word) in feature_words.iter().enumerate() {
         db.insert_account_storage(
             XLAYER_CONFIG_STATE,
-            word_slot(FEATURE_WORD_LABEL, index),
-            *value,
-        )
-        .unwrap();
-    }
-    for (index, value) in precompile_words.iter().enumerate() {
-        db.insert_account_storage(
-            XLAYER_CONFIG_STATE,
-            word_slot(PRECOMPILE_WORD_LABEL, index),
-            *value,
+            storage_key(FEATURE_WORDS_LABEL, index),
+            *word,
         )
         .unwrap();
     }
     if let Some(policy) = policy {
+        let entries = vec![TestFeatureAddress {
+            bitIndex: U256::from(FEATURE_EOA_SIGN_POLICY),
+            values: vec![policy.into_word()],
+        }]
+        .abi_encode();
+        let words: Vec<U256> = entries
+            .chunks(32)
+            .map(|chunk| {
+                let mut word = [0u8; 32];
+                word[..chunk.len()].copy_from_slice(chunk);
+                U256::from_be_bytes(word)
+            })
+            .collect();
         db.insert_account_storage(
             XLAYER_CONFIG_STATE,
-            word_slot(FEATURE_ADDRESS_LABEL, FEATURE_ADDRESS_EOA_POLICY_SLOT),
-            U256::from_be_bytes(policy.into_word().0),
+            storage_key(FEATURE_CONFIG_WORD_COUNT_LABEL, 0),
+            U256::from(words.len()),
         )
         .unwrap();
-    }
-}
-
-#[test]
-fn zero_state_keeps_legacy_policy_resolution() {
-    let mut db = InMemoryDB::default();
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    let config = chain.xlayer_config.as_ref().expect("zero state still produces a snapshot");
-
-    assert!(!config.config_enabled());
-    assert_eq!(policy, Some(XLAYER_DEVNET_EOA_POLICY_CONTRACT));
-    assert!(chain.xlayer_config.is_some());
-}
-
-#[test]
-fn default_l1_block_info_has_successful_legacy_snapshot() {
-    let chain = L1BlockInfo::default();
-    assert_eq!(chain.xlayer_config, Some(Default::default()));
-}
-
-#[test]
-fn enabled_config_reads_policy_only_when_ecrecover_flag_is_on() {
-    let feature_on = U256::from(1u8) << FEATURE_CONFIG_ENABLED;
-    let ecrecover_on = U256::from(1u8) << PRECOMPILE_ECRECOVER_POLICY;
-    let mut db = InMemoryDB::default();
-    seed_words(&mut db, &[feature_on], &[ecrecover_on], Some(Address::repeat_byte(0x42)));
-
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    assert!(chain.xlayer_config.as_ref().expect("snapshot").config_enabled());
-    assert_eq!(policy, Some(Address::repeat_byte(0x42)));
-    assert!(chain.xlayer_config.is_some());
-
-    let mut db = InMemoryDB::default();
-    seed_words(&mut db, &[feature_on], &[U256::ZERO], Some(Address::repeat_byte(0x43)));
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    assert_eq!(policy, None);
-    assert!(chain.xlayer_config.is_some());
-
-    let mut db = InMemoryDB::default();
-    seed_words(&mut db, &[feature_on], &[ecrecover_on], Some(Address::ZERO));
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-    assert_eq!(policy, None);
-    assert!(chain.xlayer_config.is_some());
-}
-
-#[test]
-fn feature_policy_flag_does_not_require_feature_address_read() {
-    #[derive(Debug)]
-    struct NoAddressReadDb {
-        inner: InMemoryDB,
-    }
-
-    #[derive(Debug)]
-    struct TestDbError;
-    impl core::fmt::Display for TestDbError {
-        fn fmt(&self, formatter: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-            formatter.write_str("injected config storage read")
+        for (index, word) in words.into_iter().enumerate() {
+            db.insert_account_storage(
+                XLAYER_CONFIG_STATE,
+                storage_key(FEATURE_CONFIG_DATA_LABEL, index),
+                word,
+            )
+            .unwrap();
         }
     }
-    impl core::error::Error for TestDbError {}
-    impl DBErrorMarker for TestDbError {}
-
-    impl Database for NoAddressReadDb {
-        type Error = TestDbError;
-
-        fn basic(&mut self, address: Address) -> Result<Option<AccountInfo>, Self::Error> {
-            Ok(self.inner.basic(address).expect("infallible in-memory database"))
-        }
-
-        fn code_by_hash(&mut self, code_hash: B256) -> Result<Bytecode, Self::Error> {
-            Ok(self.inner.code_by_hash(code_hash).expect("infallible in-memory database"))
-        }
-
-        fn storage(&mut self, address: Address, index: U256) -> Result<U256, Self::Error> {
-            if address == XLAYER_CONFIG_STATE &&
-                index >= word_slot(FEATURE_ADDRESS_LABEL, FEATURE_ADDRESS_EOA_POLICY_SLOT)
-            {
-                return Err(TestDbError);
-            }
-            Ok(self.inner.storage(address, index).expect("infallible in-memory database"))
-        }
-
-        fn block_hash(&mut self, number: u64) -> Result<B256, Self::Error> {
-            Ok(self.inner.block_hash(number).expect("infallible in-memory database"))
-        }
-    }
-
-    let mut inner = InMemoryDB::default();
-    seed_words(
-        &mut inner,
-        &[U256::from(1u8) << FEATURE_CONFIG_ENABLED],
-        &[U256::ZERO],
-        Some(Address::repeat_byte(0x44)),
-    );
-    let mut db = NoAddressReadDb { inner };
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
-
-    assert_eq!(policy, None);
-    assert!(chain.xlayer_config.is_some());
 }
 
 #[test]
-fn config_storage_failure_is_marked_fatal() {
+fn zero_state_applies_legacy_defaults() {
+    let chain = load_xlayer_evm_config(&mut InMemoryDB::default(), 195);
+    let config = chain.xlayer_config.expect("XLayer chain has a config snapshot");
+
+    assert!(!config.feature_enabled(FEATURE_CONFIG_ENABLED).0);
+    assert!(config.feature_enabled(FEATURE_GASLESS).0);
+    assert!(config.feature_enabled(2).0);
+    assert!(config.feature_enabled(FEATURE_ML_DSA).0);
+    assert!(config.feature_enabled(FEATURE_SLH_DSA).0);
+    assert!(!config.feature_enabled(FEATURE_EOA_SIGN_POLICY).0);
+    assert!(!config.feature_enabled(6).0);
+    assert!(!config.feature_enabled(FEATURE_ECRECOVER_POLICY).0);
+    assert!(config.feature_values.is_empty());
+}
+
+#[test]
+fn global_enable_uses_stored_feature_words() {
+    let mut db = InMemoryDB::default();
+    let feature_bits =
+        (U256::from(1) << FEATURE_CONFIG_ENABLED) | (U256::from(1) << FEATURE_ECRECOVER_POLICY);
+    let policy = Address::repeat_byte(0x42);
+    seed_config(&mut db, &[feature_bits], Some(policy));
+
+    let chain = load_xlayer_evm_config(&mut db, 195);
+    let config = chain.xlayer_config.expect("XLayer chain has a config snapshot");
+    assert!(config.feature_enabled(FEATURE_CONFIG_ENABLED).0);
+    assert!(!config.feature_enabled(FEATURE_ML_DSA).0);
+    assert!(config.feature_enabled(FEATURE_ECRECOVER_POLICY).0);
+    assert_eq!(config.feature_enabled(FEATURE_EOA_SIGN_POLICY), (false, &[policy.into_word()][..]));
+}
+
+#[test]
+fn config_storage_failure_is_fatal() {
     #[derive(Debug)]
     struct FailingDb;
     #[derive(Debug)]
@@ -187,8 +131,6 @@ fn config_storage_failure_is_marked_fatal() {
         }
     }
 
-    let mut db = FailingDb;
-    let (chain, policy) = load_xlayer_evm_config(&mut db, 195);
+    let chain = load_xlayer_evm_config(&mut FailingDb, 195);
     assert!(chain.xlayer_config.is_none());
-    assert_eq!(policy, None);
 }

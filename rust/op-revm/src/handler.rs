@@ -6,10 +6,8 @@ use crate::{
     api::exec::OpContextTr,
     constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT},
     transaction::{OpTransactionError, OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE},
-    xlayer_config::{
-        FEATURE_ADDRESS_EOA_POLICY_SLOT, FEATURE_EOA_SIGN_POLICY, read_feature_address,
-    },
-    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled, eoa_sign_disabled_at},
+    xlayer_config::FEATURE_EOA_SIGN_POLICY,
+    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled_at},
 };
 use revm::{
     context::{
@@ -33,7 +31,7 @@ use revm::{
     interpreter::{
         Gas, InitialAndFloorGas, interpreter::EthInterpreter, interpreter_action::FrameInit,
     },
-    primitives::{U256, hardfork::SpecId},
+    primitives::{Address, U256, hardfork::SpecId},
 };
 use std::{boxed::Box, vec::Vec};
 
@@ -150,17 +148,19 @@ where
         }
 
         let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
-            Some(config) if config.config_enabled() => {
-                if config.feature_enabled(FEATURE_EOA_SIGN_POLICY) {
-                    let policy =
-                        read_feature_address(journal.db_mut(), FEATURE_ADDRESS_EOA_POLICY_SLOT)?;
-                    !policy.is_zero() &&
-                        eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
+            Some(config) => {
+                let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+                let policy = values
+                    .first()
+                    .map(|value| Address::from_word(*value))
+                    .filter(|address| enabled && !address.is_zero());
+                if let Some(policy) = policy {
+                    eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
                 } else {
                     false
                 }
             }
-            _ => eoa_sign_disabled::<_, Self::Error>(journal, cfg.chain_id(), tx.caller())?,
+            None => false,
         };
         if eoa_sign_disabled {
             return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());

@@ -2277,11 +2277,6 @@ mod sdm {
 /// non-gasless sentinel that reuses the following full-price tx's nonce).
 mod xlayer_tests {
     use super::*;
-    use alloy_primitives::keccak256;
-    use op_revm::xlayer_config::{
-        FEATURE_ADDRESS_GASLESS_SLOT, FEATURE_CONFIG_ENABLED, FEATURE_GASLESS, XLAYER_CONFIG_STATE,
-        XLayerConfigSnapshot,
-    };
 
     /// The outcome forced on the leading gasless transaction of the block. Each outcome must leave
     /// `cfg.disable_base_fee` restored so the sentinel that follows is still rejected.
@@ -2324,32 +2319,12 @@ mod xlayer_tests {
         AccountInfo { balance: uint!(1_000_000_000_000_000_000_U256), ..Default::default() }
     }
 
-    fn seed_gasless_config(db: &mut State<InMemoryDB>, gasless_enabled: bool) {
-        let feature_slot = U256::from_be_bytes(keccak256("xlayer.config.state.feature.words").0);
-        let address_slot =
-            U256::from_be_bytes(keccak256("xlayer.config.state.feature.addresses").0) +
-                U256::from(FEATURE_ADDRESS_GASLESS_SLOT);
-        let mut feature_word = U256::from(1u8) << FEATURE_CONFIG_ENABLED;
-        if gasless_enabled {
-            feature_word |= U256::from(1u8) << FEATURE_GASLESS;
-        }
-        db.insert_account_with_storage(
-            XLAYER_CONFIG_STATE,
-            AccountInfo::default(),
-            HashMap::from_iter([
-                (feature_slot, feature_word),
-                (address_slot, U256::from_be_bytes(XLAYER_DEVNET_GASLESS_CONTRACT.into_word().0)),
-            ]),
-        );
-    }
-
-    fn zero_price_gasless_result(feature_enabled: bool) -> Result<u64, BlockExecutionError> {
+    fn zero_price_gasless_result() -> Result<u64, BlockExecutionError> {
         let mut db = prepare_jovian_db(0);
         db.insert_account(
             XLAYER_DEVNET_GASLESS_CONTRACT,
             contract_account(&ALLOW_HIGH_GAS_BYTECODE),
         );
-        seed_gasless_config(&mut db, feature_enabled);
 
         let op_chain_hardforks = OpChainHardforks::new(
             OpHardfork::op_mainnet()
@@ -2366,18 +2341,8 @@ mod xlayer_tests {
             None,
             HEADER_BASEFEE,
             Address::ZERO,
-        );
-        executor.evm.ctx_mut().chain.xlayer_config = Some(XLayerConfigSnapshot {
-            feature_words: vec![
-                (U256::from(1u8) << FEATURE_CONFIG_ENABLED) |
-                    (if feature_enabled {
-                        U256::from(1u8) << FEATURE_GASLESS
-                    } else {
-                        U256::ZERO
-                    }),
-            ],
-            precompile_words: vec![U256::ZERO],
-        });
+        )
+        .with_gasless_contract(Some(GaslessContract::new(XLAYER_DEVNET_GASLESS_CONTRACT)));
 
         let tx = recovered_legacy(TxLegacy {
             gas_limit: 21_000,
@@ -2389,9 +2354,8 @@ mod xlayer_tests {
     }
 
     #[test]
-    fn gasless_feature_flag_controls_contract_lookup() {
-        assert!(zero_price_gasless_result(false).is_err());
-        assert_eq!(zero_price_gasless_result(true).unwrap(), 21_000);
+    fn gasless_uses_existing_devnet_contract_lookup() {
+        assert_eq!(zero_price_gasless_result().unwrap(), 21_000);
     }
 
     /// The `getGaslessAllowance` whitelist system call must not inflate the transaction's or the

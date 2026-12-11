@@ -25,7 +25,6 @@ use op_revm::{
     constants::{BASE_FEE_RECIPIENT, L1_BLOCK_CONTRACT, OPERATOR_FEE_RECIPIENT},
     estimate_tx_compressed_size,
     transaction::deposit::DEPOSIT_TRANSACTION_TYPE,
-    xlayer_config::{FEATURE_ADDRESS_GASLESS_SLOT, FEATURE_GASLESS, read_feature_address},
 };
 pub use receipt_builder::OpAlloyReceiptBuilder;
 use receipt_builder::OpReceiptBuilder;
@@ -975,19 +974,7 @@ where
             0
         };
 
-        let gasless_contract = match self.evm.xlayer_config() {
-            Some(config) if config.config_enabled() => {
-                if config.feature_enabled(FEATURE_GASLESS) {
-                    let address =
-                        read_feature_address(self.evm.db_mut(), FEATURE_ADDRESS_GASLESS_SLOT)
-                            .map_err(BlockExecutionError::other)?;
-                    (address != Address::ZERO).then(|| GaslessContract::new(address))
-                } else {
-                    None
-                }
-            }
-            _ => self.gasless_contract,
-        };
+        let gasless_contract = self.gasless_contract;
         let is_gasless = if !is_deposit && tx.tx().max_fee_per_gas() == 0 {
             match gasless_contract {
                 Some(gasless_contract) => gasless_contract.is_gasless(&mut self.evm, tx.tx())?,
