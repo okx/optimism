@@ -13,8 +13,8 @@
 //! Verification always uses the libcrux portable implementation, never a platform-specific SIMD
 //! backend, so that every node runs the same deterministic code path.
 //!
-//! Registration (Karst and later) lives in
-//! [`crate::xlayer_precompiles`].
+//! Registration lives in [`crate::xlayer_precompiles`]; like the SLH-DSA precompile, it is served
+//! on every spec.
 
 use alloy_evm::precompiles::PrecompileInput;
 use alloy_primitives::Bytes;

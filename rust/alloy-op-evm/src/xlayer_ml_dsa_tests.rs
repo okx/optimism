@@ -2,12 +2,12 @@
 //!
 //! Positive and negative verification cases use the Wycheproof `mldsa_65_verify` vectors in
 //! `testdata/wycheproof/`, checked directly, through the precompile ABI and through an `XLayer`
-//! EVM on Karst. Registration is checked per spec; gas and boundary cases call the precompile
+//! EVM. Registration is checked on every spec; gas and boundary cases call the precompile
 //! directly.
 
 use crate::{
     OpEvmFactory, OpTx, XLayerPrecompiles,
-    xlayer_precompiles::{ML_DSA_PRECOMPILE_ADDRESS, ML_DSA_PRECOMPILE_ID, ML_DSA_STUB_ID},
+    xlayer_precompiles::{ML_DSA_PRECOMPILE_ADDRESS, ML_DSA_PRECOMPILE_ID},
 };
 use alloy_evm::{
     EvmEnv, EvmFactory,
@@ -18,7 +18,7 @@ use op_revm::{OpSpecId, precompiles::OpPrecompiles, xlayer_eoa_policy::XLAYER_DE
 use revm::{
     context::{BlockEnv, CfgEnv},
     database::InMemoryDB,
-    precompile::{PrecompileError, PrecompileId, PrecompileResult},
+    precompile::{PrecompileId, PrecompileResult},
 };
 
 /// Calls the precompile at [`ML_DSA_PRECOMPILE_ADDRESS`] through an `XLayer` EVM on `spec`.
@@ -42,13 +42,16 @@ fn call_ml_dsa(spec: OpSpecId, data: &[u8], gas: u64) -> PrecompileResult {
     })
 }
 
+/// Like the SLH-DSA precompile, the verifier is registered on every spec, not gated by a fork.
 #[test]
-fn ml_dsa_registration_per_spec() {
-    for (spec, from_karst) in [
-        (OpSpecId::ISTHMUS, false),
-        (OpSpecId::JOVIAN, false),
-        (OpSpecId::KARST, true),
-        (OpSpecId::INTEROP, true),
+fn ml_dsa_is_registered_for_every_spec() {
+    for spec in [
+        OpSpecId::BEDROCK,
+        OpSpecId::ECOTONE,
+        OpSpecId::ISTHMUS,
+        OpSpecId::JOVIAN,
+        OpSpecId::KARST,
+        OpSpecId::INTEROP,
     ] {
         // op-revm itself never registers anything at this address.
         assert!(
@@ -60,15 +63,12 @@ fn ml_dsa_registration_per_spec() {
         );
         let precompiles = XLayerPrecompiles::new(spec).into_inner();
         let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
-        let expected = if from_karst { ML_DSA_PRECOMPILE_ID } else { ML_DSA_STUB_ID };
-        assert_eq!(precompile.precompile_id(), &PrecompileId::custom(expected), "{spec:?}");
+        assert_eq!(
+            precompile.precompile_id(),
+            &PrecompileId::custom(ML_DSA_PRECOMPILE_ID),
+            "{spec:?}"
+        );
     }
-}
-
-#[test]
-fn ml_dsa_stub_is_fatal_before_karst() {
-    let result = call_ml_dsa(OpSpecId::JOVIAN, &[0x01], 100_000);
-    assert!(matches!(result, Err(PrecompileError::Fatal(_))));
 }
 
 mod ml_dsa {
@@ -171,12 +171,13 @@ mod ml_dsa {
     }
 
     #[test]
-    fn wycheproof_vectors_through_xlayer_evm_on_karst() {
+    fn wycheproof_vectors_through_xlayer_evm() {
+        // Not tied to a fork: Jovian serves the verifier too.
         let mut accepted = 0;
         for case in wycheproof() {
             let input = case.precompile_input();
             let gas = required_gas(input.len());
-            let output = call_ml_dsa(OpSpecId::KARST, &input, gas).unwrap();
+            let output = call_ml_dsa(OpSpecId::JOVIAN, &input, gas).unwrap();
             let expected = PrecompileOutput::from_eth_result(run(&input, gas), 0);
             assert_eq!(output.status, expected.status, "tcId {}", case.tc_id);
             assert_eq!(output.gas_used, expected.gas_used, "tcId {}", case.tc_id);

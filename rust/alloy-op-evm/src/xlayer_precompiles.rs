@@ -37,7 +37,7 @@ pub struct XLayerPrecompiles {
 impl XLayerPrecompiles {
     /// Builds the `XLayer` precompile set for one OP spec.
     ///
-    /// Each XLayer precompile is registered only if [`should_xlayer_precompile`] allows it.
+    /// Each `XLayer` precompile is registered only if `should_xlayer_precompile` allows it.
     pub fn new(spec_id: OpSpecId) -> Self {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
@@ -48,7 +48,12 @@ impl XLayerPrecompiles {
             });
         }
         if should_xlayer_precompile(&ML_DSA_PRECOMPILE_ADDRESS) {
-            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| Some(ml_dsa_for_spec(spec_id)));
+            inner.apply_precompile(&ML_DSA_PRECOMPILE_ADDRESS, |_| {
+                Some(DynPrecompile::new(
+                    PrecompileId::custom(ML_DSA_PRECOMPILE_ID),
+                    ml_dsa_precompile,
+                ))
+            });
         }
         if should_xlayer_precompile(&SLH_DSA_PRECOMPILE_ADDRESS) {
             inner.apply_precompile(&SLH_DSA_PRECOMPILE_ADDRESS, |_| {
@@ -128,28 +133,6 @@ const fn should_xlayer_precompile(_address: &Address) -> bool {
 
 /// [`PrecompileId`] of the ML-DSA-65 verification precompile.
 pub const ML_DSA_PRECOMPILE_ID: &str = "xlayer-mldsa65-verify";
-/// [`PrecompileId`] of the not-activated ML-DSA scaffold stub.
-pub(crate) const ML_DSA_STUB_ID: &str = "xlayer-ml-dsa";
-
-/// Selects the precompile served at [`ML_DSA_PRECOMPILE_ADDRESS`] for `spec_id`.
-///
-/// The ML-DSA-65 verifier is active on Karst and later; earlier specs keep the scaffold stub.
-fn ml_dsa_for_spec(spec_id: OpSpecId) -> DynPrecompile {
-    if spec_id.is_enabled_in(OpSpecId::KARST) {
-        DynPrecompile::new(PrecompileId::custom(ML_DSA_PRECOMPILE_ID), ml_dsa_precompile)
-    } else {
-        ml_dsa_stub()
-    }
-}
-
-fn ml_dsa_stub() -> DynPrecompile {
-    DynPrecompile::new(PrecompileId::custom(ML_DSA_STUB_ID), ml_dsa_not_activated)
-}
-
-fn ml_dsa_not_activated(_input: PrecompileInput<'_>) -> PrecompileResult {
-    // TODO: replace with the XLayer precompile activation check.
-    Err(PrecompileError::Fatal("ML-DSA precompile not activated".into()))
-}
 
 #[cfg(test)]
 mod tests {
