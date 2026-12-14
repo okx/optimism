@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-devstack/presets"
 	"github.com/ethereum-optimism/optimism/op-devstack/sysgo"
 	"github.com/ethereum-optimism/optimism/op-e2e/e2eutils/intentbuilder"
+	"github.com/ethereum-optimism/optimism/op-service/bigs"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 )
 
@@ -165,7 +166,7 @@ func waitForConfigEffective(
 		t.Require().NoError(err, "decode config")
 		current, ok := values[2].(*big.Int)
 		t.Require().True(ok, "decode config effective block")
-		if current.Uint64() == effectiveBlock {
+		if bigs.Uint64Strict(current) == effectiveBlock {
 			return
 		}
 		time.Sleep(250 * time.Millisecond)

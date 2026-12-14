@@ -118,7 +118,11 @@ fn execute(
             *gas_used = gas;
             // An absent pending record encodes as zero flags, no configs and effective block 0.
             let pending = state.pending_record(block).cloned().unwrap_or_default();
-            Ok(encode_record(pending.feature_flags, &pending.feature_configs, pending.effective_block))
+            Ok(encode_record(
+                pending.feature_flags,
+                &pending.feature_configs,
+                pending.effective_block,
+            ))
         }
         IXLayerConfig::IXLayerConfigCalls::getFeatureEnabled(call) => {
             let (enabled, values) = usize::try_from(call.bit)
