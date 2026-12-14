@@ -24,6 +24,8 @@ pub const XLAYER_CONFIG_STATE: Address = XLAYER_CONFIG_ADDRESS;
 pub const MAX_FEATURE_BITS: usize = 256;
 /// Maximum number of `bytes32` values one feature may carry.
 pub const MAX_FEATURE_VALUES: usize = 32;
+/// Maximum ABI-encoded words in one complete `FeatureConfig[]` value.
+pub const MAX_CONFIG_WORDS: usize = 32;
 
 /// Feature bit for the global config switch.
 pub const FEATURE_CONFIG_ENABLED: usize = 0;
@@ -157,6 +159,8 @@ pub enum SetConfigError {
     FeatureIdOutOfRange,
     /// A feature ID appears twice.
     DuplicateFeatureId,
+    /// The encoded feature configs exceed [`MAX_CONFIG_WORDS`].
+    TooManyTotalConfigWords,
     /// A feature carries more than [`MAX_FEATURE_VALUES`] values.
     TooManyFeatureValues,
 }
@@ -169,6 +173,7 @@ impl SetConfigError {
             Self::EffectiveBlockNotInFuture => "effective block must be after current block",
             Self::FeatureIdOutOfRange => "feature id is out of range",
             Self::DuplicateFeatureId => "duplicate feature id",
+            Self::TooManyTotalConfigWords => "too many total config words",
             Self::TooManyFeatureValues => "too many feature values",
         }
     }
@@ -233,6 +238,7 @@ impl XLayerConfigState {
 /// Validates feature IDs and value counts.
 pub fn validate_feature_configs(configs: &[FeatureConfig]) -> Result<(), SetConfigError> {
     let mut seen = [false; MAX_FEATURE_BITS];
+    let mut encoded_words: usize = if configs.is_empty() { 0 } else { 2 };
     for config in configs {
         if config.id >= MAX_FEATURE_BITS {
             return Err(SetConfigError::FeatureIdOutOfRange);
@@ -243,7 +249,11 @@ pub fn validate_feature_configs(configs: &[FeatureConfig]) -> Result<(), SetConf
         if config.config_values.len() > MAX_FEATURE_VALUES {
             return Err(SetConfigError::TooManyFeatureValues);
         }
+        encoded_words = encoded_words.saturating_add(4).saturating_add(config.config_values.len());
         seen[config.id] = true;
+    }
+    if encoded_words > MAX_CONFIG_WORDS {
+        return Err(SetConfigError::TooManyTotalConfigWords);
     }
     Ok(())
 }
@@ -400,11 +410,6 @@ pub fn decode_feature_configs(words: &[U256]) -> Option<Vec<FeatureConfig>> {
     validate_feature_configs(&configs).ok()?;
     Some(configs)
 }
-
-/// Upper bound on stored config words; a larger count is treated as corrupt state. The encoding
-/// has a two-word head, and each entry has an offset, its id, a values offset and length, and the
-/// values.
-const MAX_CONFIG_WORDS: usize = 2 + MAX_FEATURE_BITS * (4 + MAX_FEATURE_VALUES);
 
 /// Reads one record through `read`, which loads one storage slot of the config precompile.
 pub fn read_record_with<E>(
@@ -647,6 +652,13 @@ mod tests {
             }])),
             Err(SetConfigError::TooManyFeatureValues)
         );
+        assert_eq!(
+            reject(with_configs(vec![FeatureConfig {
+                id: 5,
+                config_values: vec![B256::ZERO; 27],
+            }])),
+            Err(SetConfigError::TooManyTotalConfigWords)
+        );
     }
 
     #[test]
@@ -706,5 +718,18 @@ mod tests {
         ];
         assert_eq!(decode_feature_configs(&encode_feature_configs(&configs)), Some(configs));
         assert_eq!(encode_feature_configs(&[]), Vec::<U256>::new());
+    }
+
+    #[test]
+    fn config_word_limit_boundary() {
+        let at_limit =
+            vec![FeatureConfig { id: 5, config_values: vec![B256::ZERO; MAX_CONFIG_WORDS - 6] }];
+        assert_eq!(validate_feature_configs(&at_limit), Ok(()));
+
+        let over_limit = vec![FeatureConfig { id: 5, config_values: vec![B256::ZERO; 27] }];
+        assert_eq!(
+            validate_feature_configs(&over_limit),
+            Err(SetConfigError::TooManyTotalConfigWords)
+        );
     }
 }

@@ -101,6 +101,7 @@ contract XLayerSystemConfigTest is Test {
         assertEq(config.owner(), owner);
         assertEq(address(config.portal()), address(portal));
         assertEq(config.L2_XLAYER_CONFIG(), 0x786C617965720000000000000000000000000000);
+        assertEq(config.MIN_L2_GAS_LIMIT(), 600_000);
         (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs, uint256 effectiveBlock) =
             config.getLatestConfig();
         assertEq(flags, 0);
@@ -168,6 +169,20 @@ contract XLayerSystemConfigTest is Test {
         vm.prank(owner);
         vm.expectRevert(abi.encodeWithSelector(XLayerSystemConfig.TooManyConfigValues.selector, 33));
         config.setFeatureConfig(EOA_SIGN_POLICY, true, 120, new bytes32[](33));
+    }
+
+    function test_setFeatureConfig_maxTotalConfigWords_succeeds() external {
+        _set(EOA_SIGN_POLICY, true, 120, new bytes32[](26));
+        (bool enabled, bytes32[] memory values) = config.getFeatureConfig(EOA_SIGN_POLICY);
+        assertTrue(enabled);
+        assertEq(values.length, 26);
+        _assertDepositMatchesLatestConfig();
+    }
+
+    function test_setFeatureConfig_tooManyTotalConfigWords_reverts() external {
+        vm.prank(owner);
+        vm.expectRevert(abi.encodeWithSelector(XLayerSystemConfig.TooManyConfigWords.selector, 33));
+        config.setFeatureConfig(EOA_SIGN_POLICY, true, 120, new bytes32[](27));
     }
 
     function test_setFeatureConfig_valuesForDisabledFeature_reverts() external {

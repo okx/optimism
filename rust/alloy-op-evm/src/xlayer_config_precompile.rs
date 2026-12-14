@@ -8,7 +8,7 @@
 use alloc::{string::ToString, vec::Vec};
 use alloy_evm::precompiles::PrecompileInput;
 use alloy_primitives::{Address, Bytes, U256};
-use alloy_sol_types::{SolInterface, SolValue, sol};
+use alloy_sol_types::{SolCall, SolInterface, SolValue, sol};
 use op_revm::xlayer_config::{
     self as config, ConfigRecord, RecordSlots, XLAYER_CONFIG_STATE, XLayerConfigReadError,
     XLayerConfigSnapshot, XLayerConfigState, authorized_config_caller, encode_feature_configs,
@@ -44,8 +44,12 @@ sol! {
     }
 }
 
-/// Gas charged by `getPendingConfig` per config storage slot it reads (a cold `SLOAD`).
-const PENDING_CONFIG_GAS_PER_SLOT: u64 = 2_100;
+const BASE_CALL_GAS: u64 = 100;
+const AUTHORIZED_CALLER_GAS: u64 = BASE_CALL_GAS;
+const GET_FEATURE_ENABLED_GAS: u64 = 1_000;
+const GET_CONFIG_GAS: u64 = 10_000;
+const GET_PENDING_CONFIG_GAS: u64 = 50_000;
+const SET_CONFIG_GAS: u64 = 500_000;
 
 #[derive(Debug)]
 enum CallError {
@@ -72,7 +76,7 @@ pub(crate) fn xlayer_config_precompile(
             Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, input.reservoir))
         }
         Err(CallError::Revert(reason)) => Ok(PrecompileOutput::revert(
-            0,
+            gas_used,
             Bytes::copy_from_slice(reason.as_bytes()),
             input.reservoir,
         )),
@@ -85,10 +89,26 @@ fn execute(
     snapshot: &XLayerConfigSnapshot,
     gas_used: &mut u64,
 ) -> Result<Bytes, CallError> {
+    charge_fixed_gas(input.gas, BASE_CALL_GAS, gas_used)?;
     if input.target_address != XLAYER_CONFIG_STATE || input.bytecode_address != XLAYER_CONFIG_STATE
     {
         return Err(CallError::Revert("delegatecall/callcode not allowed"));
     }
+
+    let selector = input
+        .data
+        .get(..4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .ok_or(CallError::Revert("invalid calldata"))?;
+    let required_gas = match selector {
+        IXLayerConfig::setConfigCall::SELECTOR => SET_CONFIG_GAS,
+        IXLayerConfig::getConfigCall::SELECTOR => GET_CONFIG_GAS,
+        IXLayerConfig::getPendingConfigCall::SELECTOR => GET_PENDING_CONFIG_GAS,
+        IXLayerConfig::getFeatureEnabledCall::SELECTOR => GET_FEATURE_ENABLED_GAS,
+        IXLayerConfig::authorizedCallerCall::SELECTOR => AUTHORIZED_CALLER_GAS,
+        _ => return Err(CallError::Revert("invalid calldata")),
+    };
+    charge_fixed_gas(input.gas, required_gas, gas_used)?;
 
     let call = IXLayerConfig::IXLayerConfigCalls::abi_decode(input.data)
         .map_err(|_| CallError::Revert("invalid calldata"))?;
@@ -109,13 +129,7 @@ fn execute(
         )),
         IXLayerConfig::IXLayerConfigCalls::getPendingConfig(_) => {
             let block = input.internals.block_number();
-            let (state, slots_read) = read_state_counting(input)?;
-            // Anyone may call this getter, so charge for the storage it reads.
-            let gas = slots_read.saturating_mul(PENDING_CONFIG_GAS_PER_SLOT);
-            if gas > input.gas {
-                return Err(CallError::OutOfGas);
-            }
-            *gas_used = gas;
+            let state = read_state(input)?;
             // An absent pending record encodes as zero flags, no configs and effective block 0.
             let pending = state.pending_record(block).cloned().unwrap_or_default();
             Ok(encode_record(
@@ -192,23 +206,22 @@ fn encode_record(
 }
 
 fn read_state(input: &mut PrecompileInput<'_>) -> Result<XLayerConfigState, CallError> {
-    read_state_counting(input).map(|(state, _)| state)
-}
-
-/// Reads both records and returns the number of storage slots read.
-fn read_state_counting(
-    input: &mut PrecompileInput<'_>,
-) -> Result<(XLayerConfigState, u64), CallError> {
-    let mut slots_read = 0u64;
-    let state = config::read_config_state_with(|slot| {
-        slots_read += 1;
-        read_u256(input, slot)
-    })
-    .map_err(|error| match error {
+    config::read_config_state_with(|slot| read_u256(input, slot)).map_err(|error| match error {
         XLayerConfigReadError::Database(error) => error,
         XLayerConfigReadError::InvalidFeatureData => CallError::Revert("invalid stored config"),
-    })?;
-    Ok((state, slots_read))
+    })
+}
+
+const fn charge_fixed_gas(
+    gas_limit: u64,
+    required: u64,
+    gas_used: &mut u64,
+) -> Result<(), CallError> {
+    if gas_limit < required {
+        return Err(CallError::OutOfGas);
+    }
+    *gas_used = required;
+    Ok(())
 }
 
 fn write_record(
@@ -477,6 +490,14 @@ mod tests {
                 b"feature id is out of range",
             ),
             (duplicate, 110, b"duplicate feature id"),
+            (
+                vec![FeatureConfig {
+                    id: U256::from(5),
+                    configValues: vec![B256::repeat_byte(1); 27],
+                }],
+                110,
+                b"too many total config words",
+            ),
         ] {
             let output = set_config(
                 &mut evm,
@@ -521,6 +542,13 @@ mod tests {
         let output = call_config(&mut evm, Address::ZERO, &[0xde, 0xad, 0xbe, 0xef], false);
         assert!(output.is_revert());
         assert_eq!(output.bytes.as_ref(), b"invalid calldata");
+        assert_eq!(output.gas_used, BASE_CALL_GAS);
+
+        let recognized = IXLayerConfig::setConfigCall::SELECTOR;
+        let output = call_config(&mut evm, system_config_alias(), &recognized, false);
+        assert!(output.is_revert());
+        assert_eq!(output.bytes.as_ref(), b"invalid calldata");
+        assert_eq!(output.gas_used, SET_CONFIG_GAS);
     }
 
     #[test]
@@ -578,24 +606,55 @@ mod tests {
     }
 
     #[test]
-    fn pending_config_read_is_charged_per_slot() {
-        let db = commit_set_config(
-            InMemoryDB::default(),
-            100,
-            U256::from(1),
-            vec![FeatureConfig { id: U256::from(5), configValues: vec![B256::repeat_byte(1)] }],
-            110,
+    fn interface_calls_charge_fixed_gas() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let authorized = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::authorizedCallerCall {}.abi_encode(),
+            true,
         );
-        let mut evm = config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, 100);
+        assert_eq!(authorized.gas_used, AUTHORIZED_CALLER_GAS);
+
+        let config = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getConfigCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(config.gas_used, GET_CONFIG_GAS);
+
+        let feature = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getFeatureEnabledCall { bit: U256::from(3) }.abi_encode(),
+            true,
+        );
+        assert_eq!(feature.gas_used, GET_FEATURE_ENABLED_GAS);
+
+        let pending = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getPendingConfigCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(pending.gas_used, GET_PENDING_CONFIG_GAS);
+
+        let unauthorized =
+            set_config(&mut evm, Address::repeat_byte(1), U256::from(1), Vec::new(), 110);
+        assert!(unauthorized.is_revert());
+        assert_eq!(unauthorized.gas_used, SET_CONFIG_GAS);
+    }
+
+    #[test]
+    fn fixed_interface_gas_honors_gas_limit() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
         let data = IXLayerConfig::getPendingConfigCall {}.abi_encode();
-        let output = call_config(&mut evm, Address::ZERO, &data, true);
-        // Two record headers of three slots each, plus the seven encoded config words of newConfig.
-        assert_eq!(output.gas_used, (6 + 7) * PENDING_CONFIG_GAS_PER_SLOT);
 
         let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
         let result = precompiles.get(&XLAYER_CONFIG_STATE).unwrap().call(PrecompileInput {
             data: &data,
-            gas: PENDING_CONFIG_GAS_PER_SLOT,
+            gas: GET_PENDING_CONFIG_GAS - 1,
             reservoir: 0,
             caller: Address::ZERO,
             value: U256::ZERO,

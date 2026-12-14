@@ -38,8 +38,11 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Maximum number of values one feature may carry, matching the L2 precompile.
     uint256 public constant MAX_CONFIG_VALUES = 32;
 
+    /// @notice Maximum ABI-encoded words in one complete `FeatureConfig[]` value.
+    uint256 public constant MAX_CONFIG_WORDS = 32;
+
     /// @notice Lower bound of the L2 gas limit of the config force tx.
-    uint64 public constant MIN_L2_GAS_LIMIT = 300_000;
+    uint64 public constant MIN_L2_GAS_LIMIT = 600_000;
 
     /// @notice Portal used to send the config force tx.
     IXLayerConfigPortal public portal;
@@ -70,6 +73,9 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
 
     /// @notice Thrown when a feature carries more than `MAX_CONFIG_VALUES` values.
     error TooManyConfigValues(uint256 count);
+
+    /// @notice Thrown when the complete feature config exceeds `MAX_CONFIG_WORDS`.
+    error TooManyConfigWords(uint256 count);
 
     /// @notice Thrown when values are supplied for a feature that is being disabled.
     error ConfigValuesForDisabledFeature();
@@ -118,6 +124,8 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
             delete configValuesById[_id];
         }
         l2EffectiveBlock = _l2EffectiveBlock;
+        uint256 configWords = _configWords();
+        if (configWords > MAX_CONFIG_WORDS) revert TooManyConfigWords(configWords);
         emit FeatureConfigSet(_id, _enabled, _l2EffectiveBlock, _configValues);
 
         (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs, uint256 effectiveBlock) = getLatestConfig();
@@ -158,6 +166,20 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
                 configs[index++] = IXLayerConfig.FeatureConfig({ id: id, configValues: configValuesById[id] });
             }
         }
+    }
+
+    /// @notice Returns the ABI-encoded word count of the current enabled feature configs.
+    function _configWords() internal view returns (uint256 words) {
+        uint256 count;
+        uint256 valueCount;
+        for (uint256 id; id < MAX_FEATURES; id++) {
+            if (_hasValues(featureFlags, id)) {
+                count++;
+                valueCount += configValuesById[id].length;
+            }
+        }
+        if (count == 0) return 0;
+        words = 2 + count * 4 + valueCount;
     }
 
     /// @notice Returns whether feature `_id` is enabled in `_flags` and has stored values.
