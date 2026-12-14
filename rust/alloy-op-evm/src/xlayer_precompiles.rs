@@ -50,11 +50,13 @@ impl XLayerPrecompiles {
         let mut inner =
             PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles());
         let ecrecover = ecrecover_address();
+        // The config getters answer from the snapshot selected for this block. A missing snapshot
+        // already aborts every transaction, so the disabled default is never observed then.
+        let snapshot = config.cloned().unwrap_or_default();
         inner.apply_precompile(&XLAYER_CONFIG_ADDRESS, |_| {
-            Some(DynPrecompile::new_stateful(
-                PrecompileId::custom("xlayer-config"),
-                xlayer_config_precompile,
-            ))
+            Some(DynPrecompile::new_stateful(PrecompileId::custom("xlayer-config"), move |input| {
+                xlayer_config_precompile(input, &snapshot)
+            }))
         });
 
         if let Some(config) = config {
@@ -161,15 +163,16 @@ fn first_value_address(values: &[B256]) -> Option<Address> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{OpEvmFactory, OpTx};
+    use crate::{
+        OpEvmFactory, OpTx,
+        xlayer_config_tests::{CONFIG_TEST_BLOCK, seed_effective_config},
+    };
     use alloy_evm::{EvmEnv, EvmFactory, precompiles::Precompile};
-    use alloy_primitives::{hex, keccak256};
-    use alloy_sol_types::SolValue;
+    use alloy_primitives::hex;
     use op_revm::{
         xlayer_config::{
-            FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
-            FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA, FEATURE_WORDS_LABEL,
-            SolFeatureAddress, XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
+            FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA,
+            FeatureConfig, XLayerConfigSnapshot,
         },
         xlayer_eoa_policy::{
             ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT,
@@ -187,7 +190,14 @@ mod tests {
     fn test_env() -> EvmEnv<OpSpecId, BlockEnv> {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
         cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
-        EvmEnv::new(cfg, BlockEnv { gas_limit: 1_000_000, ..Default::default() })
+        EvmEnv::new(
+            cfg,
+            BlockEnv {
+                number: U256::from(CONFIG_TEST_BLOCK),
+                gas_limit: 1_000_000,
+                ..Default::default()
+            },
+        )
     }
 
     fn enabled_policy_db_with_disabled(account: Address) -> InMemoryDB {
@@ -220,39 +230,18 @@ mod tests {
         disabled_account: Address,
     ) -> InMemoryDB {
         let mut db = enabled_policy_db_with_disabled(disabled_account);
-        let word_slot = U256::from_be_bytes(keccak256(FEATURE_WORDS_LABEL).0);
-        db.insert_account_storage(
-            XLAYER_CONFIG_STATE,
-            word_slot,
-            if ecrecover_policy_enabled {
-                (U256::from(1u8) << FEATURE_CONFIG_ENABLED) |
-                    (U256::from(1u8) << FEATURE_ECRECOVER_POLICY)
-            } else {
-                U256::from(1u8) << FEATURE_CONFIG_ENABLED
-            },
-        )
-        .unwrap();
-        let entries = vec![SolFeatureAddress {
-            bitIndex: U256::from(FEATURE_ECRECOVER_POLICY),
-            values: vec![XLAYER_DEVNET_EOA_POLICY_CONTRACT.into_word()],
-        }]
-        .abi_encode();
-        let data_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_DATA_LABEL).0);
-        let count_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_WORD_COUNT_LABEL).0);
-        let words: Vec<U256> = entries
-            .chunks(32)
-            .map(|chunk| {
-                let mut word = [0u8; 32];
-                word[..chunk.len()].copy_from_slice(chunk);
-                U256::from_be_bytes(word)
-            })
-            .collect();
-        db.insert_account_storage(XLAYER_CONFIG_STATE, count_slot, U256::from(words.len()))
-            .unwrap();
-        for (index, word) in words.into_iter().enumerate() {
-            db.insert_account_storage(XLAYER_CONFIG_STATE, data_slot + U256::from(index), word)
-                .unwrap();
+        let mut feature_flags = U256::from(1u8) << FEATURE_CONFIG_ENABLED;
+        if ecrecover_policy_enabled {
+            feature_flags |= U256::from(1u8) << FEATURE_ECRECOVER_POLICY;
         }
+        seed_effective_config(
+            &mut db,
+            feature_flags,
+            vec![FeatureConfig {
+                id: FEATURE_ECRECOVER_POLICY,
+                config_values: vec![XLAYER_DEVNET_EOA_POLICY_CONTRACT.into_word()],
+            }],
+        );
         db
     }
 
@@ -278,15 +267,27 @@ mod tests {
 
     #[test]
     fn xlayer_registers_pq_precompiles() {
+        let pq_flags = (U256::from(1u8) << FEATURE_ML_DSA) | (U256::from(1u8) << FEATURE_SLH_DSA);
         let config = XLayerConfigSnapshot {
-            feature_words: vec![
-                (U256::from(1u8) << FEATURE_ML_DSA) | (U256::from(1u8) << FEATURE_SLH_DSA),
-            ],
-            feature_values: Default::default(),
+            feature_flags: pq_flags | (U256::from(1u8) << FEATURE_CONFIG_ENABLED),
+            ..Default::default()
         };
         let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, Some(&config)).into_inner();
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
+
+        // Without the global switch the same feature bits install nothing.
+        let config = XLayerConfigSnapshot { feature_flags: pq_flags, ..Default::default() };
+        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, Some(&config)).into_inner();
+        assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
+        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
+
+        // An empty config state installs no PQ precompile.
+        let precompiles =
+            XLayerPrecompiles::new(OpSpecId::JOVIAN, Some(&XLayerConfigSnapshot::default()))
+                .into_inner();
+        assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
+        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
     }
 
     #[test]

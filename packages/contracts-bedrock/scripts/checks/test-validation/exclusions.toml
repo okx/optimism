@@ -40,6 +40,7 @@ src_validation = [
     "test/bridgeRevert/L2Bridge.xlayer.t.sol",                # X Layer test - non-standard naming conventions
     "test/L2/EoaPolicy.t.sol",                                # X Layer test - standalone-style naming conventions
     "test/L2/XLayerDelegateWhitelist.t.sol",                  # X Layer test - standalone-style naming conventions
+    "test/L1/XLayerSystemConfig.t.sol",                       # X Layer test - standalone-style naming + portal mock
 ]
 
 # PATHS EXCLUDED FROM CONTRACT NAME FILE PATH VALIDATION:

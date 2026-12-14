@@ -6,15 +6,14 @@
 //! derivation is pinned to the Solidity `EoaPolicy` by `op-revm` unit tests.
 
 use super::*;
+use crate::xlayer_config_tests::{CONFIG_TEST_BLOCK, seed_effective_config};
 use alloy_eips::eip7702::{Authorization, RecoveredAuthority, RecoveredAuthorization};
 use alloy_evm::{Evm, EvmEnv, EvmFactory};
-use alloy_primitives::{B256, TxKind, U256, address, hex, keccak256};
-use alloy_sol_types::SolValue;
+use alloy_primitives::{B256, TxKind, U256, address, hex};
 use op_revm::{
     xlayer_config::{
-        FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_ENABLED, FEATURE_CONFIG_WORD_COUNT_LABEL,
-        FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY,
-        FEATURE_WORDS_LABEL, SolFeatureAddress, XLAYER_CONFIG_STATE,
+        FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD,
+        FEATURE_EOA_SIGN_POLICY, FeatureConfig,
     },
     xlayer_eoa_policy::{
         ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
@@ -195,43 +194,29 @@ fn policy_db(state: PolicyState) -> InMemoryDB {
 }
 
 fn seed_xlayer_config(db: &mut InMemoryDB, feature_bits: U256) {
-    let word_slot = U256::from_be_bytes(keccak256(FEATURE_WORDS_LABEL).0);
-    db.insert_account_storage(
-        XLAYER_CONFIG_STATE,
-        word_slot,
-        feature_bits | (U256::from(1u8) << FEATURE_CONFIG_ENABLED),
-    )
-    .unwrap();
-    let entries =
+    let feature_configs =
         [FEATURE_EOA_SIGN_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_ECRECOVER_POLICY]
             .into_iter()
-            .map(|bit| SolFeatureAddress {
-                bitIndex: U256::from(bit),
-                values: vec![POLICY.into_word()],
-            })
-            .collect::<Vec<_>>()
-            .abi_encode();
-    let data_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_DATA_LABEL).0);
-    let count_slot = U256::from_be_bytes(keccak256(FEATURE_CONFIG_WORD_COUNT_LABEL).0);
-    let words: Vec<U256> = entries
-        .chunks(32)
-        .map(|chunk| {
-            let mut word = [0u8; 32];
-            word[..chunk.len()].copy_from_slice(chunk);
-            U256::from_be_bytes(word)
-        })
-        .collect();
-    db.insert_account_storage(XLAYER_CONFIG_STATE, count_slot, U256::from(words.len())).unwrap();
-    for (index, word) in words.into_iter().enumerate() {
-        db.insert_account_storage(XLAYER_CONFIG_STATE, data_slot + U256::from(index), word)
-            .unwrap();
-    }
+            .map(|id| FeatureConfig { id, config_values: vec![POLICY.into_word()] })
+            .collect();
+    seed_effective_config(
+        db,
+        feature_bits | (U256::from(1u8) << FEATURE_CONFIG_ENABLED),
+        feature_configs,
+    );
 }
 
 fn env(chain_id: u64) -> EvmEnv<OpSpecId, BlockEnv> {
     let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
     cfg.chain_id = chain_id;
-    EvmEnv::new(cfg, BlockEnv { gas_limit: 5_000_000, ..Default::default() })
+    EvmEnv::new(
+        cfg,
+        BlockEnv {
+            number: U256::from(CONFIG_TEST_BLOCK),
+            gas_limit: 5_000_000,
+            ..Default::default()
+        },
+    )
 }
 
 fn call_tx(caller: Address, nonce: u64, target: Address, data: Vec<u8>) -> OpTx {

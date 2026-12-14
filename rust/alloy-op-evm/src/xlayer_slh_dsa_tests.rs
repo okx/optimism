@@ -6,6 +6,7 @@
 
 use super::*;
 use crate::{
+    xlayer_config_tests::{CONFIG_TEST_BLOCK, seed_effective_config},
     xlayer_precompiles::SLH_DSA_PRECOMPILE_ADDRESS,
     xlayer_slh_dsa::{
         SLH_DSA_SHA2_128S_GAS, SLH_DSA_SHA2_128S_INPUT_LEN, SLH_DSA_SHA2_128S_MSG_LEN,
@@ -18,9 +19,7 @@ use alloy_evm::{
 };
 use alloy_primitives::{B256, TxKind, U256, hex, keccak256};
 use op_revm::{
-    xlayer_config::{
-        FEATURE_SLH_DSA, FEATURE_WORDS_LABEL, XLAYER_CONFIG_STATE, XLayerConfigSnapshot,
-    },
+    xlayer_config::{FEATURE_CONFIG_ENABLED, FEATURE_SLH_DSA, XLayerConfigSnapshot},
     xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
 };
 use revm::{
@@ -282,14 +281,23 @@ fn execute_registered(data: &[u8], gas: u64) -> PrecompileOutput {
 fn env() -> EvmEnv<OpSpecId, BlockEnv> {
     let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
     cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
-    EvmEnv::new(cfg, BlockEnv { gas_limit: 5_000_000, ..Default::default() })
+    EvmEnv::new(
+        cfg,
+        BlockEnv {
+            number: U256::from(CONFIG_TEST_BLOCK),
+            gas_limit: 5_000_000,
+            ..Default::default()
+        },
+    )
 }
 
 fn config_db() -> InMemoryDB {
     let mut db = InMemoryDB::default();
-    let slot = U256::from_be_bytes(keccak256(FEATURE_WORDS_LABEL).0);
-    db.insert_account_storage(XLAYER_CONFIG_STATE, slot, U256::from(1u8) << FEATURE_SLH_DSA)
-        .unwrap();
+    seed_effective_config(
+        &mut db,
+        (U256::from(1u8) << FEATURE_CONFIG_ENABLED) | (U256::from(1u8) << FEATURE_SLH_DSA),
+        Vec::new(),
+    );
     db
 }
 
@@ -298,8 +306,9 @@ fn config_db() -> InMemoryDB {
 #[test]
 fn precompile_is_registered_for_every_spec() {
     let config = XLayerConfigSnapshot {
-        feature_words: vec![U256::from(1u8) << FEATURE_SLH_DSA],
-        feature_values: Default::default(),
+        feature_flags: (U256::from(1u8) << FEATURE_CONFIG_ENABLED) |
+            (U256::from(1u8) << FEATURE_SLH_DSA),
+        ..Default::default()
     };
     for spec in [OpSpecId::BEDROCK, OpSpecId::ECOTONE, OpSpecId::ISTHMUS, OpSpecId::JOVIAN] {
         let precompiles = XLayerPrecompiles::new(spec, Some(&config)).into_inner();

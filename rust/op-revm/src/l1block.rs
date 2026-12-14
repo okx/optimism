@@ -56,10 +56,10 @@ pub struct L1BlockInfo {
     pub empty_ecotone_scalars: bool,
     /// Last calculated l1 fee cost. Uses as a cache between validation and pre execution stages.
     pub tx_l1_cost: Option<U256>,
-    /// Raw `XLayer` feature and precompile flag words snapshotted when this block EVM was created.
+    /// `XLayer` config effective for this block, selected when the block EVM was created.
     ///
-    /// `None` means the snapshot could not be read and is a fatal config error. A zero-state
-    /// legacy snapshot is represented by `Some(XLayerConfigSnapshot::default())`.
+    /// `None` means the config could not be read and is a fatal config error. An empty config
+    /// state, where every feature is disabled, is `Some(XLayerConfigSnapshot::default())`.
     pub xlayer_config: Option<XLayerConfigSnapshot>,
 }
 
