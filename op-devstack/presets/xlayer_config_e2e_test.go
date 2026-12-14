@@ -429,7 +429,7 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		l2Artifact:   stateArtifact,
 	}
 
-	initData, err := systemConfigArtifact.ABI.Pack("initialize", owner, portal)
+	initData, err := systemConfigArtifact.ABI.Pack("initialize", owner, portal, sysgo.XLayerConfig)
 	dt.Require().NoError(err, "pack XLayerSystemConfig initialization")
 	sendL1Call(dt, l1, deployerKey, systemConfig, initData)
 

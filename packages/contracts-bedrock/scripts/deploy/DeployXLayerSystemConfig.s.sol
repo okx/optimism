@@ -27,6 +27,7 @@ contract DeployXLayerSystemConfig is Script {
     error BroadcasterMustBeOwner(address owner, address sender);
     error UnexpectedImplementationAddress(address expected, address actual);
     error UnexpectedProxyAddress(address expected, address actual);
+    error UnexpectedXLayerConfigTarget(address expected, address actual);
     error UnexpectedPortal(address expected, address actual);
     error UnexpectedOwner(address expected, address actual);
     error UnexpectedProxyAdminOwner(address expected, address actual);
@@ -36,6 +37,7 @@ contract DeployXLayerSystemConfig is Script {
         address owner = vm.envOr("OWNER", msg.sender);
         if (msg.sender != owner) revert BroadcasterMustBeOwner(owner, msg.sender);
         address portal = vm.envAddress("OPTIMISM_PORTAL");
+        address initialTarget = vm.envAddress("INITIAL_XLAYER_CONFIG_TARGET");
 
         bytes memory implementationInitCode = type(XLayerSystemConfig).creationCode;
         address predictedImplementation = DEPLOY_FACTORY.getAddress(implementationInitCode, IMPLEMENTATION_SALT);
@@ -52,7 +54,7 @@ contract DeployXLayerSystemConfig is Script {
             revert UnexpectedImplementationAddress(predictedImplementation, implementation);
         }
         if (proxy != predictedProxy) revert UnexpectedProxyAddress(predictedProxy, proxy);
-        XLayerSystemConfig(proxy).initialize(owner, portal);
+        XLayerSystemConfig(proxy).initialize(owner, portal, initialTarget);
 
         vm.stopBroadcast();
 
@@ -61,6 +63,9 @@ contract DeployXLayerSystemConfig is Script {
         }
         if (address(XLayerSystemConfig(proxy).portal()) != portal) {
             revert UnexpectedPortal(portal, address(XLayerSystemConfig(proxy).portal()));
+        }
+        if (XLayerSystemConfig(proxy).xlayerConfigPrecompile() != initialTarget) {
+            revert UnexpectedXLayerConfigTarget(initialTarget, XLayerSystemConfig(proxy).xlayerConfigPrecompile());
         }
 
         _assertProxyAdminOwner(proxy, owner);
@@ -71,6 +76,7 @@ contract DeployXLayerSystemConfig is Script {
         console2.log("SystemConfig implementation:", implementation);
         console2.log("SystemConfig proxy:", proxy);
         console2.log("Portal:", portal);
+        console2.log("Initial XLayerConfig target:", initialTarget);
     }
 
     function _assertProxyAdminOwner(address _proxy, address _owner) internal view {

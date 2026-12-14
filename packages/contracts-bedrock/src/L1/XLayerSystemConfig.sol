@@ -54,6 +54,9 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Portal used to send the config force tx.
     IXLayerConfigPortal public portal;
 
+    /// @notice Current L2 target of config force txs.
+    address public xlayerConfigPrecompile;
+
     /// @notice Aggregated feature flags of the latest submitted config.
     uint256 public featureFlags;
 
@@ -68,6 +71,9 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
 
     /// @notice Emitted when the aggregated config is sent to L2.
     event ConfigDeposited(uint256 featureFlags, uint256 l2EffectiveBlock, bytes data);
+
+    /// @notice Emitted when the L2 config target is changed.
+    event XLayerConfigPrecompileSet(address indexed previous, address indexed current);
 
     /// @notice Thrown when an address argument is zero.
     error ZeroAddress();
@@ -101,11 +107,24 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Initializes the owner and the portal used for force txs.
     /// @param _owner  Owner allowed to update features.
     /// @param _portal OptimismPortal2 of the X Layer chain.
-    function initialize(address _owner, address _portal) external initializer {
+    /// @param _xlayerConfigPrecompile Initial L2 target for config force txs.
+    function initialize(address _owner, address _portal, address _xlayerConfigPrecompile) external initializer {
         _assertOnlyProxyAdminOrProxyAdminOwner();
-        if (_owner == address(0) || _portal == address(0)) revert ZeroAddress();
+        if (
+            _owner == address(0) || _portal == address(0) || _xlayerConfigPrecompile == address(0)
+        ) revert ZeroAddress();
         __Ownable_init(_owner);
         portal = IXLayerConfigPortal(_portal);
+        xlayerConfigPrecompile = _xlayerConfigPrecompile;
+        emit XLayerConfigPrecompileSet(address(0), _xlayerConfigPrecompile);
+    }
+
+    /// @notice Sets the L2 target for subsequent config force txs.
+    function setXLayerConfigPrecompile(address _xlayerConfigPrecompile) external onlyOwner {
+        if (_xlayerConfigPrecompile == address(0)) revert ZeroAddress();
+        address previous = xlayerConfigPrecompile;
+        xlayerConfigPrecompile = _xlayerConfigPrecompile;
+        emit XLayerConfigPrecompileSet(previous, _xlayerConfigPrecompile);
     }
 
     /// @notice Enables or disables one feature and sends the complete config to L2.
@@ -146,7 +165,7 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
         bytes memory data = abi.encodeCall(IXLayerConfig.setConfig, (flags, configs, effectiveBlock));
         uint64 gasLimit = portal.minimumGasLimit(uint64(data.length));
         if (gasLimit < MIN_L2_GAS_LIMIT) gasLimit = MIN_L2_GAS_LIMIT;
-        portal.depositTransaction(L2_XLAYER_CONFIG, 0, gasLimit, false, data);
+        portal.depositTransaction(xlayerConfigPrecompile, 0, gasLimit, false, data);
         emit ConfigDeposited(flags, effectiveBlock, data);
     }
 

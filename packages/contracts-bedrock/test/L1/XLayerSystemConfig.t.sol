@@ -45,7 +45,9 @@ contract XLayerConfigPortalMock {
 
 contract XLayerSystemConfigTest is Test {
     event FeatureConfigSet(uint256 indexed id, bool enabled, uint256 l2EffectiveBlock, bytes32[] configValues);
+    event XLayerConfigPrecompileSet(address indexed previous, address indexed current);
 
+    address internal constant L2_XLAYER_CONFIG = 0x786C617965720000000000000000000000000000;
     uint256 internal constant ML_DSA = 3;
     uint256 internal constant SLH_DSA = 4;
     uint256 internal constant EOA_SIGN_POLICY = 5;
@@ -69,7 +71,7 @@ contract XLayerSystemConfigTest is Test {
             )
         );
         vm.prank(proxyAdminOwner);
-        config.initialize(owner, address(portal));
+        config.initialize(owner, address(portal), L2_XLAYER_CONFIG);
     }
 
     function _values(bytes32 _value) internal pure returns (bytes32[] memory values) {
@@ -87,7 +89,7 @@ contract XLayerSystemConfigTest is Test {
             config.getLatestConfig();
         bytes memory expected = abi.encodeCall(IXLayerConfig.setConfig, (flags, configs, effectiveBlock));
         assertEq(portal.lastFrom(), address(config));
-        assertEq(portal.lastTo(), config.L2_XLAYER_CONFIG());
+        assertEq(portal.lastTo(), config.xlayerConfigPrecompile());
         assertEq(portal.lastValue(), 0);
         assertFalse(portal.lastIsCreation());
         assertEq(portal.lastData(), expected);
@@ -99,6 +101,7 @@ contract XLayerSystemConfigTest is Test {
         assertEq(config.owner(), owner);
         assertEq(address(config.portal()), address(portal));
         assertEq(config.L2_XLAYER_CONFIG(), 0x786C617965720000000000000000000000000000);
+        assertEq(config.xlayerConfigPrecompile(), config.L2_XLAYER_CONFIG());
         assertEq(config.MIN_L2_GAS_LIMIT(), 600_000);
         (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs, uint256 effectiveBlock) =
             config.getLatestConfig();
@@ -109,19 +112,20 @@ contract XLayerSystemConfigTest is Test {
 
     function test_initialize_twice_reverts() external {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        config.initialize(owner, address(portal));
+        config.initialize(owner, address(portal), L2_XLAYER_CONFIG);
     }
 
     function test_initialize_implementation_reverts() external {
         vm.expectRevert(Initializable.InvalidInitialization.selector);
-        implementation.initialize(owner, address(portal));
+        implementation.initialize(owner, address(portal), L2_XLAYER_CONFIG);
     }
 
     function test_initialize_zeroAddress_reverts() external {
         XLayerSystemConfig fresh = new XLayerSystemConfig();
-        for (uint256 i; i < 2; i++) {
+        for (uint256 i; i < 3; i++) {
             address initialOwner = i == 0 ? address(0) : owner;
-            address initialPortal = i == 0 ? address(portal) : address(0);
+            address initialPortal = i == 1 ? address(0) : address(portal);
+            address initialTarget = i == 2 ? address(0) : L2_XLAYER_CONFIG;
             XLayerSystemConfig freshProxy = XLayerSystemConfig(
                 address(
                     new TransparentUpgradeableProxy(address(fresh), proxyAdminOwner, bytes(""))
@@ -129,7 +133,7 @@ contract XLayerSystemConfigTest is Test {
             );
             vm.prank(proxyAdminOwner);
             vm.expectRevert(XLayerSystemConfig.ZeroAddress.selector);
-            freshProxy.initialize(initialOwner, initialPortal);
+            freshProxy.initialize(initialOwner, initialPortal, initialTarget);
         }
     }
 
@@ -146,7 +150,46 @@ contract XLayerSystemConfigTest is Test {
         vm.expectRevert(
             abi.encodeWithSelector(XLayerSystemConfig.UnauthorizedInitializer.selector, nonOwner)
         );
-        freshProxy.initialize(owner, address(portal));
+        freshProxy.initialize(owner, address(portal), L2_XLAYER_CONFIG);
+    }
+
+    function test_initialize_setsXLayerConfigPrecompile_succeeds() external {
+        address initialTarget = makeAddr("initialTarget");
+        XLayerSystemConfig freshImplementation = new XLayerSystemConfig();
+        XLayerSystemConfig freshProxy = XLayerSystemConfig(
+            address(
+                new TransparentUpgradeableProxy(address(freshImplementation), proxyAdminOwner, bytes(""))
+            )
+        );
+        vm.prank(proxyAdminOwner);
+        freshProxy.initialize(owner, address(portal), initialTarget);
+        assertEq(freshProxy.xlayerConfigPrecompile(), initialTarget);
+    }
+
+    function test_setXLayerConfigPrecompile_succeeds() external {
+        address mock = makeAddr("mock");
+
+        vm.expectEmit(address(config));
+        emit XLayerConfigPrecompileSet(L2_XLAYER_CONFIG, mock);
+        vm.prank(owner);
+        config.setXLayerConfigPrecompile(mock);
+        assertEq(config.xlayerConfigPrecompile(), mock);
+
+        _set(ML_DSA, true, 120, new bytes32[](0));
+        assertEq(portal.lastTo(), mock);
+        _assertDepositMatchesLatestConfig();
+    }
+
+    function test_setXLayerConfigPrecompile_notOwner_reverts() external {
+        vm.prank(nonOwner);
+        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, nonOwner));
+        config.setXLayerConfigPrecompile(makeAddr("mock"));
+    }
+
+    function test_setXLayerConfigPrecompile_zeroAddress_reverts() external {
+        vm.prank(owner);
+        vm.expectRevert(XLayerSystemConfig.ZeroAddress.selector);
+        config.setXLayerConfigPrecompile(address(0));
     }
 
     function test_setFeatureConfig_notOwner_reverts() external {
