@@ -36,7 +36,7 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     bytes32 private constant PROXY_ADMIN_SLOT =
         0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
 
-    /// @notice Fixed L2 address of the XLayerConfig precompile.
+    /// @notice Canonical L2 address of the XLayerConfig precompile.
     address public constant L2_XLAYER_CONFIG = 0x786C617965720000000000000000000000000000;
 
     /// @notice Number of feature bits in `featureFlags`; valid feature IDs are below this value.
@@ -54,9 +54,6 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Portal used to send the config force tx.
     IXLayerConfigPortal public portal;
 
-    /// @notice Current L2 target of config force txs.
-    address public xlayerConfigPrecompile;
-
     /// @notice Aggregated feature flags of the latest submitted config.
     uint256 public featureFlags;
 
@@ -65,6 +62,9 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
 
     /// @notice Values of each enabled feature.
     mapping(uint256 => bytes32[]) internal configValuesById;
+
+    /// @notice Current L2 target of config force txs.
+    address public xlayerConfigPrecompile;
 
     /// @notice Emitted when the owner updates one feature.
     event FeatureConfigSet(uint256 indexed id, bool enabled, uint256 l2EffectiveBlock, bytes32[] configValues);
