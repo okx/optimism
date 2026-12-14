@@ -65,13 +65,11 @@ contract XLayerSystemConfigTest is Test {
         implementation = new XLayerSystemConfig();
         config = XLayerSystemConfig(
             address(
-                new TransparentUpgradeableProxy(
-                    address(implementation),
-                    proxyAdminOwner,
-                    abi.encodeCall(XLayerSystemConfig.initialize, (owner, address(portal)))
-                )
+                new TransparentUpgradeableProxy(address(implementation), proxyAdminOwner, bytes(""))
             )
         );
+        vm.prank(proxyAdminOwner);
+        config.initialize(owner, address(portal));
     }
 
     function _values(bytes32 _value) internal pure returns (bytes32[] memory values) {
@@ -124,13 +122,31 @@ contract XLayerSystemConfigTest is Test {
         for (uint256 i; i < 2; i++) {
             address initialOwner = i == 0 ? address(0) : owner;
             address initialPortal = i == 0 ? address(portal) : address(0);
-            vm.expectRevert(XLayerSystemConfig.ZeroAddress.selector);
-            new TransparentUpgradeableProxy(
-                address(fresh),
-                proxyAdminOwner,
-                abi.encodeCall(XLayerSystemConfig.initialize, (initialOwner, initialPortal))
+            XLayerSystemConfig freshProxy = XLayerSystemConfig(
+                address(
+                    new TransparentUpgradeableProxy(address(fresh), proxyAdminOwner, bytes(""))
+                )
             );
+            vm.prank(proxyAdminOwner);
+            vm.expectRevert(XLayerSystemConfig.ZeroAddress.selector);
+            freshProxy.initialize(initialOwner, initialPortal);
         }
+    }
+
+    function test_initialize_notProxyAdminOwner_reverts() external {
+        XLayerSystemConfig freshImplementation = new XLayerSystemConfig();
+        XLayerSystemConfig freshProxy = XLayerSystemConfig(
+            address(
+                new TransparentUpgradeableProxy(
+                    address(freshImplementation), proxyAdminOwner, bytes("")
+                )
+            )
+        );
+        vm.prank(nonOwner);
+        vm.expectRevert(
+            abi.encodeWithSelector(XLayerSystemConfig.UnauthorizedInitializer.selector, nonOwner)
+        );
+        freshProxy.initialize(owner, address(portal));
     }
 
     function test_setFeatureConfig_notOwner_reverts() external {

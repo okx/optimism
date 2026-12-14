@@ -91,6 +91,26 @@ func sendL2Call(
 	to common.Address,
 	data []byte,
 ) {
+	sendCall(t, client, key, to, data)
+}
+
+func sendL1Call(
+	t devtest.T,
+	client *ethclient.Client,
+	key *ecdsa.PrivateKey,
+	to common.Address,
+	data []byte,
+) {
+	sendCall(t, client, key, to, data)
+}
+
+func sendCall(
+	t devtest.T,
+	client *ethclient.Client,
+	key *ecdsa.PrivateKey,
+	to common.Address,
+	data []byte,
+) {
 	chainID, err := client.ChainID(t.Ctx())
 	t.Require().NoError(err, "read L2 chain ID")
 	nonce, err := client.PendingNonceAt(t.Ctx(), crypto.PubkeyToAddress(key.PublicKey))
@@ -385,17 +405,20 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	dt.Require().NoError(err, "read deployer nonce")
 	dt.Require().Zero(deployerNonce, "XLayerSystemConfig deployer must be unused")
 	systemConfigArtifact := configArtifact(dt, artifactsDir, sysgo.XLayerSystemConfigArtifact)
-	proxyArtifact := configArtifact(dt, artifactsDir, "XLayerTestProxy.sol/XLayerTestProxy.json")
+	proxyArtifact := configArtifact(
+		dt,
+		artifactsDir,
+		"TransparentUpgradeableProxy.sol/TransparentUpgradeableProxy.json",
+	)
 	portalOutput, err := l1.CallContract(dt.Ctx(), ethereum.CallMsg{
 		To:   ptrTo(sys.L2Chain.Escape().Deployment().SystemConfigProxyAddr()),
 		Data: configTestSelector("optimismPortal()"),
 	}, nil)
 	dt.Require().NoError(err, "read OptimismPortal address")
 	portal := common.BytesToAddress(portalOutput)
+	owner := crypto.PubkeyToAddress(deployerKey.PublicKey)
 	implementation := deployArtifact(dt, l1, deployerKey, systemConfigArtifact)
-	initData, err := systemConfigArtifact.ABI.Pack("initialize", crypto.PubkeyToAddress(deployerKey.PublicKey), portal)
-	dt.Require().NoError(err, "pack XLayerSystemConfig initialization")
-	systemConfig := deployArtifact(dt, l1, deployerKey, proxyArtifact, implementation, initData)
+	systemConfig := deployArtifact(dt, l1, deployerKey, proxyArtifact, implementation, owner, []byte{})
 	dt.Require().Equal(sysgo.XLayerDevnetSystemConfig, systemConfig, "unexpected XLayerSystemConfig address")
 
 	configurator := &featureConfigurator{
@@ -405,6 +428,10 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		systemConfig: bind.NewBoundContract(systemConfig, systemConfigArtifact.ABI, l1, l1, l1),
 		l2Artifact:   stateArtifact,
 	}
+
+	initData, err := systemConfigArtifact.ABI.Pack("initialize", owner, portal)
+	dt.Require().NoError(err, "pack XLayerSystemConfig initialization")
+	sendL1Call(dt, l1, deployerKey, systemConfig, initData)
 
 	gaslessOwnerKey := keys.Secret(configTestOwnerKey)
 	gaslessOwner := crypto.PubkeyToAddress(gaslessOwnerKey.PublicKey)

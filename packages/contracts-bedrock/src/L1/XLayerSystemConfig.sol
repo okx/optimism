@@ -20,6 +20,10 @@ interface IXLayerConfigPortal {
     function minimumGasLimit(uint64 _byteCount) external pure returns (uint64);
 }
 
+interface IOZProxyAdmin {
+    function owner() external view returns (address);
+}
+
 /// @custom:proxied true
 /// @title XLayerSystemConfig
 /// @notice L1 source of truth for X Layer feature flags. The owner updates one feature at a time;
@@ -29,6 +33,9 @@ interface IXLayerConfigPortal {
 /// @dev L2 validates `l2EffectiveBlock` against the current L2 block. A deposit that L2 rejects
 ///      leaves this contract ahead of L2 until the owner submits a later effective block.
 contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
+    bytes32 private constant PROXY_ADMIN_SLOT =
+        0xb53127684a568b3173ae13b9f8a6016e243e63b6e8ee1178d6a717850b5d6103;
+
     /// @notice Fixed L2 address of the XLayerConfig precompile.
     address public constant L2_XLAYER_CONFIG = 0x786C617965720000000000000000000000000000;
 
@@ -65,6 +72,12 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Thrown when an address argument is zero.
     error ZeroAddress();
 
+    /// @notice Thrown when the proxy admin cannot be found.
+    error ProxyAdminNotFound();
+
+    /// @notice Thrown when the initializer is called by an address other than the proxy admin.
+    error UnauthorizedInitializer(address caller);
+
     /// @notice Thrown when a feature ID does not fit in `featureFlags`.
     error FeatureIdOutOfRange(uint256 id);
 
@@ -89,6 +102,7 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @param _owner  Owner allowed to update features.
     /// @param _portal OptimismPortal2 of the X Layer chain.
     function initialize(address _owner, address _portal) external initializer {
+        _assertOnlyProxyAdminOrProxyAdminOwner();
         if (_owner == address(0) || _portal == address(0)) revert ZeroAddress();
         __Ownable_init(_owner);
         portal = IXLayerConfigPortal(_portal);
@@ -134,6 +148,19 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
         if (gasLimit < MIN_L2_GAS_LIMIT) gasLimit = MIN_L2_GAS_LIMIT;
         portal.depositTransaction(L2_XLAYER_CONFIG, 0, gasLimit, false, data);
         emit ConfigDeposited(flags, effectiveBlock, data);
+    }
+
+    /// @notice Reverts unless the caller is the OZ proxy admin or its owner.
+    function _assertOnlyProxyAdminOrProxyAdminOwner() internal view {
+        address proxyAdmin;
+        bytes32 slot = PROXY_ADMIN_SLOT;
+        assembly ("memory-safe") {
+            proxyAdmin := sload(slot)
+        }
+        if (proxyAdmin == address(0)) revert ProxyAdminNotFound();
+        if (msg.sender != proxyAdmin && IOZProxyAdmin(proxyAdmin).owner() != msg.sender) {
+            revert UnauthorizedInitializer(msg.sender);
+        }
     }
 
     /// @notice Returns whether a feature is enabled and its values; disabled features return
