@@ -206,22 +206,22 @@ contract XLayerSystemConfigTest is Test {
 
     function test_setFeatureConfig_zeroEffectiveBlock_reverts() external {
         vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(XLayerSystemConfig.InvalidEffectiveBlock.selector, 0, 0));
+        vm.expectRevert(abi.encodeWithSelector(XLayerSystemConfig.InvalidEffectiveBlock.selector, 0));
         config.setFeatureConfig(ML_DSA, true, 0, new bytes32[](0));
     }
 
-    function test_setFeatureConfig_effectiveBlockNotIncreasing_reverts() external {
+    function test_setFeatureConfig_replacesPendingEffectiveBlock_succeeds() external {
         _set(ML_DSA, true, 120, new bytes32[](0));
-        for (uint256 i; i < 2; i++) {
-            uint256 effectiveBlock = 119 + i;
-            vm.prank(owner);
-            vm.expectRevert(
-                abi.encodeWithSelector(XLayerSystemConfig.InvalidEffectiveBlock.selector, effectiveBlock, 120)
-            );
-            config.setFeatureConfig(SLH_DSA, true, effectiveBlock, new bytes32[](0));
-        }
-        assertEq(config.l2EffectiveBlock(), 120);
-        assertEq(portal.depositCount(), 1);
+        _set(SLH_DSA, true, 110, new bytes32[](0));
+
+        assertEq(config.l2EffectiveBlock(), 110);
+        (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs, uint256 effectiveBlock) =
+            config.getLatestConfig();
+        assertEq(flags, (1 << ML_DSA) | (1 << SLH_DSA));
+        assertEq(configs.length, 0);
+        assertEq(effectiveBlock, 110);
+        assertEq(portal.depositCount(), 2);
+        _assertDepositMatchesLatestConfig();
     }
 
     function test_setFeatureConfig_tooManyConfigValues_reverts() external {

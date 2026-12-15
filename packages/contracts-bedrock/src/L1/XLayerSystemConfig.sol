@@ -87,8 +87,8 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Thrown when a feature ID does not fit in `featureFlags`.
     error FeatureIdOutOfRange(uint256 id);
 
-    /// @notice Thrown when `l2EffectiveBlock` is zero or not after the previous effective block.
-    error InvalidEffectiveBlock(uint256 l2EffectiveBlock, uint256 previousEffectiveBlock);
+    /// @notice Thrown when `l2EffectiveBlock` is zero.
+    error InvalidEffectiveBlock(uint256 l2EffectiveBlock);
 
     /// @notice Thrown when a feature carries more than `MAX_CONFIG_VALUES` values.
     error TooManyConfigValues(uint256 count);
@@ -130,7 +130,7 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     /// @notice Enables or disables one feature and sends the complete config to L2.
     /// @param _id               Feature bit, below `MAX_FEATURES`.
     /// @param _enabled          Whether the feature is enabled.
-    /// @param _l2EffectiveBlock First L2 block using the new config; must exceed the previous one.
+    /// @param _l2EffectiveBlock First L2 block using the new config; L2 requires it to be in the future.
     /// @param _configValues     Opaque values of the feature; must be empty when disabling.
     function setFeatureConfig(
         uint256 _id,
@@ -142,9 +142,7 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
         onlyOwner
     {
         if (_id >= MAX_FEATURES) revert FeatureIdOutOfRange(_id);
-        if (_l2EffectiveBlock == 0 || _l2EffectiveBlock <= l2EffectiveBlock) {
-            revert InvalidEffectiveBlock(_l2EffectiveBlock, l2EffectiveBlock);
-        }
+        if (_l2EffectiveBlock == 0) revert InvalidEffectiveBlock(_l2EffectiveBlock);
         if (_configValues.length > MAX_CONFIG_VALUES) revert TooManyConfigValues(_configValues.length);
 
         uint256 bit = 1 << _id;
