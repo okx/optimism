@@ -32,7 +32,7 @@ use op_revm::{
     handler::OpHandler,
     precompiles::OpPrecompiles,
     transaction::OpTxTr,
-    xlayer_config::read_config_state,
+    xlayer_config::{FEATURE_CONFIG_ENABLED, legacy_feature_flags, read_config_state},
     xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
 };
 use revm::{
@@ -91,7 +91,10 @@ fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64, block: U256)
             return chain;
         }
     };
-    let snapshot = state.snapshot_at(block);
+    let mut snapshot = state.snapshot_at(block);
+    if !snapshot.feature_enabled(FEATURE_CONFIG_ENABLED).0 {
+        snapshot.feature_flags = legacy_feature_flags(chain_id);
+    }
     tracing::debug!(
         target: "xlayer::config",
         chain_id,

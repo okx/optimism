@@ -394,10 +394,10 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	dt.Require().Equal(l1ToL2Alias(sysgo.XLayerDevnetSystemConfig), authorized,
 		"precompile must trust the aliased devnet XLayerSystemConfig")
 
-	// Empty config state disables every feature, so no PQ precompile is installed.
+	// Empty config state uses devnet legacy defaults, so PQ precompiles are installed.
 	mldsaOutput, err := l2.CallContract(dt.Ctx(), ethereum.CallMsg{To: &configTestMLDSAAddress}, nil)
-	dt.Require().NoError(err, "call unregistered ML-DSA address")
-	dt.Require().Empty(mldsaOutput, "empty config must not register ML-DSA")
+	dt.Require().NoError(err, "legacy default ML-DSA precompile must execute")
+	dt.Require().Equal(make([]byte, 32), mldsaOutput, "empty ML-DSA input must return false")
 
 	// Deploy XLayerSystemConfig on L1 at the address the devnet precompile trusts.
 	deployerKey := keys.Secret(sysgo.XLayerSystemConfigDeployerKey)
@@ -441,8 +441,8 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	verifier := deployArtifact(dt, l2, gaslessOwnerKey, verifierArtifact)
 	sendL2Call(dt, l2, gaslessOwnerKey, policy, configTestSelector("initialize()"))
 
-	// The first update writes the chain baseline (ML-DSA + SLH-DSA on devnet) and turns on the
-	// global switch with no other feature once it is effective.
+	// The first update writes the devnet baseline (Gasless, Force Tx Blacklist, ML-DSA and SLH-DSA)
+	// and applies the requested config (global switch only) once it is effective.
 	configurator.set(dt, 0, true)
 
 	for _, call := range [][]byte{

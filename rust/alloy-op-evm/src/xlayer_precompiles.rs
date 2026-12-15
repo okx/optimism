@@ -178,7 +178,8 @@ mod tests {
         },
         xlayer_eoa_policy::{
             ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT,
-            ecrecover_tx_key, eoa_sign_disabled_key,
+            XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID, ecrecover_tx_key,
+            eoa_sign_disabled_key,
         },
     };
     use revm::{
@@ -190,8 +191,12 @@ mod tests {
     const RECOVERED: Address = address!("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
 
     fn test_env() -> EvmEnv<OpSpecId, BlockEnv> {
+        test_env_for_chain(XLAYER_DEVNET_CHAIN_ID)
+    }
+
+    fn test_env_for_chain(chain_id: u64) -> EvmEnv<OpSpecId, BlockEnv> {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
-        cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
+        cfg.chain_id = chain_id;
         EvmEnv::new(
             cfg,
             BlockEnv {
@@ -278,16 +283,27 @@ mod tests {
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
 
-        // Without the global switch the same feature bits install nothing.
-        let config = XLayerConfigSnapshot { feature_flags: pq_flags, ..Default::default() };
-        let precompiles = XLayerPrecompiles::new(OpSpecId::JOVIAN, Some(&config)).into_inner();
-        assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
-        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
-
         // An empty config state installs no PQ precompile.
         let precompiles =
             XLayerPrecompiles::new(OpSpecId::JOVIAN, Some(&XLayerConfigSnapshot::default()))
                 .into_inner();
+        assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
+        assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
+    }
+
+    #[test]
+    fn empty_state_uses_chain_legacy_pq_precompiles() {
+        for chain_id in [XLAYER_DEVNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID] {
+            let evm = OpEvmFactory::<OpTx>::default()
+                .create_evm(InMemoryDB::default(), test_env_for_chain(chain_id));
+            let precompiles = &evm.inner.0.precompiles;
+            assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
+            assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
+        }
+
+        let evm = OpEvmFactory::<OpTx>::default()
+            .create_evm(InMemoryDB::default(), test_env_for_chain(XLAYER_MAINNET_CHAIN_ID));
+        let precompiles = &evm.inner.0.precompiles;
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
     }

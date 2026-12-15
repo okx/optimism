@@ -4,10 +4,10 @@ use super::*;
 use alloy_primitives::{B256, U256};
 use op_revm::xlayer_config::{
     ConfigRecord, FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY,
-    FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY, FEATURE_GASLESS, FEATURE_ML_DSA,
-    FEATURE_SLH_DSA, FeatureConfig, RecordSlots, XLAYER_CONFIG_STATE,
-    XLAYER_MAINNET_BASELINE_FLAGS, XLAYER_TESTNET_BASELINE_FLAGS, XLayerConfigSnapshot,
-    record_storage,
+    FEATURE_EIP7702_AUTHORITY_GUARD, FEATURE_EOA_SIGN_POLICY, FEATURE_FORCE_TX_BLACKLIST,
+    FEATURE_GASLESS, FEATURE_ML_DSA, FEATURE_SLH_DSA, FeatureConfig, RecordSlots,
+    XLAYER_CONFIG_STATE, XLAYER_MAINNET_BASELINE_FLAGS, XLAYER_TESTNET_BASELINE_FLAGS,
+    XLayerConfigSnapshot, legacy_feature_flags, record_storage,
 };
 use revm::{
     Database,
@@ -51,14 +51,23 @@ fn policy_configs(policy: Address) -> Vec<FeatureConfig> {
 }
 
 #[test]
-fn empty_state_disables_every_feature() {
-    for chain_id in [XLAYER_DEVNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID] {
+fn empty_state_uses_chain_legacy_defaults() {
+    for (chain_id, expect_pq) in [
+        (XLAYER_DEVNET_CHAIN_ID, true),
+        (XLAYER_TESTNET_CHAIN_ID, true),
+        (XLAYER_MAINNET_CHAIN_ID, false),
+    ] {
         let chain = load_xlayer_evm_config(&mut InMemoryDB::default(), chain_id, U256::from(100));
         let config = chain.xlayer_config.expect("XLayer chain has a config snapshot");
-        assert_eq!(config, XLayerConfigSnapshot::default());
-        for bit in 0..8 {
-            assert!(!config.feature_enabled(bit).0, "bit {bit} must be disabled");
-        }
+        assert_eq!(config.feature_flags, legacy_feature_flags(chain_id));
+        assert!(!config.feature_enabled(FEATURE_CONFIG_ENABLED).0);
+        assert!(config.feature_enabled(FEATURE_GASLESS).0);
+        assert!(config.feature_enabled(FEATURE_FORCE_TX_BLACKLIST).0);
+        assert_eq!(config.feature_enabled(FEATURE_ML_DSA).0, expect_pq);
+        assert_eq!(config.feature_enabled(FEATURE_SLH_DSA).0, expect_pq);
+        assert!(!config.feature_enabled(FEATURE_EOA_SIGN_POLICY).0);
+        assert!(!config.feature_enabled(FEATURE_EIP7702_AUTHORITY_GUARD).0);
+        assert!(!config.feature_enabled(FEATURE_ECRECOVER_POLICY).0);
     }
 }
 
@@ -91,12 +100,19 @@ fn stored_config_is_selected_by_block_number() {
             .expect("XLayer chain has a config snapshot")
     };
 
-    assert_eq!(at(&mut db, 100), XLayerConfigSnapshot::default());
+    assert_eq!(
+        at(&mut db, 100),
+        XLayerConfigSnapshot {
+            feature_flags: legacy_feature_flags(XLAYER_TESTNET_CHAIN_ID),
+            ..Default::default()
+        }
+    );
 
     let baseline = at(&mut db, 109);
     assert!(baseline.feature_enabled(FEATURE_ML_DSA).0);
     assert!(baseline.feature_enabled(FEATURE_SLH_DSA).0);
-    assert!(!baseline.feature_enabled(FEATURE_GASLESS).0);
+    assert!(baseline.feature_enabled(FEATURE_GASLESS).0);
+    assert!(baseline.feature_enabled(FEATURE_FORCE_TX_BLACKLIST).0);
     assert_eq!(baseline.feature_enabled(FEATURE_ECRECOVER_POLICY), (false, &[][..]));
 
     let current = at(&mut db, 110);
@@ -110,19 +126,32 @@ fn stored_config_is_selected_by_block_number() {
 }
 
 #[test]
-fn global_switch_off_disables_stored_features() {
-    let mut db = InMemoryDB::default();
-    seed_effective_config(&mut db, flags(&[FEATURE_ML_DSA, FEATURE_SLH_DSA]), Vec::new());
-    let config =
-        load_xlayer_evm_config(&mut db, XLAYER_DEVNET_CHAIN_ID, U256::from(CONFIG_TEST_BLOCK))
+fn global_switch_off_uses_chain_legacy_defaults() {
+    for (chain_id, expected_pq) in [
+        (XLAYER_DEVNET_CHAIN_ID, true),
+        (XLAYER_TESTNET_CHAIN_ID, true),
+        (XLAYER_MAINNET_CHAIN_ID, false),
+    ] {
+        let mut db = InMemoryDB::default();
+        seed_effective_config(
+            &mut db,
+            flags(&[FEATURE_ML_DSA, FEATURE_ECRECOVER_POLICY]),
+            Vec::new(),
+        );
+        let config = load_xlayer_evm_config(&mut db, chain_id, U256::from(CONFIG_TEST_BLOCK))
             .xlayer_config
             .expect("XLayer chain has a config snapshot");
-    assert!(!config.feature_enabled(FEATURE_ML_DSA).0);
-    assert!(!config.feature_enabled(FEATURE_SLH_DSA).0);
+        assert_eq!(config.feature_flags, legacy_feature_flags(chain_id));
+        assert!(config.feature_enabled(FEATURE_GASLESS).0);
+        assert!(config.feature_enabled(FEATURE_FORCE_TX_BLACKLIST).0);
+        assert_eq!(config.feature_enabled(FEATURE_ML_DSA).0, expected_pq);
+        assert_eq!(config.feature_enabled(FEATURE_SLH_DSA).0, expected_pq);
+        assert!(!config.feature_enabled(FEATURE_ECRECOVER_POLICY).0);
+    }
 }
 
 #[test]
-fn mainnet_baseline_keeps_only_the_blacklist_flag() {
+fn mainnet_baseline_enables_gasless_and_blacklist() {
     let mut db = InMemoryDB::default();
     seed_record(
         &mut db,
@@ -136,8 +165,9 @@ fn mainnet_baseline_keeps_only_the_blacklist_flag() {
     let config = load_xlayer_evm_config(&mut db, XLAYER_MAINNET_CHAIN_ID, U256::from(101))
         .xlayer_config
         .expect("XLayer chain has a config snapshot");
-    assert_eq!(config.feature_flags, U256::from(0x05));
-    assert!(config.feature_enabled(2).0);
+    assert_eq!(config.feature_flags, U256::from(0x07));
+    assert!(config.feature_enabled(FEATURE_GASLESS).0);
+    assert!(config.feature_enabled(FEATURE_FORCE_TX_BLACKLIST).0);
     assert!(!config.feature_enabled(FEATURE_ML_DSA).0);
     assert!(!config.feature_enabled(FEATURE_SLH_DSA).0);
 }

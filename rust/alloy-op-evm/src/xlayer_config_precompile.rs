@@ -276,7 +276,7 @@ mod tests {
         OpSpecId, OpTransaction,
         xlayer_config::{
             FEATURE_CONFIG_ENABLED, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA,
-            XLAYER_TESTNET_BASELINE_FLAGS, read_config_state,
+            XLAYER_TESTNET_BASELINE_FLAGS, legacy_feature_flags, read_config_state,
         },
         xlayer_eoa_policy::{
             XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
@@ -416,9 +416,12 @@ mod tests {
     }
 
     #[test]
-    fn empty_state_returns_zero_values() {
+    fn empty_state_returns_chain_defaults() {
         let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
-        assert_eq!(get_config(&mut evm), (U256::ZERO, Vec::new(), U256::ZERO));
+        assert_eq!(
+            get_config(&mut evm),
+            (legacy_feature_flags(XLAYER_DEVNET_CHAIN_ID), Vec::new(), U256::ZERO)
+        );
         assert_eq!(get_pending_config(&mut evm), (U256::ZERO, Vec::new(), U256::ZERO));
         let enabled = call_config(
             &mut evm,
@@ -561,9 +564,12 @@ mod tests {
         }];
         let db = commit_set_config(InMemoryDB::default(), 100, c1_flags, c1_configs.clone(), 110);
 
-        // The block that carries the first update stays disabled; getPendingConfig sees C1.
+        // The block that carries the first update uses chain defaults; getPendingConfig sees C1.
         let mut evm = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, 100);
-        assert_eq!(get_config(&mut evm), (U256::ZERO, Vec::new(), U256::ZERO));
+        assert_eq!(
+            get_config(&mut evm),
+            (legacy_feature_flags(XLAYER_DEVNET_CHAIN_ID), Vec::new(), U256::ZERO)
+        );
         assert_eq!(get_pending_config(&mut evm), (c1_flags, c1_configs.clone(), U256::from(110)));
 
         for block in [101, 109] {

@@ -4,7 +4,8 @@
 //! record that was effective before the latest update (or the chain baseline written by the first
 //! update), and `newConfig`, the latest submitted record. Each record has an `effectiveBlock`;
 //! `effectiveBlock == 0` marks an empty record. For block `B` the effective record is the one with
-//! the largest `effectiveBlock <= B`, and an empty state means every feature is disabled.
+//! the largest `effectiveBlock <= B`. When no record is effective, the EVM loader applies the
+//! chain's legacy feature defaults.
 
 use crate::xlayer_eoa_policy::{
     XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
@@ -44,10 +45,16 @@ pub const FEATURE_EIP7702_AUTHORITY_GUARD: usize = 6;
 /// Feature bit for the ecrecover policy.
 pub const FEATURE_ECRECOVER_POLICY: usize = 7;
 
-/// Testnet baseline written by the first update: Config Enabled + ML-DSA + SLH-DSA.
-pub const XLAYER_TESTNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x19, 0, 0, 0]);
-/// Mainnet baseline written by the first update: Config Enabled + Force Tx Blacklist.
-pub const XLAYER_MAINNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x05, 0, 0, 0]);
+/// Testnet baseline on the first update: Config Enabled, Gasless, Force Tx Blacklist, ML-DSA,
+/// and SLH-DSA.
+pub const XLAYER_TESTNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x1f, 0, 0, 0]);
+/// Mainnet baseline on the first update: Config Enabled, Gasless, and Force Tx Blacklist.
+pub const XLAYER_MAINNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x07, 0, 0, 0]);
+
+/// Testnet feature defaults while the global config switch is disabled.
+pub const XLAYER_TESTNET_LEGACY_FEATURE_FLAGS: U256 = U256::from_limbs([0x1e, 0, 0, 0]);
+/// Mainnet feature defaults while the global config switch is disabled.
+pub const XLAYER_MAINNET_LEGACY_FEATURE_FLAGS: U256 = U256::from_limbs([0x06, 0, 0, 0]);
 
 /// Storage label of the `oldConfig` record header.
 pub const OLD_CONFIG_LABEL: &[u8] = b"xlayer.config.v2.old";
@@ -73,6 +80,15 @@ pub const fn baseline_feature_flags(chain_id: u64) -> U256 {
     match chain_id {
         XLAYER_TESTNET_CHAIN_ID | XLAYER_DEVNET_CHAIN_ID => XLAYER_TESTNET_BASELINE_FLAGS,
         XLAYER_MAINNET_CHAIN_ID => XLAYER_MAINNET_BASELINE_FLAGS,
+        _ => U256::ZERO,
+    }
+}
+
+/// Returns the default feature flags used while the global config switch is disabled.
+pub const fn legacy_feature_flags(chain_id: u64) -> U256 {
+    match chain_id {
+        XLAYER_TESTNET_CHAIN_ID | XLAYER_DEVNET_CHAIN_ID => XLAYER_TESTNET_LEGACY_FEATURE_FLAGS,
+        XLAYER_MAINNET_CHAIN_ID => XLAYER_MAINNET_LEGACY_FEATURE_FLAGS,
         _ => U256::ZERO,
     }
 }
@@ -180,7 +196,7 @@ impl SetConfigError {
 }
 
 impl XLayerConfigState {
-    /// Returns the record effective at `block`, or `None` when every feature is disabled.
+    /// Returns the record effective at `block`, or `None` when no record is effective.
     pub fn effective_record(&self, block: U256) -> Option<&ConfigRecord> {
         if self.new_config.is_effective_at(block) {
             Some(&self.new_config)
@@ -205,7 +221,7 @@ impl XLayerConfigState {
     /// Applies one update submitted in `block` and returns the resulting state.
     ///
     /// The first update on an empty state writes the chain baseline as `oldConfig`, effective from
-    /// `block + 1`, so the block that carries the update keeps the disabled config.
+    /// `block + 1`, so the block that carries the update keeps the legacy defaults.
     pub fn apply_update(
         &self,
         chain_id: u64,
@@ -282,13 +298,12 @@ impl From<ConfigRecord> for XLayerConfigSnapshot {
 }
 
 impl XLayerConfigSnapshot {
-    /// Returns whether a feature is effective and its configured `bytes32` values.
+    /// Returns whether a feature is set in the block snapshot and its configured values.
     ///
-    /// Bit 0 is the global switch: when it is clear, no other feature is effective.
+    /// When the global config switch is clear, `load_xlayer_evm_config` replaces the snapshot
+    /// with chain-specific legacy feature flags before EVM creation.
     pub fn feature_enabled(&self, bit: usize) -> (bool, &[B256]) {
-        if !flag_enabled(self.feature_flags, FEATURE_CONFIG_ENABLED) ||
-            !flag_enabled(self.feature_flags, bit)
-        {
+        if !flag_enabled(self.feature_flags, bit) {
             return (false, &[]);
         }
         let values = self
@@ -484,17 +499,40 @@ mod tests {
 
     #[test]
     fn baselines_match_chain_ids() {
-        assert_eq!(baseline_feature_flags(XLAYER_TESTNET_CHAIN_ID), U256::from(0x19));
-        assert_eq!(baseline_feature_flags(XLAYER_MAINNET_CHAIN_ID), U256::from(0x05));
+        assert_eq!(baseline_feature_flags(XLAYER_TESTNET_CHAIN_ID), U256::from(0x1f));
+        assert_eq!(baseline_feature_flags(XLAYER_MAINNET_CHAIN_ID), U256::from(0x07));
         assert_eq!(
             XLAYER_TESTNET_BASELINE_FLAGS,
-            flags(&[FEATURE_CONFIG_ENABLED, FEATURE_ML_DSA, FEATURE_SLH_DSA])
+            flags(&[
+                FEATURE_CONFIG_ENABLED,
+                FEATURE_GASLESS,
+                FEATURE_FORCE_TX_BLACKLIST,
+                FEATURE_ML_DSA,
+                FEATURE_SLH_DSA
+            ])
         );
         assert_eq!(
             XLAYER_MAINNET_BASELINE_FLAGS,
-            flags(&[FEATURE_CONFIG_ENABLED, FEATURE_FORCE_TX_BLACKLIST])
+            flags(&[FEATURE_CONFIG_ENABLED, FEATURE_GASLESS, FEATURE_FORCE_TX_BLACKLIST])
         );
         assert_eq!(baseline_feature_flags(10), U256::ZERO);
+    }
+
+    #[test]
+    fn legacy_feature_flags_match_chain_ids() {
+        assert_eq!(
+            legacy_feature_flags(XLAYER_TESTNET_CHAIN_ID),
+            flags(&[FEATURE_GASLESS, FEATURE_FORCE_TX_BLACKLIST, FEATURE_ML_DSA, FEATURE_SLH_DSA])
+        );
+        assert_eq!(
+            legacy_feature_flags(XLAYER_DEVNET_CHAIN_ID),
+            legacy_feature_flags(XLAYER_TESTNET_CHAIN_ID)
+        );
+        assert_eq!(
+            legacy_feature_flags(XLAYER_MAINNET_CHAIN_ID),
+            flags(&[FEATURE_GASLESS, FEATURE_FORCE_TX_BLACKLIST])
+        );
+        assert_eq!(legacy_feature_flags(10), U256::ZERO);
     }
 
     #[test]
@@ -527,28 +565,34 @@ mod tests {
     }
 
     #[test]
-    fn global_switch_gates_other_bits() {
-        let snapshot = XLayerConfigSnapshot {
-            feature_flags: flags(&[FEATURE_ML_DSA, FEATURE_EOA_SIGN_POLICY]),
+    fn feature_enabled_uses_normalized_snapshot_flags() {
+        let legacy = XLayerConfigSnapshot {
+            feature_flags: legacy_feature_flags(XLAYER_TESTNET_CHAIN_ID),
+            ..Default::default()
+        };
+        assert!(!legacy.feature_enabled(FEATURE_CONFIG_ENABLED).0);
+        assert!(legacy.feature_enabled(FEATURE_ML_DSA).0);
+        assert!(legacy.feature_enabled(FEATURE_SLH_DSA).0);
+        assert!(!legacy.feature_enabled(FEATURE_EOA_SIGN_POLICY).0);
+
+        let configured = XLayerConfigSnapshot {
+            feature_flags: flags(&[
+                FEATURE_CONFIG_ENABLED,
+                FEATURE_ML_DSA,
+                FEATURE_EOA_SIGN_POLICY,
+            ]),
             feature_configs: vec![FeatureConfig {
                 id: FEATURE_EOA_SIGN_POLICY,
                 config_values: vec![B256::repeat_byte(0x42)],
             }],
             effective_block: U256::from(1),
         };
-        assert!(!snapshot.feature_enabled(FEATURE_ML_DSA).0);
-        assert_eq!(snapshot.feature_enabled(FEATURE_EOA_SIGN_POLICY), (false, &[][..]));
-
-        let enabled = XLayerConfigSnapshot {
-            feature_flags: snapshot.feature_flags | flags(&[FEATURE_CONFIG_ENABLED]),
-            ..snapshot
-        };
-        assert!(enabled.feature_enabled(FEATURE_ML_DSA).0);
+        assert!(configured.feature_enabled(FEATURE_ML_DSA).0);
         assert_eq!(
-            enabled.feature_enabled(FEATURE_EOA_SIGN_POLICY),
+            configured.feature_enabled(FEATURE_EOA_SIGN_POLICY),
             (true, &[B256::repeat_byte(0x42)][..])
         );
-        assert!(!enabled.feature_enabled(FEATURE_SLH_DSA).0);
+        assert!(!configured.feature_enabled(FEATURE_SLH_DSA).0);
     }
 
     #[test]
