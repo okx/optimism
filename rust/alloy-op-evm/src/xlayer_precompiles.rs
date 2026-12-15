@@ -17,7 +17,8 @@ use op_revm::{
     xlayer_eoa_policy::{ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key},
 };
 use revm::precompile::{
-    PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, secp256k1::ECRECOVER,
+    PrecompileError, PrecompileId, PrecompileOutput, PrecompileResult, PrecompileStatus,
+    secp256k1::ECRECOVER,
 };
 
 /// [`PrecompileId`] of the ML-DSA-65 verification precompile.
@@ -152,6 +153,7 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
         return Ok(output);
     }
 
+    output.status = PrecompileStatus::Revert;
     output.bytes = Bytes::new();
     Ok(output)
 }
@@ -309,7 +311,7 @@ mod tests {
             })
             .unwrap();
 
-        assert!(result.is_success());
+        assert!(result.is_revert());
         assert!(result.bytes.is_empty());
     }
 
@@ -431,6 +433,7 @@ mod tests {
         assert_eq!(Address::from_slice(&off.bytes[12..32]), RECOVERED);
 
         let on = policy_ecrecover_output(config_db(true), &data, 100_000, 0, caller);
+        assert!(on.is_revert());
         assert!(on.bytes.is_empty());
     }
 }
