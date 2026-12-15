@@ -5,7 +5,8 @@ pragma solidity 0.8.28;
 /// @notice ABI for the stateful XLayerConfig L2 precompile at
 ///         0x786C617965720000000000000000000000000000. The precompile stores an old and a new
 ///         config record and selects, for every L2 block, the record with the largest
-///         effectiveBlock not after that block. An empty state disables every feature.
+///         effectiveBlock not after that block. When no record is effective or bit 0 is clear,
+///         the chain's legacy feature defaults apply.
 interface IXLayerConfig {
     /// @notice Opaque per-feature values. `id` is the feature bit in `featureFlags`.
     struct FeatureConfig {
@@ -22,7 +23,10 @@ interface IXLayerConfig {
     )
         external;
 
-    /// @notice Returns the config effective in the current block, or zero values when none is.
+    /// @notice Returns the block-scoped effective flags and the selected stored record's configs
+    ///         and effectiveBlock. When no record is selected, or the selected record has bit 0
+    ///         clear, featureFlags are the chain's legacy defaults. With no selected record,
+    ///         configs are empty and effectiveBlock is zero.
     function getConfig()
         external
         view
@@ -35,7 +39,8 @@ interface IXLayerConfig {
         returns (uint256 featureFlags, FeatureConfig[] memory featureConfigs, uint256 effectiveBlock);
 
     /// @notice Returns whether a feature is effective in the current block and its values.
-    ///         Bit 0 is the global switch: when it is clear, every feature is disabled.
+    ///         Bit 0 selects explicit config: when clear, the chain's legacy defaults are used
+    ///         and other bits are evaluated against those effective flags.
     function getFeatureEnabled(uint256 bit) external view returns (bool enabled, bytes32[] memory configValues);
 
     /// @notice Returns the only caller allowed to call setConfig, or zero when none is configured.

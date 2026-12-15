@@ -36,7 +36,7 @@ pub const MAX_FEATURE_VALUES: usize = 32;
 /// additional values.
 pub const MAX_CONFIG_WORDS: usize = 2048;
 
-/// Feature bit for the global config switch.
+/// Feature bit selecting explicit config; when clear, chain legacy defaults apply.
 pub const FEATURE_CONFIG_ENABLED: usize = 0;
 /// Feature bit tracked for Gasless.
 pub const FEATURE_GASLESS: usize = 1;
@@ -64,9 +64,9 @@ pub const XLAYER_TESTNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x1f, 0, 0, 0]
 /// Mainnet baseline on the first update: Config Enabled, Gasless, and Force Tx Blacklist.
 pub const XLAYER_MAINNET_BASELINE_FLAGS: U256 = U256::from_limbs([0x07, 0, 0, 0]);
 
-/// Testnet feature defaults while the global config switch is disabled.
+/// Testnet feature defaults used while explicit config is disabled (bit 0 clear).
 pub const XLAYER_TESTNET_LEGACY_FEATURE_FLAGS: U256 = U256::from_limbs([0x1e, 0, 0, 0]);
-/// Mainnet feature defaults while the global config switch is disabled.
+/// Mainnet feature defaults used while explicit config is disabled (bit 0 clear).
 pub const XLAYER_MAINNET_LEGACY_FEATURE_FLAGS: U256 = U256::from_limbs([0x06, 0, 0, 0]);
 
 /// Storage label of the `oldConfig` record header.
@@ -97,7 +97,7 @@ pub const fn baseline_feature_flags(chain_id: u64) -> U256 {
     }
 }
 
-/// Returns the default feature flags used while the global config switch is disabled.
+/// Returns legacy feature flags used while explicit config is disabled (bit 0 clear).
 pub const fn legacy_feature_flags(chain_id: u64) -> U256 {
     match chain_id {
         XLAYER_TESTNET_CHAIN_ID | XLAYER_DEVNET_CHAIN_ID => XLAYER_TESTNET_LEGACY_FEATURE_FLAGS,
@@ -164,7 +164,7 @@ pub struct FeatureConfig {
 /// A complete config record. `effective_block == 0` marks an empty record.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ConfigRecord {
-    /// One bit per feature; bit 0 is the global switch.
+    /// One bit per feature; bit 0 selects explicit config instead of chain legacy defaults.
     pub feature_flags: U256,
     /// Per-feature values, in submission order.
     pub feature_configs: Vec<FeatureConfig>,
@@ -338,8 +338,8 @@ impl From<ConfigRecord> for XLayerConfigSnapshot {
 impl XLayerConfigSnapshot {
     /// Returns whether a feature is set in the block snapshot and its configured values.
     ///
-    /// When the global config switch is clear, `load_xlayer_evm_config` replaces the snapshot
-    /// with chain-specific legacy feature flags before EVM creation.
+    /// When the explicit config switch (bit 0) is clear, `load_xlayer_evm_config` replaces the
+    /// snapshot with chain-specific legacy feature flags before EVM creation.
     pub fn feature_enabled(&self, bit: usize) -> (bool, &[B256]) {
         if bit > MAX_FEATURE_ID || !flag_enabled(self.feature_flags, bit) {
             return (false, &[]);
