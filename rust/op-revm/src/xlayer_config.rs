@@ -110,16 +110,32 @@ pub const fn legacy_feature_flags(chain_id: u64) -> U256 {
 /// (`m/44'/60'/0'/0/10100` of the test mnemonic), which deploys the implementation at nonce 0.
 pub const XLAYER_DEVNET_SYSTEM_CONFIG: Address =
     address!("0x093F5bdD0EaCd298a6775a85896928a07D6b2152");
+
+/// `XLayer` testnet L1 `XLayerSystemConfig` proxy address.
+///
+/// L1 original address (Ethereum Sepolia): `0x3B84de1AA65538B797008B661e2bA7Fe5329B196`.
+/// The L2 authorized caller is derived by applying OP's L1-to-L2 alias.
+pub const XLAYER_TESTNET_SYSTEM_CONFIG: Address =
+    address!("0x3B84de1AA65538B797008B661e2bA7Fe5329B196");
+
+/// `XLayer` mainnet L1 `XLayerSystemConfig` proxy address.
+///
+/// L1 original address (Ethereum mainnet): `0x3B84de1AA65538B797008B661e2bA7Fe5329B196`.
+/// The L2 authorized caller is derived by applying OP's L1-to-L2 alias.
+pub const XLAYER_MAINNET_SYSTEM_CONFIG: Address =
+    address!("0x3B84de1AA65538B797008B661e2bA7Fe5329B196");
+
 /// Offset the L1 portal adds to a contract sender (`AddressAliasHelper.applyL1ToL2Alias`).
 /// `0x1111000000000000000000000000000000001111` as little-endian 64-bit limbs.
 const L1_TO_L2_ALIAS_OFFSET: U160 = U160::from_limbs([0x1111, 0, 0x1111_0000]);
 
-/// Returns the L1 `XLayerSystemConfig` for `chain_id`, or zero when it is not deployed yet.
+/// Returns the L1 `XLayerSystemConfig` for `chain_id`, or zero for an unsupported chain.
 #[allow(clippy::match_same_arms)] // Keep every supported network explicit in the switch.
 pub const fn xlayer_system_config(chain_id: u64) -> Address {
     match chain_id {
         XLAYER_DEVNET_CHAIN_ID => XLAYER_DEVNET_SYSTEM_CONFIG,
-        XLAYER_TESTNET_CHAIN_ID | XLAYER_MAINNET_CHAIN_ID => Address::ZERO,
+        XLAYER_TESTNET_CHAIN_ID => XLAYER_TESTNET_SYSTEM_CONFIG,
+        XLAYER_MAINNET_CHAIN_ID => XLAYER_MAINNET_SYSTEM_CONFIG,
         _ => Address::ZERO,
     }
 }
@@ -573,8 +589,11 @@ mod tests {
             authorized_config_caller(XLAYER_DEVNET_CHAIN_ID),
             apply_l1_to_l2_alias(XLAYER_DEVNET_SYSTEM_CONFIG)
         );
-        assert_eq!(authorized_config_caller(XLAYER_TESTNET_CHAIN_ID), Address::ZERO);
-        assert_eq!(authorized_config_caller(XLAYER_MAINNET_CHAIN_ID), Address::ZERO);
+        let expected_alias = address!("0x4c95de1aa65538b797008b661e2ba7fe5329c2a7");
+        assert_eq!(xlayer_system_config(XLAYER_TESTNET_CHAIN_ID), XLAYER_TESTNET_SYSTEM_CONFIG);
+        assert_eq!(authorized_config_caller(XLAYER_TESTNET_CHAIN_ID), expected_alias);
+        assert_eq!(xlayer_system_config(XLAYER_MAINNET_CHAIN_ID), XLAYER_MAINNET_SYSTEM_CONFIG);
+        assert_eq!(authorized_config_caller(XLAYER_MAINNET_CHAIN_ID), expected_alias);
         assert_eq!(authorized_config_caller(10), Address::ZERO);
     }
 

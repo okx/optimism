@@ -276,8 +276,9 @@ mod tests {
         OpSpecId, OpTransaction,
         xlayer_config::{
             FEATURE_CONFIG_ENABLED, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA,
-            XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_BASELINE_FLAGS,
-            XLAYER_TESTNET_CHAIN_ID, legacy_feature_flags, read_config_state,
+            XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_SYSTEM_CONFIG,
+            XLAYER_TESTNET_BASELINE_FLAGS, XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_SYSTEM_CONFIG,
+            legacy_feature_flags, read_config_state,
         },
     };
     use revm::{
@@ -460,12 +461,30 @@ mod tests {
 
     #[test]
     fn unconfigured_networks_reject_updates() {
-        for chain_id in [XLAYER_TESTNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID] {
+        for chain_id in [1, 10] {
             let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
             let output =
                 set_config(&mut evm, system_config_alias(), U256::from(1), Vec::new(), 110);
             assert!(output.is_revert());
             assert_eq!(output.bytes.as_ref(), b"system config not configured");
+        }
+    }
+
+    #[test]
+    fn configured_testnet_and_mainnet_accept_their_l1_alias() {
+        for (chain_id, l1_system_config) in [
+            (XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_SYSTEM_CONFIG),
+            (XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_SYSTEM_CONFIG),
+        ] {
+            let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
+            let output = set_config(
+                &mut evm,
+                config::apply_l1_to_l2_alias(l1_system_config),
+                U256::from(1),
+                Vec::new(),
+                110,
+            );
+            assert!(output.is_success(), "configured L1 alias must be accepted");
         }
     }
 
