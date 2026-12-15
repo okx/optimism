@@ -464,14 +464,14 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 		configurator.set(dt, id, true)
 		dt.Require().Equal(
 			uint64(0x1e),
-			readConfigFlags(dt, l2, stateArtifact).Uint64(),
+			bigs.Uint64Strict(readConfigFlags(dt, l2, stateArtifact)),
 			"bit-0-off config must keep legacy defaults",
 		)
 	}
 	configurator.set(dt, 0, true)
 	dt.Require().Equal(
 		uint64(0x1f),
-		readConfigFlags(dt, l2, stateArtifact).Uint64(),
+		bigs.Uint64Strict(readConfigFlags(dt, l2, stateArtifact)),
 		"first explicit config must include the complete devnet baseline",
 	)
 
