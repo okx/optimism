@@ -32,8 +32,10 @@ use op_revm::{
     handler::OpHandler,
     precompiles::OpPrecompiles,
     transaction::OpTxTr,
-    xlayer_config::{FEATURE_CONFIG_ENABLED, LEGACY_FEATURE_BITS, read_config_snapshot},
-    xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
+    xlayer_config::{
+        FEATURE_CONFIG_ENABLED, XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID,
+        XLAYER_TESTNET_CHAIN_ID, legacy_feature_flags, read_config_state,
+    },
 };
 use revm::{
     Context, ExecuteEvm, InspectEvm, Inspector, Journal, MainContext, SystemCallEvm,
@@ -73,7 +75,7 @@ pub mod xlayer_slh_dsa;
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
-fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64) -> L1BlockInfo {
+fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64, block: U256) -> L1BlockInfo {
     let mut chain = L1BlockInfo::default();
     if !matches!(
         chain_id,
@@ -82,18 +84,29 @@ fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64) -> L1BlockIn
         return chain;
     }
 
-    let mut snapshot = match read_config_snapshot(db) {
-        Ok(snapshot) => snapshot,
+    // Fail closed: without a readable config every transaction of this block is rejected.
+    let state = match read_config_state(db) {
+        Ok(state) => state,
         Err(_) => {
+            tracing::error!(target: "xlayer::config", chain_id, %block, "XLayer config state read failed");
             chain.xlayer_config = None;
             return chain;
         }
     };
-
+    let mut snapshot = state.snapshot_at(block);
     if !snapshot.feature_enabled(FEATURE_CONFIG_ENABLED).0 {
-        snapshot.feature_words = alloc::vec![U256::from(LEGACY_FEATURE_BITS)];
+        snapshot.feature_flags = legacy_feature_flags(chain_id);
     }
-
+    tracing::debug!(
+        target: "xlayer::config",
+        chain_id,
+        %block,
+        old_effective_block = %state.old_config.effective_block,
+        new_effective_block = %state.new_config.effective_block,
+        selected_effective_block = %snapshot.effective_block,
+        feature_flags = %snapshot.feature_flags,
+        "selected XLayer config snapshot"
+    );
     chain.xlayer_config = Some(snapshot);
     chain
 }
@@ -572,7 +585,7 @@ where
     ) -> Self::Evm<DB, NoOpInspector> {
         let spec_id = input.cfg_env.spec;
         let chain_id = input.cfg_env.chain_id;
-        let chain = load_xlayer_evm_config(&mut db, chain_id);
+        let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
             XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()
@@ -596,7 +609,7 @@ where
     ) -> Self::Evm<DB, I> {
         let spec_id = input.cfg_env.spec;
         let chain_id = input.cfg_env.chain_id;
-        let chain = load_xlayer_evm_config(&mut db, chain_id);
+        let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
             XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
         let inner = Context::mainnet()

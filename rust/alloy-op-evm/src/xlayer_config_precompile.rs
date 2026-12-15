@@ -1,61 +1,60 @@
 //! Stateful `XLayerConfig` precompile.
+//!
+//! `setConfig` is accepted only from the L1 alias of the chain's `XLayerSystemConfig`, i.e. as a
+//! force tx sent through `OptimismPortal2`. `getConfig` and `getFeatureEnabled` answer from the
+//! block snapshot selected when the EVM was created, so they never read config storage during a
+//! transaction; `getPendingConfig` reads the stored `newConfig`.
 
-use alloc::{string::ToString, vec, vec::Vec};
+use alloc::{string::ToString, vec::Vec};
 use alloy_evm::precompiles::PrecompileInput;
-use alloy_primitives::{Address, B256, Bytes, U256, address, keccak256};
-use alloy_sol_types::{SolInterface, SolValue, sol};
-use op_revm::{
-    xlayer_config::{
-        CONTINUATION_BIT, FEATURE_CONFIG_DATA_LABEL, FEATURE_CONFIG_WORD_COUNT_LABEL,
-        FEATURE_WORDS_LABEL, MAX_FEATURE_WORDS, OWNER_LABEL, XLAYER_CONFIG_STATE, flag_enabled,
-    },
-    xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
+use alloy_primitives::{Address, Bytes, U256};
+use alloy_sol_types::{SolCall, SolInterface, SolValue, sol};
+use op_revm::xlayer_config::{
+    self as config, ConfigRecord, RecordSlots, XLAYER_CONFIG_STATE, XLayerConfigReadError,
+    XLayerConfigSnapshot, XLayerConfigState, authorized_config_caller, encode_feature_configs,
 };
-use revm::precompile::{PrecompileError, PrecompileOutput, PrecompileResult};
-
-/// Devnet initial owner written into state on the first owner mutation.
-pub(crate) const DEVNET_INITIAL_OWNER: Address =
-    address!("0xc62fD24848D1cf86917D9c5158cd3fCbB3A56e3b");
-const MAX_FEATURE_VALUES: usize = 32;
-
-/// Returns the initial owner for the current chain. Testnet and mainnet are not configured yet.
-#[allow(clippy::match_same_arms)] // Keep every supported network explicit in the switch.
-const fn initial_owner(chain_id: u64) -> Address {
-    match chain_id {
-        XLAYER_DEVNET_CHAIN_ID => DEVNET_INITIAL_OWNER,
-        XLAYER_TESTNET_CHAIN_ID | XLAYER_MAINNET_CHAIN_ID => Address::ZERO,
-        _ => Address::ZERO,
-    }
-}
+use revm::precompile::{PrecompileError, PrecompileHalt, PrecompileOutput, PrecompileResult};
 
 sol! {
-    struct FeatureAddress {
-        uint256 bitIndex;
-        bytes32[] values;
+    #[derive(Debug, PartialEq, Eq)]
+    struct FeatureConfig {
+        uint256 id;
+        bytes32[] configValues;
     }
 
     interface IXLayerConfig {
-        function owner() external view returns (address);
-        function transferOwnership(address newOwner) external;
-
         function setConfig(
-            uint256[] calldata featureWords,
-            FeatureAddress[] calldata featureAddresses
+            uint256 featureFlags,
+            FeatureConfig[] calldata featureConfigs,
+            uint256 l2EffectiveBlock
         ) external;
         function getConfig()
             external
             view
-            returns (uint256[] memory featureWords, FeatureAddress[] memory featureAddresses);
-        function getFeatureEnabled(uint256 featureBit)
+            returns (uint256 featureFlags, FeatureConfig[] memory featureConfigs, uint256 effectiveBlock);
+        function getPendingConfig()
             external
             view
-            returns (bool enabled, bytes32[] memory values);
+            returns (uint256 featureFlags, FeatureConfig[] memory featureConfigs, uint256 effectiveBlock);
+        function getFeatureEnabled(uint256 bit)
+            external
+            view
+            returns (bool enabled, bytes32[] memory configValues);
+        function authorizedCaller() external view returns (address);
     }
 }
+
+const BASE_CALL_GAS: u64 = 100;
+const AUTHORIZED_CALLER_GAS: u64 = BASE_CALL_GAS;
+const GET_FEATURE_ENABLED_GAS: u64 = 1_000;
+const GET_CONFIG_GAS: u64 = 10_000;
+const GET_PENDING_CONFIG_GAS: u64 = 50_000;
+const SET_CONFIG_GAS: u64 = 500_000;
 
 #[derive(Debug)]
 enum CallError {
     Fatal(alloc::string::String),
+    OutOfGas,
     Revert(&'static str),
 }
 
@@ -65,12 +64,19 @@ impl From<alloy_evm::EvmInternalsError> for CallError {
     }
 }
 
-/// Executes the stateful `XLayerConfig` precompile.
-pub(crate) fn xlayer_config_precompile(mut input: PrecompileInput<'_>) -> PrecompileResult {
-    match execute(&mut input) {
-        Ok(bytes) => Ok(PrecompileOutput::new(0, bytes, input.reservoir)),
+/// Executes the stateful `XLayerConfig` precompile against the block's config snapshot.
+pub(crate) fn xlayer_config_precompile(
+    mut input: PrecompileInput<'_>,
+    snapshot: &XLayerConfigSnapshot,
+) -> PrecompileResult {
+    let mut gas_used = 0;
+    match execute(&mut input, snapshot, &mut gas_used) {
+        Ok(bytes) => Ok(PrecompileOutput::new(gas_used, bytes, input.reservoir)),
+        Err(CallError::OutOfGas) => {
+            Ok(PrecompileOutput::halt(PrecompileHalt::OutOfGas, input.reservoir))
+        }
         Err(CallError::Revert(reason)) => Ok(PrecompileOutput::revert(
-            0,
+            gas_used,
             Bytes::copy_from_slice(reason.as_bytes()),
             input.reservoir,
         )),
@@ -78,187 +84,165 @@ pub(crate) fn xlayer_config_precompile(mut input: PrecompileInput<'_>) -> Precom
     }
 }
 
-fn execute(input: &mut PrecompileInput<'_>) -> Result<Bytes, CallError> {
+fn execute(
+    input: &mut PrecompileInput<'_>,
+    snapshot: &XLayerConfigSnapshot,
+    gas_used: &mut u64,
+) -> Result<Bytes, CallError> {
+    charge_fixed_gas(input.gas, BASE_CALL_GAS, gas_used)?;
     if input.target_address != XLAYER_CONFIG_STATE || input.bytecode_address != XLAYER_CONFIG_STATE
     {
         return Err(CallError::Revert("delegatecall/callcode not allowed"));
     }
 
+    let selector = input
+        .data
+        .get(..4)
+        .and_then(|bytes| <[u8; 4]>::try_from(bytes).ok())
+        .ok_or(CallError::Revert("invalid calldata"))?;
+    let required_gas = match selector {
+        IXLayerConfig::setConfigCall::SELECTOR => SET_CONFIG_GAS,
+        IXLayerConfig::getConfigCall::SELECTOR => GET_CONFIG_GAS,
+        IXLayerConfig::getPendingConfigCall::SELECTOR => GET_PENDING_CONFIG_GAS,
+        IXLayerConfig::getFeatureEnabledCall::SELECTOR => GET_FEATURE_ENABLED_GAS,
+        IXLayerConfig::authorizedCallerCall::SELECTOR => AUTHORIZED_CALLER_GAS,
+        _ => return Err(CallError::Revert("invalid calldata")),
+    };
+    charge_fixed_gas(input.gas, required_gas, gas_used)?;
+
     let call = IXLayerConfig::IXLayerConfigCalls::abi_decode(input.data)
         .map_err(|_| CallError::Revert("invalid calldata"))?;
 
     match call {
-        IXLayerConfig::IXLayerConfigCalls::owner(_) => {
-            Ok(effective_owner(input)?.into_word().to_vec().into())
-        }
-        IXLayerConfig::IXLayerConfigCalls::transferOwnership(call) => {
-            reject_static(input)?;
-            initialize_and_authorize_owner(input)?;
-            if call.newOwner == Address::ZERO {
-                return Err(CallError::Revert("new owner is zero"));
-            }
-            write_address(input, slot(OWNER_LABEL, 0), call.newOwner)?;
-            Ok(Bytes::new())
-        }
         IXLayerConfig::IXLayerConfigCalls::setConfig(call) => {
-            reject_static(input)?;
-            initialize_and_authorize_owner(input)?;
-            write_config(input, &call.featureWords, &call.featureAddresses)?;
+            if input.is_static {
+                return Err(CallError::Revert("state-changing call in static context"));
+            }
+            authorize(input)?;
+            set_config(input, call)?;
             Ok(Bytes::new())
         }
-        IXLayerConfig::IXLayerConfigCalls::getConfig(_) => {
-            let feature_words = read_words(input, FEATURE_WORDS_LABEL)?;
-            let feature_addresses = read_feature_addresses(input)?;
-            Ok((feature_words, feature_addresses).abi_encode_sequence().into())
+        IXLayerConfig::IXLayerConfigCalls::getConfig(_) => Ok(encode_record(
+            snapshot.feature_flags,
+            &snapshot.feature_configs,
+            snapshot.effective_block,
+        )),
+        IXLayerConfig::IXLayerConfigCalls::getPendingConfig(_) => {
+            let block = input.internals.block_number();
+            let state = read_state(input)?;
+            // An absent pending record encodes as zero flags, no configs and effective block 0.
+            let pending = state.pending_record(block).cloned().unwrap_or_default();
+            Ok(encode_record(
+                pending.feature_flags,
+                &pending.feature_configs,
+                pending.effective_block,
+            ))
         }
         IXLayerConfig::IXLayerConfigCalls::getFeatureEnabled(call) => {
-            let bit = as_usize(call.featureBit)?;
-            let feature_words = read_words(input, FEATURE_WORDS_LABEL)?;
-            let enabled = flag_enabled(&feature_words, bit);
-            let values = read_feature_addresses(input)?
-                .into_iter()
-                .find(|feature| usize::try_from(feature.bitIndex).ok() == Some(bit))
-                .map(|feature| feature.values)
-                .unwrap_or_default();
-            Ok((enabled, values).abi_encode_sequence().into())
+            let (enabled, values) = usize::try_from(call.bit)
+                .map_or((false, &[][..]), |bit| snapshot.feature_enabled(bit));
+            Ok((enabled, values.to_vec()).abi_encode_sequence().into())
+        }
+        IXLayerConfig::IXLayerConfigCalls::authorizedCaller(_) => {
+            Ok(authorized_config_caller(input.internals.chain_id()).into_word().to_vec().into())
         }
     }
 }
 
-const fn reject_static(input: &PrecompileInput<'_>) -> Result<(), CallError> {
-    if input.is_static {
-        return Err(CallError::Revert("state-changing call in static context"));
+fn authorize(input: &PrecompileInput<'_>) -> Result<(), CallError> {
+    let authorized = authorized_config_caller(input.internals.chain_id());
+    if authorized == Address::ZERO {
+        return Err(CallError::Revert("system config not configured"));
+    }
+    if input.caller != authorized {
+        return Err(CallError::Revert("caller is not XLayerSystemConfig alias"));
     }
     Ok(())
 }
 
-fn effective_owner(input: &mut PrecompileInput<'_>) -> Result<Address, CallError> {
-    let owner = read_address(input, slot(OWNER_LABEL, 0))?;
-    Ok(if owner == Address::ZERO { initial_owner(input.internals.chain_id()) } else { owner })
-}
-
-fn initialize_and_authorize_owner(input: &mut PrecompileInput<'_>) -> Result<Address, CallError> {
-    let owner = read_address(input, slot(OWNER_LABEL, 0))?;
-    if owner == Address::ZERO {
-        let initial_owner = initial_owner(input.internals.chain_id());
-        if initial_owner == Address::ZERO {
-            return Err(CallError::Revert("initial owner not configured"));
-        }
-        if input.caller != initial_owner {
-            return Err(CallError::Revert("initial owner required"));
-        }
-        write_address(input, slot(OWNER_LABEL, 0), initial_owner)?;
-        return Ok(initial_owner);
-    }
-    if input.caller != owner {
-        return Err(CallError::Revert("caller is not owner"));
-    }
-    Ok(owner)
-}
-
-fn write_config(
+/// Validates the whole update before writing, so a rejected call leaves state untouched.
+fn set_config(
     input: &mut PrecompileInput<'_>,
-    feature_words: &[U256],
-    feature_addresses: &[FeatureAddress],
+    call: IXLayerConfig::setConfigCall,
 ) -> Result<(), CallError> {
-    validate_words(feature_words)?;
-    write_words(input, FEATURE_WORDS_LABEL, feature_words)?;
-    write_feature_addresses(input, feature_addresses)
+    let mut feature_configs = Vec::with_capacity(call.featureConfigs.len());
+    for feature in call.featureConfigs {
+        let id = usize::try_from(feature.id)
+            .map_err(|_| CallError::Revert(config::SetConfigError::FeatureIdOutOfRange.reason()))?;
+        feature_configs.push(config::FeatureConfig { id, config_values: feature.configValues });
+    }
+    let incoming = ConfigRecord {
+        feature_flags: call.featureFlags,
+        feature_configs,
+        effective_block: call.l2EffectiveBlock,
+    };
+
+    let block = input.internals.block_number();
+    let chain_id = input.internals.chain_id();
+    let state = read_state(input)?;
+    let next = state
+        .apply_update(chain_id, block, incoming)
+        .map_err(|error| CallError::Revert(error.reason()))?;
+
+    if next.old_config != state.old_config {
+        write_record(input, RecordSlots::old_config(), &next.old_config)?;
+    }
+    write_record(input, RecordSlots::new_config(), &next.new_config)
 }
 
-fn validate_words(words: &[U256]) -> Result<(), CallError> {
-    if words.is_empty() || words.len() > MAX_FEATURE_WORDS {
-        return Err(CallError::Revert("invalid feature word count"));
-    }
-    for (index, word) in words.iter().enumerate() {
-        let has_next = *word & CONTINUATION_BIT != U256::ZERO;
-        if has_next != (index + 1 < words.len()) {
-            return Err(CallError::Revert("invalid continuation bit"));
-        }
-    }
-    Ok(())
-}
-
-fn write_feature_addresses(
-    input: &mut PrecompileInput<'_>,
-    feature_addresses: &[FeatureAddress],
-) -> Result<(), CallError> {
-    let mut seen = vec![false; MAX_FEATURE_WORDS * 255];
-    for feature in feature_addresses {
-        let bit_index = as_usize(feature.bitIndex)?;
-        if bit_index >= MAX_FEATURE_WORDS * 255 {
-            return Err(CallError::Revert("feature bit index is out of range"));
-        }
-        if seen[bit_index] {
-            return Err(CallError::Revert("duplicate feature bit index"));
-        }
-        if feature.values.len() > MAX_FEATURE_VALUES {
-            return Err(CallError::Revert("too many feature values"));
-        }
-        seen[bit_index] = true;
-    }
-
-    let encoded = feature_addresses.to_vec().abi_encode();
-    let words: Vec<U256> = encoded
-        .chunks(32)
-        .map(|chunk| {
-            let mut word = [0u8; 32];
-            word[..chunk.len()].copy_from_slice(chunk);
-            U256::from_be_bytes(word)
+fn encode_record(
+    feature_flags: U256,
+    feature_configs: &[config::FeatureConfig],
+    effective_block: U256,
+) -> Bytes {
+    let feature_configs: Vec<FeatureConfig> = feature_configs
+        .iter()
+        .map(|feature| FeatureConfig {
+            id: U256::from(feature.id),
+            configValues: feature.config_values.clone(),
         })
         .collect();
-    let previous_word_count =
-        as_usize(read_u256(input, slot(FEATURE_CONFIG_WORD_COUNT_LABEL, 0))?)?;
+    (feature_flags, feature_configs, effective_block).abi_encode_sequence().into()
+}
+
+fn read_state(input: &mut PrecompileInput<'_>) -> Result<XLayerConfigState, CallError> {
+    config::read_config_state_with(|slot| read_u256(input, slot)).map_err(|error| match error {
+        XLayerConfigReadError::Database(error) => error,
+        XLayerConfigReadError::InvalidFeatureData => CallError::Revert("invalid stored config"),
+    })
+}
+
+const fn charge_fixed_gas(
+    gas_limit: u64,
+    required: u64,
+    gas_used: &mut u64,
+) -> Result<(), CallError> {
+    if gas_limit < required {
+        return Err(CallError::OutOfGas);
+    }
+    *gas_used = required;
+    Ok(())
+}
+
+fn write_record(
+    input: &mut PrecompileInput<'_>,
+    slots: RecordSlots,
+    record: &ConfigRecord,
+) -> Result<(), CallError> {
+    let words = encode_feature_configs(&record.feature_configs);
+    let previous_word_count: usize = read_u256(input, slots.config_word_count)?
+        .try_into()
+        .map_err(|_| CallError::Revert("invalid stored config"))?;
     for index in 0..previous_word_count.max(words.len()) {
         write_u256(
             input,
-            slot(FEATURE_CONFIG_DATA_LABEL, index),
+            slots.config_data + U256::from(index),
             words.get(index).copied().unwrap_or(U256::ZERO),
         )?;
     }
-    write_u256(input, slot(FEATURE_CONFIG_WORD_COUNT_LABEL, 0), U256::from(words.len()))?;
-
-    Ok(())
-}
-
-fn read_feature_addresses(
-    input: &mut PrecompileInput<'_>,
-) -> Result<Vec<FeatureAddress>, CallError> {
-    let word_count = as_usize(read_u256(input, slot(FEATURE_CONFIG_WORD_COUNT_LABEL, 0))?)?;
-    if word_count == 0 {
-        return Ok(Vec::new());
-    }
-    let mut encoded = Vec::with_capacity(word_count * 32);
-    for index in 0..word_count {
-        encoded.extend_from_slice(
-            &read_u256(input, slot(FEATURE_CONFIG_DATA_LABEL, index))?.to_be_bytes::<32>(),
-        );
-    }
-    <Vec<FeatureAddress> as SolValue>::abi_decode(&encoded)
-        .map_err(|_| CallError::Revert("invalid stored feature addresses"))
-}
-
-fn read_words(input: &mut PrecompileInput<'_>, label: &[u8]) -> Result<Vec<U256>, CallError> {
-    let mut words = Vec::new();
-    for index in 0..MAX_FEATURE_WORDS {
-        let word = read_u256(input, slot(label, index))?;
-        words.push(word);
-        if word & CONTINUATION_BIT == U256::ZERO {
-            return Ok(words);
-        }
-    }
-    Err(CallError::Revert("too many feature words"))
-}
-
-fn write_words(
-    input: &mut PrecompileInput<'_>,
-    label: &[u8],
-    words: &[U256],
-) -> Result<(), CallError> {
-    for index in 0..MAX_FEATURE_WORDS {
-        write_u256(input, slot(label, index), words.get(index).copied().unwrap_or(U256::ZERO))?;
-    }
-    Ok(())
+    write_u256(input, slots.config_word_count, U256::from(words.len()))?;
+    write_u256(input, slots.feature_flags, record.feature_flags)?;
+    write_u256(input, slots.effective_block, record.effective_block)
 }
 
 fn read_u256(input: &mut PrecompileInput<'_>, slot: U256) -> Result<U256, CallError> {
@@ -278,26 +262,6 @@ fn write_u256(input: &mut PrecompileInput<'_>, slot: U256, value: U256) -> Resul
     Ok(())
 }
 
-fn read_address(input: &mut PrecompileInput<'_>, slot: U256) -> Result<Address, CallError> {
-    Ok(Address::from_word(B256::from(read_u256(input, slot)?.to_be_bytes())))
-}
-
-fn write_address(
-    input: &mut PrecompileInput<'_>,
-    slot: U256,
-    value: Address,
-) -> Result<(), CallError> {
-    write_u256(input, slot, U256::from_be_bytes(value.into_word().0))
-}
-
-fn slot(label: &[u8], index: usize) -> U256 {
-    U256::from_be_bytes(keccak256(label).0) + U256::from(index)
-}
-
-fn as_usize(value: U256) -> Result<usize, CallError> {
-    value.try_into().map_err(|_| CallError::Revert("value does not fit in usize"))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -306,11 +270,18 @@ mod tests {
         Evm, EvmEnv, EvmFactory,
         precompiles::{Precompile, PrecompilesMap},
     };
-    use alloy_primitives::TxKind;
+    use alloy_primitives::{B256, TxKind};
     use alloy_sol_types::SolCall;
-    use op_revm::{OpSpecId, OpTransaction, xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID};
+    use op_revm::{
+        OpSpecId, OpTransaction,
+        xlayer_config::{
+            FEATURE_CONFIG_ENABLED, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA,
+            XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_SYSTEM_CONFIG,
+            XLAYER_TESTNET_BASELINE_FLAGS, XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_SYSTEM_CONFIG,
+            legacy_feature_flags, read_config_state,
+        },
+    };
     use revm::{
-        Database,
         context::{BlockEnv, CfgEnv, TxEnv},
         database::InMemoryDB,
         inspector::NoOpInspector,
@@ -318,26 +289,24 @@ mod tests {
 
     type TestEvm = crate::OpEvm<InMemoryDB, NoOpInspector, PrecompilesMap, OpTx>;
 
-    fn config_evm() -> TestEvm {
-        config_evm_for_chain(XLAYER_DEVNET_CHAIN_ID)
+    fn system_config_alias() -> Address {
+        authorized_config_caller(XLAYER_DEVNET_CHAIN_ID)
     }
 
-    fn config_evm_for_chain(chain_id: u64) -> TestEvm {
+    fn flags(bits: &[usize]) -> U256 {
+        bits.iter().fold(U256::ZERO, |acc, bit| acc | (U256::from(1) << *bit))
+    }
+
+    fn config_evm_at(db: InMemoryDB, chain_id: u64, block: u64) -> TestEvm {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
         cfg.chain_id = chain_id;
         crate::OpEvmFactory::<OpTx>::default().create_evm(
-            InMemoryDB::default(),
-            EvmEnv::new(cfg, BlockEnv { gas_limit: 5_000_000, ..Default::default() }),
+            db,
+            EvmEnv::new(
+                cfg,
+                BlockEnv { number: U256::from(block), gas_limit: 5_000_000, ..Default::default() },
+            ),
         )
-    }
-
-    fn call_config(
-        evm: &mut TestEvm,
-        caller: Address,
-        data: &[u8],
-        is_static: bool,
-    ) -> PrecompileOutput {
-        call_config_at(evm, caller, data, is_static, XLAYER_CONFIG_STATE, XLAYER_CONFIG_STATE)
     }
 
     fn call_config_at(
@@ -366,242 +335,431 @@ mod tests {
             .expect("config precompile must not fail fatally")
     }
 
+    fn call_config(
+        evm: &mut TestEvm,
+        caller: Address,
+        data: &[u8],
+        is_static: bool,
+    ) -> PrecompileOutput {
+        call_config_at(evm, caller, data, is_static, XLAYER_CONFIG_STATE, XLAYER_CONFIG_STATE)
+    }
+
     fn set_config(
         evm: &mut TestEvm,
         caller: Address,
-        feature_words: Vec<U256>,
-        addresses: Vec<FeatureAddress>,
+        feature_flags: U256,
+        feature_configs: Vec<FeatureConfig>,
+        l2_effective_block: u64,
     ) -> PrecompileOutput {
         let data = IXLayerConfig::setConfigCall {
-            featureWords: feature_words,
-            featureAddresses: addresses,
+            featureFlags: feature_flags,
+            featureConfigs: feature_configs,
+            l2EffectiveBlock: U256::from(l2_effective_block),
         }
         .abi_encode();
         call_config(evm, caller, &data, false)
     }
 
-    #[test]
-    fn non_initial_owner_cannot_initialize_config() {
-        let mut evm = config_evm();
-        let output =
-            set_config(&mut evm, Address::repeat_byte(0x42), vec![U256::from(1)], Vec::new());
-        assert!(output.is_revert());
-        assert_eq!(output.bytes.as_ref(), b"initial owner required");
+    fn decode_record(output: &PrecompileOutput) -> (U256, Vec<FeatureConfig>, U256) {
+        assert!(output.is_success(), "call reverted: {:?}", output.bytes);
+        <(U256, Vec<FeatureConfig>, U256) as SolValue>::abi_decode_sequence(&output.bytes).unwrap()
     }
 
-    #[test]
-    fn initial_owner_is_chain_specific() {
-        assert_eq!(initial_owner(XLAYER_DEVNET_CHAIN_ID), DEVNET_INITIAL_OWNER);
-        assert_eq!(initial_owner(XLAYER_TESTNET_CHAIN_ID), Address::ZERO);
-        assert_eq!(initial_owner(XLAYER_MAINNET_CHAIN_ID), Address::ZERO);
+    fn get(evm: &mut TestEvm, data: &[u8]) -> (U256, Vec<FeatureConfig>, U256) {
+        decode_record(&call_config(evm, Address::ZERO, data, true))
     }
 
-    #[test]
-    fn unconfigured_networks_expose_zero_and_reject_initialization() {
-        for chain_id in [XLAYER_TESTNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID] {
-            let mut evm = config_evm_for_chain(chain_id);
-            let owner = call_config(
-                &mut evm,
-                Address::ZERO,
-                &IXLayerConfig::ownerCall {}.abi_encode(),
-                true,
-            );
-            assert!(owner.is_success());
-            assert_eq!(Address::abi_decode(&owner.bytes).unwrap(), Address::ZERO);
-
-            let output = set_config(&mut evm, Address::ZERO, vec![U256::from(1)], Vec::new());
-            assert!(output.is_revert());
-            assert_eq!(output.bytes.as_ref(), b"initial owner not configured");
-        }
+    fn get_config(evm: &mut TestEvm) -> (U256, Vec<FeatureConfig>, U256) {
+        get(evm, &IXLayerConfig::getConfigCall {}.abi_encode())
     }
 
-    #[test]
-    fn set_config_and_getters_round_trip() {
-        let mut evm = config_evm();
-        let policy = Address::repeat_byte(0x55);
-        let addresses =
-            vec![FeatureAddress { bitIndex: U256::from(0), values: vec![policy.into_word()] }];
-        assert!(
-            set_config(&mut evm, DEVNET_INITIAL_OWNER, vec![U256::from(0b101)], addresses)
-                .is_success()
-        );
-
-        let get_config = call_config(
-            &mut evm,
-            Address::ZERO,
-            &IXLayerConfig::getConfigCall {}.abi_encode(),
-            false,
-        );
-        assert!(get_config.is_success());
-        let (words, addresses) =
-            <(Vec<U256>, Vec<FeatureAddress>) as SolValue>::abi_decode_sequence(&get_config.bytes)
-                .unwrap();
-        assert_eq!(words, vec![U256::from(0b101)]);
-        assert_eq!(addresses.len(), 1);
-        assert_eq!(addresses[0].values, vec![policy.into_word()]);
-
-        let enabled_data =
-            IXLayerConfig::getFeatureEnabledCall { featureBit: U256::from(0) }.abi_encode();
-        let enabled = call_config(&mut evm, Address::ZERO, &enabled_data, false);
-        let (is_enabled, values) =
-            <(bool, Vec<B256>) as SolValue>::abi_decode_sequence(&enabled.bytes).unwrap();
-        assert!(is_enabled);
-        assert_eq!(values, vec![policy.into_word()]);
+    fn get_pending_config(evm: &mut TestEvm) -> (U256, Vec<FeatureConfig>, U256) {
+        get(evm, &IXLayerConfig::getPendingConfigCall {}.abi_encode())
     }
 
-    #[test]
-    fn continuation_words_round_trip() {
-        let mut evm = config_evm();
+    /// Commits a `setConfig` force tx from the aliased system config in `block` and returns the
+    /// resulting database.
+    fn commit_set_config(
+        db: InMemoryDB,
+        block: u64,
+        feature_flags: U256,
+        feature_configs: Vec<FeatureConfig>,
+        l2_effective_block: u64,
+    ) -> InMemoryDB {
+        let mut db = db;
+        let nonce = revm::Database::basic(&mut db, system_config_alias())
+            .unwrap()
+            .map_or(0, |account| account.nonce);
+        let mut evm = config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, block);
         let data = IXLayerConfig::setConfigCall {
-            featureWords: vec![CONTINUATION_BIT, U256::from(1)],
-            featureAddresses: Vec::new(),
-        }
-        .abi_encode();
-        assert!(call_config(&mut evm, DEVNET_INITIAL_OWNER, &data, false).is_success());
-
-        let get_config = call_config(
-            &mut evm,
-            Address::ZERO,
-            &IXLayerConfig::getConfigCall {}.abi_encode(),
-            false,
-        );
-        let (words, _) =
-            <(Vec<U256>, Vec<FeatureAddress>) as SolValue>::abi_decode_sequence(&get_config.bytes)
-                .unwrap();
-        assert_eq!(words, vec![CONTINUATION_BIT, U256::from(1)]);
-    }
-
-    #[test]
-    fn transfer_ownership_changes_the_only_authorized_caller() {
-        let mut evm = config_evm();
-        let new_owner = Address::repeat_byte(0x55);
-        let transfer = IXLayerConfig::transferOwnershipCall { newOwner: new_owner }.abi_encode();
-        assert!(call_config(&mut evm, DEVNET_INITIAL_OWNER, &transfer, false).is_success());
-        assert!(
-            set_config(&mut evm, DEVNET_INITIAL_OWNER, vec![U256::from(1)], Vec::new()).is_revert()
-        );
-        assert!(set_config(&mut evm, new_owner, vec![U256::from(1)], Vec::new()).is_success());
-    }
-
-    #[test]
-    fn rejects_duplicate_feature_address_bits() {
-        let mut evm = config_evm();
-        let output = set_config(
-            &mut evm,
-            DEVNET_INITIAL_OWNER,
-            vec![U256::from(1)],
-            vec![
-                FeatureAddress {
-                    bitIndex: U256::from(0),
-                    values: vec![Address::repeat_byte(1).into_word()],
-                },
-                FeatureAddress {
-                    bitIndex: U256::from(0),
-                    values: vec![Address::repeat_byte(2).into_word()],
-                },
-            ],
-        );
-        assert!(output.is_revert());
-        assert_eq!(output.bytes.as_ref(), b"duplicate feature bit index");
-    }
-
-    #[test]
-    fn static_mutation_reverts() {
-        let mut evm = config_evm();
-        let data = IXLayerConfig::setConfigCall {
-            featureWords: vec![U256::from(1)],
-            featureAddresses: Vec::new(),
-        }
-        .abi_encode();
-        let output = call_config(&mut evm, DEVNET_INITIAL_OWNER, &data, true);
-        assert!(output.is_revert());
-        assert_eq!(output.bytes.as_ref(), b"state-changing call in static context");
-    }
-
-    #[test]
-    fn invalid_calldata_reverts_without_aborting_the_transaction() {
-        let mut evm = config_evm();
-        let output = call_config(&mut evm, Address::ZERO, &[0xde, 0xad, 0xbe, 0xef], false);
-        assert!(output.is_revert());
-        assert_eq!(output.bytes.as_ref(), b"invalid calldata");
-    }
-
-    #[test]
-    fn delegatecall_and_callcode_are_rejected() {
-        let mut evm = config_evm();
-        let data = IXLayerConfig::setConfigCall {
-            featureWords: vec![U256::from(1)],
-            featureAddresses: Vec::new(),
-        }
-        .abi_encode();
-        let delegated_target = Address::repeat_byte(0xaa);
-
-        for (target_address, bytecode_address) in
-            [(delegated_target, XLAYER_CONFIG_STATE), (XLAYER_CONFIG_STATE, delegated_target)]
-        {
-            let output = call_config_at(
-                &mut evm,
-                DEVNET_INITIAL_OWNER,
-                &data,
-                false,
-                target_address,
-                bytecode_address,
-            );
-            assert!(output.is_revert());
-            assert_eq!(output.bytes.as_ref(), b"delegatecall/callcode not allowed");
-        }
-    }
-
-    #[test]
-    fn state_writes_persist_across_transactions() {
-        let mut evm = config_evm();
-        let policy = Address::repeat_byte(0x77);
-        let data = IXLayerConfig::setConfigCall {
-            featureWords: vec![U256::from(1)],
-            featureAddresses: vec![FeatureAddress {
-                bitIndex: U256::from(0),
-                values: vec![policy.into_word()],
-            }],
+            featureFlags: feature_flags,
+            featureConfigs: feature_configs,
+            l2EffectiveBlock: U256::from(l2_effective_block),
         }
         .abi_encode();
         let tx = OpTx(OpTransaction {
             base: TxEnv {
-                caller: DEVNET_INITIAL_OWNER,
+                caller: system_config_alias(),
+                nonce,
                 chain_id: Some(XLAYER_DEVNET_CHAIN_ID),
-                gas_limit: 1_000_000,
+                gas_limit: 2_000_000,
                 kind: TxKind::Call(XLAYER_CONFIG_STATE),
                 data: data.into(),
                 ..Default::default()
             },
             ..Default::default()
         });
-        evm.transact_commit(tx).expect("config initialization must execute");
-
-        let (mut db, _) = evm.finish();
-        assert_eq!(
-            db.storage(XLAYER_CONFIG_STATE, slot(FEATURE_WORDS_LABEL, 0)).unwrap(),
-            U256::from(1)
-        );
-        let encoded = read_feature_addresses_from_db(&mut db).unwrap();
-        assert_eq!(encoded.len(), 1);
-        assert_eq!(encoded[0].values, vec![policy.into_word()]);
+        let result = evm.transact_commit(tx).expect("config update must execute");
+        assert!(result.is_success(), "config update reverted: {result:?}");
+        evm.finish().0
     }
 
-    fn read_feature_addresses_from_db(
-        db: &mut InMemoryDB,
-    ) -> Result<Vec<FeatureAddress>, CallError> {
-        let word_count = as_usize(
-            db.storage(XLAYER_CONFIG_STATE, slot(FEATURE_CONFIG_WORD_COUNT_LABEL, 0)).unwrap(),
-        )?;
-        let mut encoded = Vec::with_capacity(word_count * 32);
-        for index in 0..word_count {
-            encoded.extend_from_slice(
-                &db.storage(XLAYER_CONFIG_STATE, slot(FEATURE_CONFIG_DATA_LABEL, index))
-                    .unwrap()
-                    .to_be_bytes::<32>(),
+    #[test]
+    fn empty_state_returns_chain_defaults() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        assert_eq!(
+            get_config(&mut evm),
+            (legacy_feature_flags(XLAYER_DEVNET_CHAIN_ID), Vec::new(), U256::ZERO)
+        );
+        assert_eq!(get_pending_config(&mut evm), (U256::ZERO, Vec::new(), U256::ZERO));
+        let enabled = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getFeatureEnabledCall { bit: U256::from(FEATURE_CONFIG_ENABLED) }
+                .abi_encode(),
+            true,
+        );
+        assert_eq!(
+            <(bool, Vec<B256>) as SolValue>::abi_decode_sequence(&enabled.bytes).unwrap(),
+            (false, Vec::new())
+        );
+    }
+
+    #[test]
+    fn only_the_aliased_system_config_can_set_config() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        // The unaliased L1 address is not trusted on L2.
+        for caller in [op_revm::xlayer_config::XLAYER_DEVNET_SYSTEM_CONFIG, Address::repeat_byte(1)]
+        {
+            let output = set_config(&mut evm, caller, U256::from(1), Vec::new(), 110);
+            assert!(output.is_revert());
+            assert_eq!(output.bytes.as_ref(), b"caller is not XLayerSystemConfig alias");
+        }
+        assert!(
+            set_config(&mut evm, system_config_alias(), U256::from(1), Vec::new(), 110)
+                .is_success()
+        );
+
+        let authorized = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::authorizedCallerCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(Address::abi_decode(&authorized.bytes).unwrap(), system_config_alias());
+    }
+
+    #[test]
+    fn unconfigured_networks_reject_updates() {
+        for chain_id in [1, 10] {
+            let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
+            let output =
+                set_config(&mut evm, system_config_alias(), U256::from(1), Vec::new(), 110);
+            assert!(output.is_revert());
+            assert_eq!(output.bytes.as_ref(), b"system config not configured");
+        }
+    }
+
+    #[test]
+    fn configured_testnet_and_mainnet_accept_their_l1_alias() {
+        for (chain_id, l1_system_config) in [
+            (XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_SYSTEM_CONFIG),
+            (XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_SYSTEM_CONFIG),
+        ] {
+            let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
+            let output = set_config(
+                &mut evm,
+                config::apply_l1_to_l2_alias(l1_system_config),
+                U256::from(1),
+                Vec::new(),
+                110,
+            );
+            assert!(output.is_success(), "configured L1 alias must be accepted");
+        }
+    }
+
+    #[test]
+    fn invalid_updates_revert_without_writing_state() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let duplicate = vec![
+            FeatureConfig { id: U256::from(5), configValues: Vec::new() },
+            FeatureConfig { id: U256::from(5), configValues: Vec::new() },
+        ];
+        for (configs, effective_block, reason) in [
+            (Vec::new(), 0, &b"effective block is zero"[..]),
+            (Vec::new(), 100, b"effective block must be after current block"),
+            (Vec::new(), 99, b"effective block must be after current block"),
+            (
+                vec![FeatureConfig {
+                    id: U256::from(config::MAX_FEATURE_ID + 1),
+                    configValues: Vec::new(),
+                }],
+                110,
+                b"feature id is out of range",
+            ),
+            (
+                vec![FeatureConfig { id: U256::MAX, configValues: Vec::new() }],
+                110,
+                b"feature id is out of range",
+            ),
+            (duplicate, 110, b"duplicate feature id"),
+        ] {
+            let output = set_config(
+                &mut evm,
+                system_config_alias(),
+                U256::from(1),
+                configs,
+                effective_block,
+            );
+            assert!(output.is_revert());
+            assert_eq!(output.bytes.as_ref(), reason);
+        }
+        let unsupported_flags = U256::from(1) << (config::MAX_FEATURE_ID + 1);
+        let unsupported =
+            set_config(&mut evm, system_config_alias(), unsupported_flags, Vec::new(), 110);
+        assert!(unsupported.is_revert());
+        assert_eq!(unsupported.bytes.as_ref(), b"feature id is out of range");
+        let (mut db, _) = evm.finish();
+        assert_eq!(read_config_state(&mut db).unwrap(), XLayerConfigState::default());
+    }
+
+    #[test]
+    fn supports_all_current_feature_ids() {
+        let feature_flags = (U256::from(1) << (config::MAX_FEATURE_ID + 1)) - U256::from(1);
+        let configs = (0..=config::MAX_FEATURE_ID)
+            .map(|id| FeatureConfig {
+                id: U256::from(id),
+                configValues: vec![B256::repeat_byte(id as u8)],
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(configs.len(), config::MAX_FEATURE_ID + 1);
+
+        let db = commit_set_config(InMemoryDB::default(), 100, feature_flags, configs.clone(), 110);
+        let mut evm = config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, 110);
+        assert_eq!(get_config(&mut evm), (feature_flags, configs, U256::from(110)));
+    }
+
+    #[test]
+    fn static_and_delegated_mutations_revert() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let data = IXLayerConfig::setConfigCall {
+            featureFlags: U256::from(1),
+            featureConfigs: Vec::new(),
+            l2EffectiveBlock: U256::from(110),
+        }
+        .abi_encode();
+        let output = call_config(&mut evm, system_config_alias(), &data, true);
+        assert_eq!(output.bytes.as_ref(), b"state-changing call in static context");
+
+        let delegated = Address::repeat_byte(0xaa);
+        for (target, bytecode) in
+            [(delegated, XLAYER_CONFIG_STATE), (XLAYER_CONFIG_STATE, delegated)]
+        {
+            let output =
+                call_config_at(&mut evm, system_config_alias(), &data, false, target, bytecode);
+            assert!(output.is_revert());
+            assert_eq!(output.bytes.as_ref(), b"delegatecall/callcode not allowed");
+        }
+    }
+
+    #[test]
+    fn invalid_calldata_reverts_without_aborting_the_transaction() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let output = call_config(&mut evm, Address::ZERO, &[0xde, 0xad, 0xbe, 0xef], false);
+        assert!(output.is_revert());
+        assert_eq!(output.bytes.as_ref(), b"invalid calldata");
+        assert_eq!(output.gas_used, BASE_CALL_GAS);
+
+        let recognized = IXLayerConfig::setConfigCall::SELECTOR;
+        let output = call_config(&mut evm, system_config_alias(), &recognized, false);
+        assert!(output.is_revert());
+        assert_eq!(output.bytes.as_ref(), b"invalid calldata");
+        assert_eq!(output.gas_used, SET_CONFIG_GAS);
+    }
+
+    #[test]
+    fn timeline_follows_effective_blocks() {
+        let policy = Address::repeat_byte(0x55).into_word();
+        let c1_flags = flags(&[FEATURE_CONFIG_ENABLED, FEATURE_EOA_SIGN_POLICY]);
+        let c1_configs = vec![FeatureConfig {
+            id: U256::from(FEATURE_EOA_SIGN_POLICY),
+            configValues: vec![policy],
+        }];
+        let db = commit_set_config(InMemoryDB::default(), 100, c1_flags, c1_configs.clone(), 110);
+
+        // The block that carries the first update uses chain defaults; getPendingConfig sees C1.
+        let mut evm = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, 100);
+        assert_eq!(
+            get_config(&mut evm),
+            (legacy_feature_flags(XLAYER_DEVNET_CHAIN_ID), Vec::new(), U256::ZERO)
+        );
+        assert_eq!(get_pending_config(&mut evm), (c1_flags, c1_configs.clone(), U256::from(110)));
+
+        for block in [101, 109] {
+            let mut evm = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, block);
+            assert_eq!(
+                get_config(&mut evm),
+                (XLAYER_TESTNET_BASELINE_FLAGS, Vec::new(), U256::from(101))
             );
         }
-        <Vec<FeatureAddress> as SolValue>::abi_decode(&encoded)
-            .map_err(|_| CallError::Revert("invalid stored feature addresses"))
+
+        let mut evm = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, 110);
+        assert_eq!(get_config(&mut evm), (c1_flags, c1_configs.clone(), U256::from(110)));
+        assert_eq!(get_pending_config(&mut evm), (U256::ZERO, Vec::new(), U256::ZERO));
+        let enabled = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getFeatureEnabledCall { bit: U256::from(FEATURE_EOA_SIGN_POLICY) }
+                .abi_encode(),
+            true,
+        );
+        assert_eq!(
+            <(bool, Vec<B256>) as SolValue>::abi_decode_sequence(&enabled.bytes).unwrap(),
+            (true, vec![policy])
+        );
+
+        // C1 is effective at 115, so the next update promotes it to oldConfig.
+        let c2_flags = flags(&[FEATURE_CONFIG_ENABLED, FEATURE_ML_DSA]);
+        let db = commit_set_config(db, 115, c2_flags, Vec::new(), 120);
+        let mut db_for_state = db.clone();
+        let state = read_config_state(&mut db_for_state).unwrap();
+        assert_eq!(state.old_config.effective_block, U256::from(110));
+        assert_eq!(state.new_config.effective_block, U256::from(120));
+
+        for block in [115, 119] {
+            let mut evm = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, block);
+            assert_eq!(get_config(&mut evm), (c1_flags, c1_configs.clone(), U256::from(110)));
+        }
+        let mut evm = config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, 120);
+        assert_eq!(get_config(&mut evm), (c2_flags, Vec::new(), U256::from(120)));
+    }
+
+    #[test]
+    fn interface_calls_charge_fixed_gas() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let authorized = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::authorizedCallerCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(authorized.gas_used, AUTHORIZED_CALLER_GAS);
+
+        let config = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getConfigCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(config.gas_used, GET_CONFIG_GAS);
+
+        let feature = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getFeatureEnabledCall { bit: U256::from(3) }.abi_encode(),
+            true,
+        );
+        assert_eq!(feature.gas_used, GET_FEATURE_ENABLED_GAS);
+
+        let pending = call_config(
+            &mut evm,
+            Address::ZERO,
+            &IXLayerConfig::getPendingConfigCall {}.abi_encode(),
+            true,
+        );
+        assert_eq!(pending.gas_used, GET_PENDING_CONFIG_GAS);
+
+        let unauthorized =
+            set_config(&mut evm, Address::repeat_byte(1), U256::from(1), Vec::new(), 110);
+        assert!(unauthorized.is_revert());
+        assert_eq!(unauthorized.gas_used, SET_CONFIG_GAS);
+    }
+
+    #[test]
+    fn fixed_interface_gas_honors_gas_limit() {
+        let mut evm = config_evm_at(InMemoryDB::default(), XLAYER_DEVNET_CHAIN_ID, 100);
+        let data = IXLayerConfig::getPendingConfigCall {}.abi_encode();
+
+        let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
+        let result = precompiles.get(&XLAYER_CONFIG_STATE).unwrap().call(PrecompileInput {
+            data: &data,
+            gas: GET_PENDING_CONFIG_GAS - 1,
+            reservoir: 0,
+            caller: Address::ZERO,
+            value: U256::ZERO,
+            is_static: true,
+            target_address: XLAYER_CONFIG_STATE,
+            bytecode_address: XLAYER_CONFIG_STATE,
+            internals: alloy_evm::EvmInternals::from_context(ctx),
+        });
+        assert_eq!(result.unwrap().halt_reason(), Some(&PrecompileHalt::OutOfGas));
+    }
+
+    #[test]
+    fn pending_update_overwrites_new_config() {
+        let db = commit_set_config(InMemoryDB::default(), 100, U256::from(1), Vec::new(), 110);
+        let mut db = commit_set_config(db, 105, U256::from(0b11), Vec::new(), 108);
+        let state = read_config_state(&mut db).unwrap();
+        assert_eq!(state.old_config.feature_flags, XLAYER_TESTNET_BASELINE_FLAGS);
+        assert_eq!(state.old_config.effective_block, U256::from(101));
+        assert_eq!(state.new_config.feature_flags, U256::from(0b11));
+        assert_eq!(state.new_config.effective_block, U256::from(108));
+    }
+
+    #[test]
+    fn shorter_update_clears_stale_config_words() {
+        let values = vec![B256::repeat_byte(1); 4];
+        let db = commit_set_config(
+            InMemoryDB::default(),
+            100,
+            U256::from(1),
+            vec![FeatureConfig { id: U256::from(5), configValues: values }],
+            110,
+        );
+        let mut db = commit_set_config(db, 105, U256::from(1), Vec::new(), 108);
+        let slots = RecordSlots::new_config();
+        assert_eq!(
+            revm::Database::storage(&mut db, XLAYER_CONFIG_STATE, slots.config_word_count).unwrap(),
+            U256::ZERO
+        );
+        for index in 0..12 {
+            assert_eq!(
+                revm::Database::storage(
+                    &mut db,
+                    XLAYER_CONFIG_STATE,
+                    slots.config_data + U256::from(index)
+                )
+                .unwrap(),
+                U256::ZERO
+            );
+        }
+    }
+
+    #[test]
+    fn same_block_evms_share_one_snapshot() {
+        // Flashblocks create several EVMs for one block on top of partially executed state. An
+        // update inside the block must not change the config any of them observe.
+        let db = commit_set_config(InMemoryDB::default(), 100, U256::from(1), Vec::new(), 110);
+        let db = commit_set_config(db, 105, U256::from(0b11), Vec::new(), 108);
+        let before = config_evm_at(db.clone(), XLAYER_DEVNET_CHAIN_ID, 106)
+            .ctx()
+            .chain
+            .xlayer_config
+            .clone();
+        let db = commit_set_config(db, 106, U256::from(0b111), Vec::new(), 107);
+        let after =
+            config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, 106).ctx().chain.xlayer_config.clone();
+        assert_eq!(before, after);
+        assert_eq!(before.unwrap().feature_flags, XLAYER_TESTNET_BASELINE_FLAGS);
     }
 }

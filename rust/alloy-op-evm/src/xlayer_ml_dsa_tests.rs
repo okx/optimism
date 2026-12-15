@@ -7,6 +7,7 @@
 
 use crate::{
     OpEvmFactory, OpTx, XLayerPrecompiles,
+    xlayer_config_tests::{CONFIG_TEST_BLOCK, seed_effective_config},
     xlayer_precompiles::{ML_DSA_PRECOMPILE_ADDRESS, ML_DSA_PRECOMPILE_ID},
 };
 use alloy_evm::{
@@ -17,8 +18,9 @@ use alloy_primitives::{Address, U256};
 use op_revm::{
     OpSpecId,
     precompiles::OpPrecompiles,
-    xlayer_config::{FEATURE_ML_DSA, XLayerConfigSnapshot},
-    xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
+    xlayer_config::{
+        FEATURE_CONFIG_ENABLED, FEATURE_ML_DSA, XLAYER_DEVNET_CHAIN_ID, XLayerConfigSnapshot,
+    },
 };
 use revm::{
     context::{BlockEnv, CfgEnv},
@@ -30,8 +32,21 @@ use revm::{
 fn call_ml_dsa(spec: OpSpecId, data: &[u8], gas: u64) -> PrecompileResult {
     let mut cfg = CfgEnv::new_with_spec(spec);
     cfg.chain_id = XLAYER_DEVNET_CHAIN_ID;
-    let env = EvmEnv::new(cfg, BlockEnv { gas_limit: 1_000_000, ..Default::default() });
-    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env);
+    let env = EvmEnv::new(
+        cfg,
+        BlockEnv {
+            number: U256::from(CONFIG_TEST_BLOCK),
+            gas_limit: 1_000_000,
+            ..Default::default()
+        },
+    );
+    let mut db = InMemoryDB::default();
+    seed_effective_config(
+        &mut db,
+        (U256::from(1u8) << FEATURE_CONFIG_ENABLED) | (U256::from(1u8) << FEATURE_ML_DSA),
+        Vec::new(),
+    );
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(db, env);
     let (precompiles, ctx) = (&mut evm.inner.0.precompiles, &mut evm.inner.0.ctx);
     let precompile = precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).unwrap();
     precompile.call(PrecompileInput {
@@ -51,8 +66,9 @@ fn call_ml_dsa(spec: OpSpecId, data: &[u8], gas: u64) -> PrecompileResult {
 #[test]
 fn ml_dsa_is_registered_for_every_spec() {
     let config = XLayerConfigSnapshot {
-        feature_words: vec![U256::from(1u8) << FEATURE_ML_DSA],
-        feature_values: Default::default(),
+        feature_flags: (U256::from(1u8) << FEATURE_CONFIG_ENABLED) |
+            (U256::from(1u8) << FEATURE_ML_DSA),
+        ..Default::default()
     };
     for spec in [
         OpSpecId::BEDROCK,

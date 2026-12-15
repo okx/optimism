@@ -22,6 +22,7 @@ contract EoaPolicy is Initializable, OwnableUpgradeable {
     event EoaSignDisabled(address indexed account);
     event EoaSignEnabled(address indexed account);
     event EcrecoverEnabledForTx(address indexed account);
+    event EcrecoverDisabledForTx(address indexed account);
 
     error ZeroAddress();
     error PolicyDisabled();
@@ -85,6 +86,14 @@ contract EoaPolicy is Initializable, OwnableUpgradeable {
             tstore(slot, 1)
         }
         emit EcrecoverEnabledForTx(msg.sender);
+    }
+
+    function disableEcrecoverForTx() external {
+        bytes32 slot = ecrecoverTxSlot(msg.sender);
+        assembly {
+            tstore(slot, 0)
+        }
+        emit EcrecoverDisabledForTx(msg.sender);
     }
 
     function isEoaSignDisabled(address account) public view returns (bool value) {

@@ -27,6 +27,7 @@ contract EoaPolicyTest is Test {
     event EoaSignDisabled(address indexed account);
     event EoaSignEnabled(address indexed account);
     event EcrecoverEnabledForTx(address indexed account);
+    event EcrecoverDisabledForTx(address indexed account);
 
     EoaPolicy internal implementation;
     EoaPolicy internal policy;
@@ -131,6 +132,28 @@ contract EoaPolicyTest is Test {
         assertTrue(policy.isEcrecoverEnabledForTx(eoa));
     }
 
+    function testEcrecoverTxScopeCanBeDisabledForDisabledEoa() public {
+        vm.etch(eoa, abi.encodePacked(hex"ef0100", delegate));
+        vm.prank(eoa);
+        policy.disableEoaSign();
+
+        vm.prank(eoa);
+        policy.enableEcrecoverForTx();
+        assertTrue(policy.isEcrecoverEnabledForTx(eoa));
+
+        vm.prank(eoa);
+        policy.disableEcrecoverForTx();
+        assertFalse(policy.isEcrecoverEnabledForTx(eoa));
+    }
+
+    function testDisableEcrecoverForTxWithoutAllowanceIsNoop() public {
+        assertFalse(policy.isEcrecoverEnabledForTx(eoa));
+
+        vm.prank(eoa);
+        policy.disableEcrecoverForTx();
+        assertFalse(policy.isEcrecoverEnabledForTx(eoa));
+    }
+
     function testEoaSignDisabledSlotsAreIsolated() public {
         address other = makeAddr("other");
         vm.etch(eoa, abi.encodePacked(hex"ef0100", delegate));
@@ -189,6 +212,11 @@ contract EoaPolicyTest is Test {
         emit EcrecoverEnabledForTx(eoa);
         vm.prank(eoa);
         policy.enableEcrecoverForTx();
+
+        vm.expectEmit(address(policy));
+        emit EcrecoverDisabledForTx(eoa);
+        vm.prank(eoa);
+        policy.disableEcrecoverForTx();
 
         vm.expectEmit(address(policy));
         emit EoaSignEnabled(eoa);
@@ -257,6 +285,26 @@ contract EoaPolicyTest is Test {
 
         assertTrue(policy.isEcrecoverEnabledForTx(eoa));
         assertFalse(policy.isEcrecoverEnabledForTx(other));
+    }
+
+    function testDisableEcrecoverTxScopeOnlyClearsCaller() public {
+        address other = makeAddr("other");
+        _delegate(eoa);
+        _delegate(other);
+        vm.prank(eoa);
+        policy.disableEoaSign();
+        vm.prank(other);
+        policy.disableEoaSign();
+        vm.prank(eoa);
+        policy.enableEcrecoverForTx();
+        vm.prank(other);
+        policy.enableEcrecoverForTx();
+
+        vm.prank(eoa);
+        policy.disableEcrecoverForTx();
+
+        assertFalse(policy.isEcrecoverEnabledForTx(eoa));
+        assertTrue(policy.isEcrecoverEnabledForTx(other));
     }
 
     function testTxScopeEnableRejectedWhenPolicyDisabled() public {
