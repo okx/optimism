@@ -18,8 +18,9 @@ use alloy_primitives::{Address, U256};
 use op_revm::{
     OpSpecId,
     precompiles::OpPrecompiles,
-    xlayer_config::{FEATURE_CONFIG_ENABLED, FEATURE_ML_DSA, XLayerConfigSnapshot},
-    xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
+    xlayer_config::{
+        FEATURE_CONFIG_ENABLED, FEATURE_ML_DSA, XLAYER_DEVNET_CHAIN_ID, XLayerConfigSnapshot,
+    },
 };
 use revm::{
     context::{BlockEnv, CfgEnv},

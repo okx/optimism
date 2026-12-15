@@ -18,9 +18,8 @@ use alloy_evm::{
     precompiles::{Precompile, PrecompileInput},
 };
 use alloy_primitives::{B256, TxKind, U256, hex, keccak256};
-use op_revm::{
-    xlayer_config::{FEATURE_CONFIG_ENABLED, FEATURE_SLH_DSA, XLayerConfigSnapshot},
-    xlayer_eoa_policy::XLAYER_DEVNET_CHAIN_ID,
+use op_revm::xlayer_config::{
+    FEATURE_CONFIG_ENABLED, FEATURE_SLH_DSA, XLAYER_DEVNET_CHAIN_ID, XLayerConfigSnapshot,
 };
 use revm::{
     context::{BlockEnv, CfgEnv, TxEnv},

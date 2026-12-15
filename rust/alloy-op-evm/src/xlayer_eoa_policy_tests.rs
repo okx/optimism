@@ -13,11 +13,10 @@ use alloy_primitives::{B256, TxKind, U256, address, hex};
 use op_revm::{
     xlayer_config::{
         FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD,
-        FEATURE_EOA_SIGN_POLICY, FeatureConfig,
+        FEATURE_EOA_SIGN_POLICY, FeatureConfig, XLAYER_DEVNET_CHAIN_ID,
     },
     xlayer_eoa_policy::{
-        ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
-        eoa_sign_disabled_key,
+        ENABLED_SLOT, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key, eoa_sign_disabled_key,
     },
 };
 use revm::{

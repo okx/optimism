@@ -1,6 +1,9 @@
 //! `XLayer` EOA sign-disable policy.
 
-use crate::{api::exec::OpContextTr, xlayer_config::FEATURE_EIP7702_AUTHORITY_GUARD};
+use crate::{
+    api::exec::OpContextTr,
+    xlayer_config::{FEATURE_EIP7702_AUTHORITY_GUARD, XLAYER_DEVNET_CHAIN_ID},
+};
 use revm::{
     context_interface::{
         Cfg, ContextTr, Database, JournalTr, Transaction,
@@ -11,13 +14,6 @@ use revm::{
     interpreter::InitialAndFloorGas,
     primitives::{Address, B256, U256, address, b256},
 };
-
-/// `XLayer` devnet chain ID.
-pub const XLAYER_DEVNET_CHAIN_ID: u64 = 195;
-/// `XLayer` testnet chain ID.
-pub const XLAYER_TESTNET_CHAIN_ID: u64 = 1952;
-/// `XLayer` mainnet chain ID.
-pub const XLAYER_MAINNET_CHAIN_ID: u64 = 196;
 
 /// Production predeploy address placeholder.
 ///
@@ -180,6 +176,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::xlayer_config::{XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID};
     use core::convert::Infallible;
 
     #[derive(Debug)]

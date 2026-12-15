@@ -32,8 +32,10 @@ use op_revm::{
     handler::OpHandler,
     precompiles::OpPrecompiles,
     transaction::OpTxTr,
-    xlayer_config::{FEATURE_CONFIG_ENABLED, legacy_feature_flags, read_config_state},
-    xlayer_eoa_policy::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
+    xlayer_config::{
+        FEATURE_CONFIG_ENABLED, XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID,
+        XLAYER_TESTNET_CHAIN_ID, legacy_feature_flags, read_config_state,
+    },
 };
 use revm::{
     Context, ExecuteEvm, InspectEvm, Inspector, Journal, MainContext, SystemCallEvm,

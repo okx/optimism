@@ -174,11 +174,11 @@ mod tests {
     use op_revm::{
         xlayer_config::{
             FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA,
-            FeatureConfig, XLayerConfigSnapshot,
+            FeatureConfig, XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID,
+            XLAYER_TESTNET_CHAIN_ID, XLayerConfigSnapshot,
         },
         xlayer_eoa_policy::{
-            ENABLED_SLOT, XLAYER_DEVNET_CHAIN_ID, XLAYER_DEVNET_EOA_POLICY_CONTRACT,
-            XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID, ecrecover_tx_key,
+            ENABLED_SLOT, XLAYER_DEVNET_EOA_POLICY_CONTRACT, ecrecover_tx_key,
             eoa_sign_disabled_key,
         },
     };

@@ -276,10 +276,8 @@ mod tests {
         OpSpecId, OpTransaction,
         xlayer_config::{
             FEATURE_CONFIG_ENABLED, FEATURE_EOA_SIGN_POLICY, FEATURE_ML_DSA,
-            XLAYER_TESTNET_BASELINE_FLAGS, legacy_feature_flags, read_config_state,
-        },
-        xlayer_eoa_policy::{
-            XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
+            XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_BASELINE_FLAGS,
+            XLAYER_TESTNET_CHAIN_ID, legacy_feature_flags, read_config_state,
         },
     };
     use revm::{

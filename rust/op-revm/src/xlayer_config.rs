@@ -7,15 +7,19 @@
 //! the largest `effectiveBlock <= B`. When no record is effective, the EVM loader applies the
 //! chain's legacy feature defaults.
 
-use crate::xlayer_eoa_policy::{
-    XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
-};
 use alloy_sol_types::{SolValue, sol};
 use revm::{
     database_interface::Database,
     primitives::{Address, B256, U256, address, alloy_primitives::U160, keccak256},
 };
 use std::vec::Vec;
+
+/// `XLayer` devnet chain ID.
+pub const XLAYER_DEVNET_CHAIN_ID: u64 = 195;
+/// `XLayer` testnet chain ID.
+pub const XLAYER_TESTNET_CHAIN_ID: u64 = 1952;
+/// `XLayer` mainnet chain ID.
+pub const XLAYER_MAINNET_CHAIN_ID: u64 = 196;
 
 /// `XLayer` L2 config precompile address. The `xlayer` prefix is encoded in the high 40 bits.
 pub const XLAYER_CONFIG_ADDRESS: Address = address!("0x786c617965720000000000000000000000000000");
