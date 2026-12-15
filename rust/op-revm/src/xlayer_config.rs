@@ -25,7 +25,7 @@ pub const XLAYER_MAINNET_CHAIN_ID: u64 = 196;
 pub const XLAYER_CONFIG_ADDRESS: Address = address!("0x786c617965720000000000000000000000000000");
 /// Backward-compatible alias for the config precompile address.
 pub const XLAYER_CONFIG_STATE: Address = XLAYER_CONFIG_ADDRESS;
-/// `featureFlags` is a single `uint256`, so feature IDs are `0..256`.
+/// Number of feature flags representable by a single `uint256`.
 pub const MAX_FEATURE_BITS: usize = 256;
 /// Maximum number of `bytes32` values one feature may carry.
 pub const MAX_FEATURE_VALUES: usize = 32;
@@ -52,6 +52,11 @@ pub const FEATURE_EOA_SIGN_POLICY: usize = 5;
 pub const FEATURE_EIP7702_AUTHORITY_GUARD: usize = 6;
 /// Feature bit for the ecrecover policy.
 pub const FEATURE_ECRECOVER_POLICY: usize = 7;
+/// Highest feature ID understood by the L2 execution code.
+///
+/// Feature IDs above this value are rejected by config validation. Raise this together
+/// with node support when adding a feature.
+pub const MAX_FEATURE_ID: usize = FEATURE_ECRECOVER_POLICY;
 
 /// Testnet baseline on the first update: Config Enabled, Gasless, Force Tx Blacklist, ML-DSA,
 /// and SLH-DSA.
@@ -179,7 +184,7 @@ pub enum SetConfigError {
     ZeroEffectiveBlock,
     /// `l2EffectiveBlock <= currentBlock`.
     EffectiveBlockNotInFuture,
-    /// A feature ID is outside `0..256`.
+    /// A feature ID is above [`MAX_FEATURE_ID`].
     FeatureIdOutOfRange,
     /// A feature ID appears twice.
     DuplicateFeatureId,
@@ -242,6 +247,7 @@ impl XLayerConfigState {
         if incoming.effective_block <= block {
             return Err(SetConfigError::EffectiveBlockNotInFuture);
         }
+        validate_feature_flags(incoming.feature_flags)?;
         validate_feature_configs(&incoming.feature_configs)?;
 
         let old_config = if self.old_config.is_empty() && self.new_config.is_empty() {
@@ -259,12 +265,20 @@ impl XLayerConfigState {
     }
 }
 
+/// Rejects feature flags above the IDs understood by this node.
+pub fn validate_feature_flags(feature_flags: U256) -> Result<(), SetConfigError> {
+    if feature_flags >> (MAX_FEATURE_ID + 1) != U256::ZERO {
+        return Err(SetConfigError::FeatureIdOutOfRange);
+    }
+    Ok(())
+}
+
 /// Validates feature IDs and value counts.
 pub fn validate_feature_configs(configs: &[FeatureConfig]) -> Result<(), SetConfigError> {
     let mut seen = [false; MAX_FEATURE_BITS];
     let mut encoded_words: usize = if configs.is_empty() { 0 } else { 2 };
     for config in configs {
-        if config.id >= MAX_FEATURE_BITS {
+        if config.id > MAX_FEATURE_ID {
             return Err(SetConfigError::FeatureIdOutOfRange);
         }
         if seen[config.id] {
@@ -311,7 +325,7 @@ impl XLayerConfigSnapshot {
     /// When the global config switch is clear, `load_xlayer_evm_config` replaces the snapshot
     /// with chain-specific legacy feature flags before EVM creation.
     pub fn feature_enabled(&self, bit: usize) -> (bool, &[B256]) {
-        if !flag_enabled(self.feature_flags, bit) {
+        if bit > MAX_FEATURE_ID || !flag_enabled(self.feature_flags, bit) {
             return (false, &[]);
         }
         let values = self
@@ -441,6 +455,7 @@ pub fn read_record_with<E>(
 ) -> Result<ConfigRecord, XLayerConfigReadError<E>> {
     let mut read = |slot| read(slot).map_err(XLayerConfigReadError::Database);
     let feature_flags = read(slots.feature_flags)?;
+    validate_feature_flags(feature_flags).map_err(|_| XLayerConfigReadError::InvalidFeatureData)?;
     let effective_block = read(slots.effective_block)?;
     let word_count: usize = read(slots.config_word_count)?
         .try_into()
@@ -503,23 +518,6 @@ mod tests {
         for (slot, value) in record_storage(slots, record) {
             db.insert_account_storage(XLAYER_CONFIG_STATE, slot, value).unwrap();
         }
-    }
-
-    fn configs_at_word_limit(extra_values: usize) -> Vec<FeatureConfig> {
-        let base_words = 2 + MAX_FEATURE_BITS * 4;
-        assert!(MAX_CONFIG_WORDS >= base_words);
-        let mut remaining = MAX_CONFIG_WORDS - base_words + extra_values;
-        let mut configs = (0..MAX_FEATURE_BITS)
-            .map(|id| FeatureConfig { id, config_values: Vec::new() })
-            .collect::<Vec<_>>();
-
-        for config in &mut configs {
-            let count = remaining.min(MAX_FEATURE_VALUES);
-            config.config_values = vec![B256::ZERO; count];
-            remaining -= count;
-        }
-        assert_eq!(remaining, 0);
-        configs
     }
 
     #[test]
@@ -621,14 +619,14 @@ mod tests {
     }
 
     #[test]
-    fn bit_255_is_a_regular_flag() {
+    fn unsupported_feature_ids_are_not_exposed() {
         let snapshot = XLayerConfigSnapshot {
-            feature_flags: flags(&[FEATURE_CONFIG_ENABLED, 255]),
+            feature_flags: flags(&[FEATURE_CONFIG_ENABLED, MAX_FEATURE_ID, MAX_FEATURE_ID + 1]),
             ..Default::default()
         };
-        assert!(snapshot.feature_enabled(255).0);
-        assert!(!snapshot.feature_enabled(254).0);
-        assert!(!snapshot.feature_enabled(256).0);
+        assert!(snapshot.feature_enabled(MAX_FEATURE_ID).0);
+        assert!(!snapshot.feature_enabled(MAX_FEATURE_ID + 1).0);
+        assert!(!snapshot.feature_enabled(MAX_FEATURE_BITS - 1).0);
     }
 
     #[test]
@@ -704,10 +702,17 @@ mod tests {
         assert_eq!(reject(record(U256::ZERO, 100)), Err(SetConfigError::EffectiveBlockNotInFuture));
         assert_eq!(reject(record(U256::ZERO, 99)), Err(SetConfigError::EffectiveBlockNotInFuture));
 
+        assert_eq!(
+            reject(record(flags(&[FEATURE_CONFIG_ENABLED, MAX_FEATURE_ID + 1]), 101)),
+            Err(SetConfigError::FeatureIdOutOfRange)
+        );
         let with_configs =
             |feature_configs| ConfigRecord { feature_configs, ..record(U256::ZERO, 101) };
         assert_eq!(
-            reject(with_configs(vec![FeatureConfig { id: 256, config_values: Vec::new() }])),
+            reject(with_configs(vec![FeatureConfig {
+                id: MAX_FEATURE_ID + 1,
+                config_values: Vec::new(),
+            }])),
             Err(SetConfigError::FeatureIdOutOfRange)
         );
         assert_eq!(
@@ -720,10 +725,6 @@ mod tests {
                 config_values: vec![B256::ZERO; MAX_FEATURE_VALUES + 1],
             }])),
             Err(SetConfigError::TooManyFeatureValues)
-        );
-        assert_eq!(
-            reject(with_configs(configs_at_word_limit(1))),
-            Err(SetConfigError::TooManyTotalConfigWords)
         );
     }
 
@@ -777,6 +778,22 @@ mod tests {
     }
 
     #[test]
+    fn unsupported_stored_feature_flags_fail_closed() {
+        let mut db = InMemoryDB::default();
+        let slots = RecordSlots::new_config();
+        db.insert_account_storage(
+            XLAYER_CONFIG_STATE,
+            slots.feature_flags,
+            U256::from(1) << (MAX_FEATURE_ID + 1),
+        )
+        .unwrap();
+        assert!(matches!(
+            read_config_snapshot(&mut db, U256::from(1)),
+            Err(XLayerConfigReadError::InvalidFeatureData)
+        ));
+    }
+
+    #[test]
     fn feature_config_encoding_round_trips() {
         let configs = vec![
             FeatureConfig { id: 7, config_values: vec![B256::repeat_byte(7)] },
@@ -787,30 +804,29 @@ mod tests {
     }
 
     #[test]
-    fn config_word_limit_boundary() {
-        let at_limit = configs_at_word_limit(0);
-        assert_eq!(validate_feature_configs(&at_limit), Ok(()));
-        assert_eq!(encode_feature_configs(&at_limit).len(), MAX_CONFIG_WORDS);
-
-        let over_limit = configs_at_word_limit(1);
-        assert_eq!(
-            validate_feature_configs(&over_limit),
-            Err(SetConfigError::TooManyTotalConfigWords)
-        );
-        assert_eq!(encode_feature_configs(&over_limit).len(), MAX_CONFIG_WORDS + 1);
+    fn supports_all_current_feature_ids() {
+        let feature_flags = (U256::from(1) << (MAX_FEATURE_ID + 1)) - U256::from(1);
+        let configs = (0..=MAX_FEATURE_ID)
+            .map(|id| FeatureConfig { id, config_values: vec![B256::repeat_byte(id as u8)] })
+            .collect::<Vec<_>>();
+        assert_eq!(configs.len(), MAX_FEATURE_ID + 1);
+        assert_eq!(validate_feature_flags(feature_flags), Ok(()));
+        assert_eq!(validate_feature_configs(&configs), Ok(()));
+        let encoded = encode_feature_configs(&configs);
+        assert_eq!(decode_feature_configs(&encoded), Some(configs));
+        assert!(encoded.len() <= MAX_CONFIG_WORDS);
     }
 
     #[test]
-    fn supports_255_features_with_one_value_each() {
-        let configs = (1..MAX_FEATURE_BITS)
-            .map(|id| FeatureConfig { id, config_values: vec![B256::repeat_byte(id as u8)] })
-            .collect::<Vec<_>>();
-        assert_eq!(configs.len(), 255);
-        assert_eq!(validate_feature_configs(&configs), Ok(()));
-
-        let expected_words = 2 + configs.len() * 4 + configs.len();
-        assert_eq!(expected_words, 1277);
-        assert!(expected_words <= MAX_CONFIG_WORDS);
-        assert_eq!(encode_feature_configs(&configs).len(), expected_words);
+    fn rejects_flags_above_current_max_feature_id() {
+        let incoming = record(flags(&[FEATURE_CONFIG_ENABLED, MAX_FEATURE_ID + 1]), 101);
+        assert_eq!(
+            XLayerConfigState::default().apply_update(
+                XLAYER_TESTNET_CHAIN_ID,
+                U256::from(100),
+                incoming,
+            ),
+            Err(SetConfigError::FeatureIdOutOfRange)
+        );
     }
 }
