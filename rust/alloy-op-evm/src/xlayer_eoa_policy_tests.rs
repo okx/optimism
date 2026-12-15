@@ -288,6 +288,13 @@ fn assert_blocked(bytes: &Bytes) {
     assert!(bytes.is_empty(), "blocked ecrecover must return empty output, got {bytes:?}");
 }
 
+fn assert_reverted<E: core::fmt::Debug>(outcome: Outcome<E>) {
+    assert!(
+        matches!(outcome.expect("tx must execute").result, ExecutionResult::Revert { .. }),
+        "direct blocked ecrecover must revert"
+    );
+}
+
 fn verifier_db(state: PolicyState, address: Address, code: Vec<u8>) -> InMemoryDB {
     let mut db = policy_db(state);
     insert_code(&mut db, address, code);
@@ -300,7 +307,7 @@ fn verifier_db(state: PolicyState, address: Address, code: Vec<u8>) -> InMemoryD
 fn direct_ecrecover_of_disabled_signer_is_blocked() {
     let tx = call_tx(SENDER, 0, Address::with_last_byte(1), ecrecover_input());
     let mut results = run(policy_db(POLICY_ON), XLAYER_DEVNET_CHAIN_ID, vec![tx]);
-    assert_blocked(&output(results.remove(0)));
+    assert_reverted(results.remove(0));
 }
 
 #[test]
@@ -384,11 +391,11 @@ fn both_factory_constructors_install_the_policy_precompile() {
     // `create_evm` path.
     let tx = call_tx(SENDER, 0, Address::with_last_byte(1), ecrecover_input());
     let mut results = run(policy_db(POLICY_ON), XLAYER_DEVNET_CHAIN_ID, vec![tx.clone()]);
-    assert_blocked(&output(results.remove(0)));
+    assert_reverted(results.remove(0));
 
     // `create_evm_with_inspector` path.
     let blocked = run_with_inspector(policy_db(POLICY_ON), XLAYER_DEVNET_CHAIN_ID, tx.clone());
-    assert_blocked(&output(blocked));
+    assert_reverted(blocked);
 
     let db = verifier_db(POLICY_ON, VERIFIER, allowing_verifier_code());
     let mut data = ecrecover_input();

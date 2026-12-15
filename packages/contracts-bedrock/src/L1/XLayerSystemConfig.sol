@@ -46,10 +46,13 @@ contract XLayerSystemConfig is Initializable, OwnableUpgradeable {
     uint256 public constant MAX_CONFIG_VALUES = 32;
 
     /// @notice Maximum ABI-encoded words in one complete `FeatureConfig[]` value.
-    uint256 public constant MAX_CONFIG_WORDS = 32;
+    /// @dev 2,048 words hold all 255 non-global feature IDs with one `bytes32` each
+    ///      (1,277 words) and leave room for additional values.
+    uint256 public constant MAX_CONFIG_WORDS = 2048;
 
     /// @notice Lower bound of the L2 gas limit of the config force tx.
-    uint64 public constant MIN_L2_GAS_LIMIT = 600_000;
+    /// @dev Covers the maximum 2,048-word calldata and 500,000 precompile gas.
+    uint64 public constant MIN_L2_GAS_LIMIT = 2_000_000;
 
     /// @notice Portal used to send the config force tx.
     IXLayerConfigPortal public portal;

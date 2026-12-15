@@ -30,7 +30,11 @@ pub const MAX_FEATURE_BITS: usize = 256;
 /// Maximum number of `bytes32` values one feature may carry.
 pub const MAX_FEATURE_VALUES: usize = 32;
 /// Maximum ABI-encoded words in one complete `FeatureConfig[]` value.
-pub const MAX_CONFIG_WORDS: usize = 32;
+///
+/// 2,048 words can hold all 255 non-global feature IDs with one `bytes32`
+/// value each (2 + 255 * (4 + 1) = 1,277 words) and leaves room for
+/// additional values.
+pub const MAX_CONFIG_WORDS: usize = 2048;
 
 /// Feature bit for the global config switch.
 pub const FEATURE_CONFIG_ENABLED: usize = 0;
@@ -501,6 +505,23 @@ mod tests {
         }
     }
 
+    fn configs_at_word_limit(extra_values: usize) -> Vec<FeatureConfig> {
+        let base_words = 2 + MAX_FEATURE_BITS * 4;
+        assert!(MAX_CONFIG_WORDS >= base_words);
+        let mut remaining = MAX_CONFIG_WORDS - base_words + extra_values;
+        let mut configs = (0..MAX_FEATURE_BITS)
+            .map(|id| FeatureConfig { id, config_values: Vec::new() })
+            .collect::<Vec<_>>();
+
+        for config in &mut configs {
+            let count = remaining.min(MAX_FEATURE_VALUES);
+            config.config_values = vec![B256::ZERO; count];
+            remaining -= count;
+        }
+        assert_eq!(remaining, 0);
+        configs
+    }
+
     #[test]
     fn baselines_match_chain_ids() {
         assert_eq!(baseline_feature_flags(XLAYER_TESTNET_CHAIN_ID), U256::from(0x1f));
@@ -701,10 +722,7 @@ mod tests {
             Err(SetConfigError::TooManyFeatureValues)
         );
         assert_eq!(
-            reject(with_configs(vec![FeatureConfig {
-                id: 5,
-                config_values: vec![B256::ZERO; 27],
-            }])),
+            reject(with_configs(configs_at_word_limit(1))),
             Err(SetConfigError::TooManyTotalConfigWords)
         );
     }
@@ -770,14 +788,29 @@ mod tests {
 
     #[test]
     fn config_word_limit_boundary() {
-        let at_limit =
-            vec![FeatureConfig { id: 5, config_values: vec![B256::ZERO; MAX_CONFIG_WORDS - 6] }];
+        let at_limit = configs_at_word_limit(0);
         assert_eq!(validate_feature_configs(&at_limit), Ok(()));
+        assert_eq!(encode_feature_configs(&at_limit).len(), MAX_CONFIG_WORDS);
 
-        let over_limit = vec![FeatureConfig { id: 5, config_values: vec![B256::ZERO; 27] }];
+        let over_limit = configs_at_word_limit(1);
         assert_eq!(
             validate_feature_configs(&over_limit),
             Err(SetConfigError::TooManyTotalConfigWords)
         );
+        assert_eq!(encode_feature_configs(&over_limit).len(), MAX_CONFIG_WORDS + 1);
+    }
+
+    #[test]
+    fn supports_255_features_with_one_value_each() {
+        let configs = (1..MAX_FEATURE_BITS)
+            .map(|id| FeatureConfig { id, config_values: vec![B256::repeat_byte(id as u8)] })
+            .collect::<Vec<_>>();
+        assert_eq!(configs.len(), 255);
+        assert_eq!(validate_feature_configs(&configs), Ok(()));
+
+        let expected_words = 2 + configs.len() * 4 + configs.len();
+        assert_eq!(expected_words, 1277);
+        assert!(expected_words <= MAX_CONFIG_WORDS);
+        assert_eq!(encode_feature_configs(&configs).len(), expected_words);
     }
 }

@@ -296,6 +296,22 @@ mod tests {
         bits.iter().fold(U256::ZERO, |acc, bit| acc | (U256::from(1) << *bit))
     }
 
+    fn over_limit_configs() -> Vec<FeatureConfig> {
+        let base_words = 2 + config::MAX_FEATURE_BITS * 4;
+        let mut remaining = config::MAX_CONFIG_WORDS - base_words + 1;
+        let mut configs = (0..config::MAX_FEATURE_BITS)
+            .map(|id| FeatureConfig { id: U256::from(id), configValues: Vec::new() })
+            .collect::<Vec<_>>();
+
+        for config in &mut configs {
+            let count = remaining.min(config::MAX_FEATURE_VALUES);
+            config.configValues = vec![B256::repeat_byte(1); count];
+            remaining -= count;
+        }
+        assert_eq!(remaining, 0);
+        configs
+    }
+
     fn config_evm_at(db: InMemoryDB, chain_id: u64, block: u64) -> TestEvm {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
         cfg.chain_id = chain_id;
@@ -401,7 +417,7 @@ mod tests {
                 caller: system_config_alias(),
                 nonce,
                 chain_id: Some(XLAYER_DEVNET_CHAIN_ID),
-                gas_limit: 1_000_000,
+                gas_limit: 2_000_000,
                 kind: TxKind::Call(XLAYER_CONFIG_STATE),
                 data: data.into(),
                 ..Default::default()
@@ -491,14 +507,7 @@ mod tests {
                 b"feature id is out of range",
             ),
             (duplicate, 110, b"duplicate feature id"),
-            (
-                vec![FeatureConfig {
-                    id: U256::from(5),
-                    configValues: vec![B256::repeat_byte(1); 27],
-                }],
-                110,
-                b"too many total config words",
-            ),
+            (over_limit_configs(), 110, b"too many total config words"),
         ] {
             let output = set_config(
                 &mut evm,
@@ -512,6 +521,22 @@ mod tests {
         }
         let (mut db, _) = evm.finish();
         assert_eq!(read_config_state(&mut db).unwrap(), XLayerConfigState::default());
+    }
+
+    #[test]
+    fn supports_255_features_with_one_value_each() {
+        let feature_flags = U256::MAX;
+        let configs = (1..config::MAX_FEATURE_BITS)
+            .map(|id| FeatureConfig {
+                id: U256::from(id),
+                configValues: vec![B256::repeat_byte(id as u8)],
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(configs.len(), 255);
+
+        let db = commit_set_config(InMemoryDB::default(), 100, feature_flags, configs.clone(), 110);
+        let mut evm = config_evm_at(db, XLAYER_DEVNET_CHAIN_ID, 110);
+        assert_eq!(get_config(&mut evm), (feature_flags, configs, U256::from(110)));
     }
 
     #[test]

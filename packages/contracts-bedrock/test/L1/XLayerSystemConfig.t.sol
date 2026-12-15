@@ -43,6 +43,17 @@ contract XLayerConfigPortalMock {
     }
 }
 
+contract XLayerSystemConfigWordsHarness is XLayerSystemConfig {
+    function setFeatureValues(uint256 _id, bytes32[] memory _values) external {
+        featureFlags |= 1 << _id;
+        configValuesById[_id] = _values;
+    }
+
+    function configWords() external view returns (uint256) {
+        return _configWords();
+    }
+}
+
 contract XLayerSystemConfigTest is Test {
     event FeatureConfigSet(uint256 indexed id, bool enabled, uint256 l2EffectiveBlock, bytes32[] configValues);
     event XLayerConfigPrecompileSet(address indexed previous, address indexed current);
@@ -102,7 +113,8 @@ contract XLayerSystemConfigTest is Test {
         assertEq(address(config.portal()), address(portal));
         assertEq(config.L2_XLAYER_CONFIG(), 0x786C617965720000000000000000000000000000);
         assertEq(config.xlayerConfigPrecompile(), config.L2_XLAYER_CONFIG());
-        assertEq(config.MIN_L2_GAS_LIMIT(), 600_000);
+        assertEq(config.MAX_CONFIG_WORDS(), 2048);
+        assertEq(config.MIN_L2_GAS_LIMIT(), 2_000_000);
         (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs, uint256 effectiveBlock) =
             config.getLatestConfig();
         assertEq(flags, 0);
@@ -230,18 +242,42 @@ contract XLayerSystemConfigTest is Test {
         config.setFeatureConfig(EOA_SIGN_POLICY, true, 120, new bytes32[](33));
     }
 
-    function test_setFeatureConfig_maxTotalConfigWords_succeeds() external {
-        _set(EOA_SIGN_POLICY, true, 120, new bytes32[](26));
+    function test_setFeatureConfig_maxFeatureValues_succeeds() external {
+        _set(EOA_SIGN_POLICY, true, 120, new bytes32[](32));
         (bool enabled, bytes32[] memory values) = config.getFeatureConfig(EOA_SIGN_POLICY);
         assertTrue(enabled);
-        assertEq(values.length, 26);
+        assertEq(values.length, 32);
         _assertDepositMatchesLatestConfig();
     }
 
-    function test_setFeatureConfig_tooManyTotalConfigWords_reverts() external {
-        vm.prank(owner);
-        vm.expectRevert(abi.encodeWithSelector(XLayerSystemConfig.TooManyConfigWords.selector, 33));
-        config.setFeatureConfig(EOA_SIGN_POLICY, true, 120, new bytes32[](27));
+    function test_configWords_supports255FeatureAddresses() external {
+        XLayerSystemConfigWordsHarness harness = new XLayerSystemConfigWordsHarness();
+        for (uint256 id = 1; id < config.MAX_FEATURES(); id++) {
+            harness.setFeatureValues(id, _values(bytes32(id)));
+        }
+        assertEq(harness.configWords(), 1_277);
+    }
+
+    function test_configWords_limitBoundary() external {
+        XLayerSystemConfigWordsHarness harness = new XLayerSystemConfigWordsHarness();
+        for (uint256 id; id < 255; id++) {
+            uint256 count = id < 24 ? 32 : (id == 24 ? 28 : 1);
+            harness.setFeatureValues(id, new bytes32[](count));
+        }
+        assertEq(harness.configWords(), 2_048);
+
+        harness.setFeatureValues(24, new bytes32[](29));
+        assertEq(harness.configWords(), 2_049);
+    }
+
+    function test_setFeatureConfig_highestFeatureValues_succeeds() external {
+        _set(255, true, 120, new bytes32[](32));
+        (uint256 flags, IXLayerConfig.FeatureConfig[] memory configs,) =
+            config.getLatestConfig();
+        assertEq(flags, 1 << 255);
+        assertEq(configs.length, 1);
+        assertEq(configs[0].configValues.length, 32);
+        _assertDepositMatchesLatestConfig();
     }
 
     function test_setFeatureConfig_valuesForDisabledFeature_reverts() external {
