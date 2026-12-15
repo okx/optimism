@@ -86,3 +86,11 @@ More detailed guidance for AI agents can be found in:
 - [Optimism Documentation](https://docs.optimism.io)
 - [OP Stack Specifications](https://github.com/ethereum-optimism/specs)
 - [Contributing Guide](CONTRIBUTING.md)
+
+# Repository Instructions
+
+When creating commits or opening merge requests:
+
+- Write commit messages in English.
+- Write merge request titles and descriptions in English.
+- This applies even if the conversation with the user is in another language.
