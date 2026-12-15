@@ -168,6 +168,23 @@ func l1ToL2Alias(l1 common.Address) common.Address {
 	return common.BigToAddress(sum)
 }
 
+// readConfigFlags reads the current featureFlags from the L2 config precompile.
+func readConfigFlags(
+	t devtest.T,
+	client *ethclient.Client,
+	artifact *foundry.Artifact,
+) *big.Int {
+	data, err := artifact.ABI.Pack("getConfig")
+	t.Require().NoError(err, "pack config read")
+	output, err := client.CallContract(t.Ctx(), ethereum.CallMsg{To: &sysgo.XLayerConfig, Data: data}, nil)
+	t.Require().NoError(err, "read config")
+	values, err := artifact.ABI.Unpack("getConfig", output)
+	t.Require().NoError(err, "decode config")
+	flags, ok := values[0].(*big.Int)
+	t.Require().True(ok, "decode config flags")
+	return flags
+}
+
 // waitForConfigEffective waits until the L2 precompile reports the config submitted with
 // effectiveBlock as the current one.
 func waitForConfigEffective(
@@ -441,9 +458,22 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	verifier := deployArtifact(dt, l2, gaslessOwnerKey, verifierArtifact)
 	sendL2Call(dt, l2, gaslessOwnerKey, policy, configTestSelector("initialize()"))
 
-	// The first update writes the devnet baseline (Gasless, Force Tx Blacklist, ML-DSA and SLH-DSA)
-	// and applies the requested config (global switch only) once it is effective.
+	// Prepare all baseline features while bit 0 is clear. L2 keeps using the chain legacy
+	// defaults, so enabling bit 0 last produces one complete explicit baseline with no window.
+	for _, id := range []int64{1, 2, 3, 4} {
+		configurator.set(dt, id, true)
+		dt.Require().Equal(
+			uint64(0x1e),
+			readConfigFlags(dt, l2, stateArtifact).Uint64(),
+			"bit-0-off config must keep legacy defaults",
+		)
+	}
 	configurator.set(dt, 0, true)
+	dt.Require().Equal(
+		uint64(0x1f),
+		readConfigFlags(dt, l2, stateArtifact).Uint64(),
+		"first explicit config must include the complete devnet baseline",
+	)
 
 	for _, call := range [][]byte{
 		packAddressCall("initialize(address)", gaslessOwner),
@@ -457,7 +487,6 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	dt.Require().NoError(err, "submit gasless transaction")
 	waitMined(dt, l2, gaslessTx)
 
-	configurator.set(dt, 3, true)
 	mldsaOutput, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestMLDSAAddress}, nil)
 	dt.Require().NoError(err, "registered ML-DSA precompile must execute")
 	dt.Require().Equal(make([]byte, 32), mldsaOutput, "empty ML-DSA input must return false")
@@ -467,7 +496,6 @@ func TestXLayerConfigPrecompileFeatureGates(t *testing.T) {
 	dt.Require().NoError(err, "unregistered ML-DSA address must behave as an empty account")
 	dt.Require().Empty(mldsaOutput, "disabled ML-DSA must not be registered")
 
-	configurator.set(dt, 4, true)
 	_, err = l2.CallContract(dt.Ctx(), ethereum.CallMsg{From: gaslessOwner, To: &configTestSLHDSAAddress}, nil)
 	dt.Require().NoError(err, "registered SLH-DSA precompile call must succeed")
 
