@@ -5,13 +5,17 @@ use crate::{
     xlayer_slh_dsa::slh_dsa_precompile,
 };
 use alloc::string::ToString;
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
+use alloy_evm::{
+    EvmInternals,
+    precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap},
+};
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use op_revm::{
     OpSpecId,
     precompiles::OpPrecompiles,
     xlayer_config::{
         FEATURE_ECRECOVER_POLICY, FEATURE_ML_DSA, FEATURE_SLH_DSA, XLAYER_CONFIG_ADDRESS,
+        XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID,
         XLayerConfigSnapshot,
     },
     xlayer_eoa_policy::{ENABLED_SLOT, ecrecover_tx_key, eoa_sign_disabled_key},
@@ -34,10 +38,33 @@ pub(crate) fn ecrecover_address() -> Address {
     *ECRECOVER.address()
 }
 /// Address of the `XLayer` ML-DSA-65 verification precompile (`"xlayer"` ASCII prefix + `0x0100`).
-pub(crate) const ML_DSA_PRECOMPILE_ADDRESS: Address =
+pub const ML_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000100");
-pub(crate) const SLH_DSA_PRECOMPILE_ADDRESS: Address =
+/// Address of the `XLayer` SLH-DSA-SHA2-128s verification precompile (`"xlayer"` ASCII prefix +
+/// `0x0101`).
+pub const SLH_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000101");
+
+/// Activation block for the `XLayer` precompile hardfork on testnet.
+/// Block 48,577,000 has timestamp 2026-12-12 08:37:17 HKT.
+pub const XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = 48_577_000;
+/// Activation block for the `XLayer` precompile hardfork on mainnet.
+/// Scheduled for 2026-12-23 11:20:41 HKT at the current 1-second block time.
+pub const XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = 79_227_000;
+
+/// Returns whether the `XLayer` precompile hardfork is active for `chain_id` at `block_number`.
+pub fn xlayer_precompiles_active(chain_id: u64, block_number: U256) -> bool {
+    match chain_id {
+        XLAYER_DEVNET_CHAIN_ID => true,
+        XLAYER_TESTNET_CHAIN_ID => {
+            block_number >= U256::from(XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK)
+        }
+        XLAYER_MAINNET_CHAIN_ID => {
+            block_number >= U256::from(XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK)
+        }
+        _ => false,
+    }
+}
 
 /// `XLayer` precompile set built on top of the OP precompile baseline.
 #[derive(Debug)]
@@ -132,23 +159,10 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
         return Ok(output);
     }
 
-    let enabled = input
-        .internals
-        .sload(policy, ENABLED_SLOT.into())
-        .map_err(|err| PrecompileError::Fatal(err.to_string()))?
-        .data;
-    if enabled == U256::ZERO {
-        return Ok(output);
-    }
-
     let recovered = Address::from_slice(&output.bytes[12..32]);
-    let disabled = input
-        .internals
-        .sload(policy, eoa_sign_disabled_key(recovered).into())
+    let caller = input.caller;
+    if policy_ecrecover_allows(input.internals_mut(), policy, caller, recovered)
         .map_err(|err| PrecompileError::Fatal(err.to_string()))?
-        .data;
-    if disabled == U256::ZERO ||
-        input.internals.tload(policy, ecrecover_tx_key(input.caller).into()) != U256::ZERO
     {
         return Ok(output);
     }
@@ -156,6 +170,26 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
     output.status = PrecompileStatus::Revert;
     output.bytes = Bytes::new();
     Ok(output)
+}
+
+/// Checks whether an ecrecover result is allowed by the account's signing policy.
+///
+/// Returns `true` for a recovered account whose EOA signing is not disabled, or when the current
+/// transaction has enabled ecrecover for the caller.
+pub fn policy_ecrecover_allows(
+    internals: &mut EvmInternals<'_>,
+    policy: Address,
+    caller: Address,
+    recovered: Address,
+) -> Result<bool, alloy_evm::EvmInternalsError> {
+    let enabled = internals.sload(policy, ENABLED_SLOT.into())?.data;
+    if enabled == U256::ZERO {
+        return Ok(true);
+    }
+
+    let disabled = internals.sload(policy, eoa_sign_disabled_key(recovered).into())?.data;
+    Ok(disabled == U256::ZERO ||
+        internals.tload(policy, ecrecover_tx_key(caller).into()) != U256::ZERO)
 }
 
 fn first_value_address(values: &[B256]) -> Option<Address> {
@@ -195,15 +229,18 @@ mod tests {
     }
 
     fn test_env_for_chain(chain_id: u64) -> EvmEnv<OpSpecId, BlockEnv> {
+        test_env_for_chain_at_block(chain_id, U256::from(CONFIG_TEST_BLOCK))
+    }
+
+    fn test_env_for_chain_at_block(
+        chain_id: u64,
+        block_number: U256,
+    ) -> EvmEnv<OpSpecId, BlockEnv> {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
         cfg.chain_id = chain_id;
         EvmEnv::new(
             cfg,
-            BlockEnv {
-                number: U256::from(CONFIG_TEST_BLOCK),
-                gas_limit: 1_000_000,
-                ..Default::default()
-            },
+            BlockEnv { number: block_number, gas_limit: 1_000_000, ..Default::default() },
         )
     }
 
@@ -293,19 +330,73 @@ mod tests {
 
     #[test]
     fn empty_state_uses_chain_legacy_pq_precompiles() {
-        for chain_id in [XLAYER_DEVNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID] {
-            let evm = OpEvmFactory::<OpTx>::default()
-                .create_evm(InMemoryDB::default(), test_env_for_chain(chain_id));
+        for (chain_id, activation_block) in [
+            (XLAYER_DEVNET_CHAIN_ID, 0),
+            (XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK),
+        ] {
+            let evm = OpEvmFactory::<OpTx>::default().create_evm(
+                InMemoryDB::default(),
+                test_env_for_chain_at_block(chain_id, U256::from(activation_block)),
+            );
             let precompiles = &evm.inner.0.precompiles;
             assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_some());
             assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_some());
         }
 
-        let evm = OpEvmFactory::<OpTx>::default()
-            .create_evm(InMemoryDB::default(), test_env_for_chain(XLAYER_MAINNET_CHAIN_ID));
+        let evm = OpEvmFactory::<OpTx>::default().create_evm(
+            InMemoryDB::default(),
+            test_env_for_chain_at_block(
+                XLAYER_MAINNET_CHAIN_ID,
+                U256::from(XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK),
+            ),
+        );
         let precompiles = &evm.inner.0.precompiles;
         assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
         assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
+    }
+
+    #[test]
+    fn xlayer_precompile_activation_is_chain_and_block_scoped() {
+        assert!(xlayer_precompiles_active(XLAYER_DEVNET_CHAIN_ID, U256::ZERO));
+
+        for (chain_id, activation_block) in [
+            (XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK),
+            (XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK),
+        ] {
+            if activation_block > 0 {
+                assert!(!xlayer_precompiles_active(chain_id, U256::from(activation_block - 1)));
+            }
+            assert!(xlayer_precompiles_active(chain_id, U256::from(activation_block)));
+        }
+        assert!(!xlayer_precompiles_active(1, U256::MAX));
+
+        if XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK > 0 {
+            let before = XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK - 1;
+            let env = test_env_for_chain_at_block(XLAYER_TESTNET_CHAIN_ID, U256::from(before));
+            let evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env);
+            let precompiles = &evm.inner.0.precompiles;
+            assert!(precompiles.get(&XLAYER_CONFIG_ADDRESS).is_none());
+            assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
+            assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
+
+            let env = test_env_for_chain_at_block(XLAYER_TESTNET_CHAIN_ID, U256::from(before));
+            let evm = OpEvmFactory::<OpTx>::default().create_evm_with_inspector(
+                InMemoryDB::default(),
+                env,
+                revm::inspector::NoOpInspector {},
+            );
+            let precompiles = &evm.inner.0.precompiles;
+            assert!(precompiles.get(&XLAYER_CONFIG_ADDRESS).is_none());
+            assert!(precompiles.get(&ML_DSA_PRECOMPILE_ADDRESS).is_none());
+            assert!(precompiles.get(&SLH_DSA_PRECOMPILE_ADDRESS).is_none());
+        }
+
+        let env = test_env_for_chain_at_block(
+            XLAYER_TESTNET_CHAIN_ID,
+            U256::from(XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK),
+        );
+        let evm = OpEvmFactory::<OpTx>::default().create_evm(InMemoryDB::default(), env);
+        assert!(evm.inner.0.precompiles.get(&XLAYER_CONFIG_ADDRESS).is_some());
     }
 
     #[test]

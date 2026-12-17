@@ -65,7 +65,7 @@ impl From<alloy_evm::EvmInternalsError> for CallError {
 }
 
 /// Executes the stateful `XLayerConfig` precompile against the block's config snapshot.
-pub(crate) fn xlayer_config_precompile(
+pub fn xlayer_config_precompile(
     mut input: PrecompileInput<'_>,
     snapshot: &XLayerConfigSnapshot,
 ) -> PrecompileResult {
@@ -265,7 +265,12 @@ fn write_u256(input: &mut PrecompileInput<'_>, slot: U256, value: U256) -> Resul
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::OpTx;
+    use crate::{
+        OpTx,
+        xlayer_precompiles::{
+            XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK, XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK,
+        },
+    };
     use alloy_evm::{
         Evm, EvmEnv, EvmFactory,
         precompiles::{Precompile, PrecompilesMap},
@@ -298,13 +303,17 @@ mod tests {
     }
 
     fn config_evm_at(db: InMemoryDB, chain_id: u64, block: u64) -> TestEvm {
+        config_evm_at_block(db, chain_id, U256::from(block))
+    }
+
+    fn config_evm_at_block(db: InMemoryDB, chain_id: u64, block: U256) -> TestEvm {
         let mut cfg = CfgEnv::new_with_spec(OpSpecId::JOVIAN);
         cfg.chain_id = chain_id;
         crate::OpEvmFactory::<OpTx>::default().create_evm(
             db,
             EvmEnv::new(
                 cfg,
-                BlockEnv { number: U256::from(block), gas_limit: 5_000_000, ..Default::default() },
+                BlockEnv { number: block, gas_limit: 5_000_000, ..Default::default() },
             ),
         )
     }
@@ -351,10 +360,20 @@ mod tests {
         feature_configs: Vec<FeatureConfig>,
         l2_effective_block: u64,
     ) -> PrecompileOutput {
+        set_config_at(evm, caller, feature_flags, feature_configs, U256::from(l2_effective_block))
+    }
+
+    fn set_config_at(
+        evm: &mut TestEvm,
+        caller: Address,
+        feature_flags: U256,
+        feature_configs: Vec<FeatureConfig>,
+        l2_effective_block: U256,
+    ) -> PrecompileOutput {
         let data = IXLayerConfig::setConfigCall {
             featureFlags: feature_flags,
             featureConfigs: feature_configs,
-            l2EffectiveBlock: U256::from(l2_effective_block),
+            l2EffectiveBlock: l2_effective_block,
         }
         .abi_encode();
         call_config(evm, caller, &data, false)
@@ -460,29 +479,35 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_networks_reject_updates() {
+    fn unconfigured_networks_do_not_install_config_precompile() {
         for chain_id in [1, 10] {
-            let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
-            let output =
-                set_config(&mut evm, system_config_alias(), U256::from(1), Vec::new(), 110);
-            assert!(output.is_revert());
-            assert_eq!(output.bytes.as_ref(), b"system config not configured");
+            let evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
+            assert!(evm.inner.0.precompiles.get(&XLAYER_CONFIG_STATE).is_none());
         }
     }
 
     #[test]
     fn configured_testnet_and_mainnet_accept_their_l1_alias() {
-        for (chain_id, l1_system_config) in [
-            (XLAYER_TESTNET_CHAIN_ID, XLAYER_TESTNET_SYSTEM_CONFIG),
-            (XLAYER_MAINNET_CHAIN_ID, XLAYER_MAINNET_SYSTEM_CONFIG),
+        for (chain_id, l1_system_config, activation_block) in [
+            (
+                XLAYER_TESTNET_CHAIN_ID,
+                XLAYER_TESTNET_SYSTEM_CONFIG,
+                XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK,
+            ),
+            (
+                XLAYER_MAINNET_CHAIN_ID,
+                XLAYER_MAINNET_SYSTEM_CONFIG,
+                XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK,
+            ),
         ] {
-            let mut evm = config_evm_at(InMemoryDB::default(), chain_id, 100);
-            let output = set_config(
+            let block = U256::from(activation_block);
+            let mut evm = config_evm_at_block(InMemoryDB::default(), chain_id, block);
+            let output = set_config_at(
                 &mut evm,
                 config::apply_l1_to_l2_alias(l1_system_config),
                 U256::from(1),
                 Vec::new(),
-                110,
+                block + U256::from(1),
             );
             assert!(output.is_success(), "configured L1 alias must be accepted");
         }

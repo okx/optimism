@@ -52,11 +52,13 @@ pub const FEATURE_EOA_SIGN_POLICY: usize = 5;
 pub const FEATURE_EIP7702_AUTHORITY_GUARD: usize = 6;
 /// Feature bit for the ecrecover policy.
 pub const FEATURE_ECRECOVER_POLICY: usize = 7;
-/// Highest feature ID understood by the L2 execution code.
+/// Highest feature ID accepted by config validation.
 ///
-/// Feature IDs above this value are rejected by config validation. Raise this together
-/// with node support when adding a feature.
-pub const MAX_FEATURE_ID: usize = FEATURE_ECRECOVER_POLICY;
+/// Set well above the currently implemented features so a future feature can be configured
+/// before nodes are upgraded. The behavior change then activates at the configured
+/// `effectiveBlock`, rather than making the `setConfig` transaction itself a fork point.
+/// The current capacity of 254 feature IDs is sufficient; IDs above this value are reserved.
+pub const MAX_FEATURE_ID: usize = 254;
 
 /// Testnet baseline on the first update: Config Enabled, Gasless, Force Tx Blacklist, ML-DSA,
 /// and SLH-DSA.

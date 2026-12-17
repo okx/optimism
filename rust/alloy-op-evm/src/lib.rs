@@ -52,7 +52,7 @@ use revm::{
 pub mod tx;
 pub use tx::OpTx;
 
-mod xlayer_config_precompile;
+pub mod xlayer_config_precompile;
 
 pub mod block;
 pub use block::{
@@ -75,7 +75,12 @@ pub mod xlayer_slh_dsa;
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
-fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64, block: U256) -> L1BlockInfo {
+/// Loads the `XLayer` block-scoped configuration from the L2 config precompile storage.
+pub fn load_xlayer_evm_config<DB: Database>(
+    db: &mut DB,
+    chain_id: u64,
+    block: U256,
+) -> L1BlockInfo {
     let mut chain = L1BlockInfo::default();
     if !matches!(
         chain_id,
@@ -587,7 +592,11 @@ where
         let chain_id = input.cfg_env.chain_id;
         let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
+            if xlayer_precompiles::xlayer_precompiles_active(chain_id, input.block_env.number) {
+                XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner()
+            } else {
+                PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles())
+            };
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -611,7 +620,11 @@ where
         let chain_id = input.cfg_env.chain_id;
         let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
+            if xlayer_precompiles::xlayer_precompiles_active(chain_id, input.block_env.number) {
+                XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner()
+            } else {
+                PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles())
+            };
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
