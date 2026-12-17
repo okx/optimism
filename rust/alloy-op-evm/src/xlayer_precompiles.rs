@@ -46,13 +46,11 @@ pub const SLH_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000101");
 
 /// Activation block for the `XLayer` precompile hardfork on testnet.
-///
-/// TODO: replace the placeholder with the agreed rollout block before release.
-pub const XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = u64::MAX;
+/// Block 48,577,000 has timestamp 2026-12-12 08:37:17 HKT.
+pub const XLAYER_TESTNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = 48_577_000;
 /// Activation block for the `XLayer` precompile hardfork on mainnet.
-///
-/// TODO: replace the placeholder with the agreed rollout block before release.
-pub const XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = u64::MAX;
+/// Scheduled for 2026-12-23 11:20:41 HKT at the current 1-second block time.
+pub const XLAYER_MAINNET_PRECOMPILE_ACTIVATION_BLOCK: u64 = 79_227_000;
 
 /// Returns whether the `XLayer` precompile hardfork is active for `chain_id` at `block_number`.
 pub fn xlayer_precompiles_active(chain_id: u64, block_number: U256) -> bool {
