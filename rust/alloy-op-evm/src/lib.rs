@@ -52,7 +52,7 @@ use revm::{
 pub mod tx;
 pub use tx::OpTx;
 
-mod xlayer_config_precompile;
+pub mod xlayer_config_precompile;
 
 pub mod block;
 pub use block::{
@@ -75,7 +75,12 @@ pub mod xlayer_slh_dsa;
 /// The OP EVM context type.
 pub type OpEvmContext<DB> = Context<BlockEnv, OpTx, CfgEnv<OpSpecId>, DB, Journal<DB>, L1BlockInfo>;
 
-fn load_xlayer_evm_config<DB: Database>(db: &mut DB, chain_id: u64, block: U256) -> L1BlockInfo {
+/// Loads the `XLayer` block-scoped configuration from the L2 config precompile storage.
+pub fn load_xlayer_evm_config<DB: Database>(
+    db: &mut DB,
+    chain_id: u64,
+    block: U256,
+) -> L1BlockInfo {
     let mut chain = L1BlockInfo::default();
     if !matches!(
         chain_id,

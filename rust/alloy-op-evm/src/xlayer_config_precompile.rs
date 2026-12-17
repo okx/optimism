@@ -65,7 +65,7 @@ impl From<alloy_evm::EvmInternalsError> for CallError {
 }
 
 /// Executes the stateful `XLayerConfig` precompile against the block's config snapshot.
-pub(crate) fn xlayer_config_precompile(
+pub fn xlayer_config_precompile(
     mut input: PrecompileInput<'_>,
     snapshot: &XLayerConfigSnapshot,
 ) -> PrecompileResult {

@@ -5,7 +5,10 @@ use crate::{
     xlayer_slh_dsa::slh_dsa_precompile,
 };
 use alloc::string::ToString;
-use alloy_evm::precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap};
+use alloy_evm::{
+    EvmInternals,
+    precompiles::{DynPrecompile, PrecompileInput, PrecompilesMap},
+};
 use alloy_primitives::{Address, B256, Bytes, U256, address};
 use op_revm::{
     OpSpecId,
@@ -34,9 +37,11 @@ pub(crate) fn ecrecover_address() -> Address {
     *ECRECOVER.address()
 }
 /// Address of the `XLayer` ML-DSA-65 verification precompile (`"xlayer"` ASCII prefix + `0x0100`).
-pub(crate) const ML_DSA_PRECOMPILE_ADDRESS: Address =
+pub const ML_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000100");
-pub(crate) const SLH_DSA_PRECOMPILE_ADDRESS: Address =
+/// Address of the `XLayer` SLH-DSA-SHA2-128s verification precompile (`"xlayer"` ASCII prefix +
+/// `0x0101`).
+pub const SLH_DSA_PRECOMPILE_ADDRESS: Address =
     address!("0x786c617965720000000000000000000000000101");
 
 /// `XLayer` precompile set built on top of the OP precompile baseline.
@@ -132,23 +137,10 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
         return Ok(output);
     }
 
-    let enabled = input
-        .internals
-        .sload(policy, ENABLED_SLOT.into())
-        .map_err(|err| PrecompileError::Fatal(err.to_string()))?
-        .data;
-    if enabled == U256::ZERO {
-        return Ok(output);
-    }
-
     let recovered = Address::from_slice(&output.bytes[12..32]);
-    let disabled = input
-        .internals
-        .sload(policy, eoa_sign_disabled_key(recovered).into())
+    let caller = input.caller;
+    if policy_ecrecover_allows(input.internals_mut(), policy, caller, recovered)
         .map_err(|err| PrecompileError::Fatal(err.to_string()))?
-        .data;
-    if disabled == U256::ZERO ||
-        input.internals.tload(policy, ecrecover_tx_key(input.caller).into()) != U256::ZERO
     {
         return Ok(output);
     }
@@ -156,6 +148,26 @@ fn policy_ecrecover(mut input: PrecompileInput<'_>, policy: Address) -> Precompi
     output.status = PrecompileStatus::Revert;
     output.bytes = Bytes::new();
     Ok(output)
+}
+
+/// Checks whether an ecrecover result is allowed by the account's signing policy.
+///
+/// Returns `true` for a recovered account whose EOA signing is not disabled, or when the current
+/// transaction has enabled ecrecover for the caller.
+pub fn policy_ecrecover_allows(
+    internals: &mut EvmInternals<'_>,
+    policy: Address,
+    caller: Address,
+    recovered: Address,
+) -> Result<bool, alloy_evm::EvmInternalsError> {
+    let enabled = internals.sload(policy, ENABLED_SLOT.into())?.data;
+    if enabled == U256::ZERO {
+        return Ok(true);
+    }
+
+    let disabled = internals.sload(policy, eoa_sign_disabled_key(recovered).into())?.data;
+    Ok(disabled == U256::ZERO ||
+        internals.tload(policy, ecrecover_tx_key(caller).into()) != U256::ZERO)
 }
 
 fn first_value_address(values: &[B256]) -> Option<Address> {
