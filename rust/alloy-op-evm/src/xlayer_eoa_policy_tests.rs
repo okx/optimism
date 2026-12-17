@@ -11,6 +11,7 @@ use alloy_eips::eip7702::{Authorization, RecoveredAuthority, RecoveredAuthorizat
 use alloy_evm::{Evm, EvmEnv, EvmFactory};
 use alloy_primitives::{B256, TxKind, U256, address, hex};
 use op_revm::{
+    transaction::deposit::DepositTransactionParts,
     xlayer_config::{
         FEATURE_CONFIG_ENABLED, FEATURE_ECRECOVER_POLICY, FEATURE_EIP7702_AUTHORITY_GUARD,
         FEATURE_EOA_SIGN_POLICY, FeatureConfig, XLAYER_DEVNET_CHAIN_ID,
@@ -232,6 +233,24 @@ fn call_tx(caller: Address, nonce: u64, target: Address, data: Vec<u8>) -> OpTx 
         ..Default::default()
     })
 }
+fn deposit_tx(caller: Address) -> OpTx {
+    OpTx(OpTransaction {
+        base: TxEnv {
+            tx_type: op_revm::transaction::deposit::DEPOSIT_TRANSACTION_TYPE,
+            caller,
+            gas_limit: 1_000_000,
+            kind: TxKind::Call(Address::repeat_byte(0xee)),
+            ..Default::default()
+        },
+        enveloped_tx: None,
+        deposit: DepositTransactionParts {
+            source_hash: B256::repeat_byte(0x42),
+            mint: Some(0),
+            is_system_transaction: false,
+        },
+        ..Default::default()
+    })
+}
 
 fn auth(authority: Address, nonce: u64) -> RecoveredAuthorization {
     RecoveredAuthorization::new_unchecked(
@@ -418,6 +437,35 @@ fn disabled_sender_is_rejected_before_execution() {
     let mut results = run(policy_db(state), XLAYER_DEVNET_CHAIN_ID, vec![tx]);
     let err = results.remove(0).expect_err("disabled sender must be rejected");
     assert!(err.to_string().contains("eoa sign disabled"), "unexpected error: {err}");
+}
+
+#[test]
+fn disabled_sender_deposit_is_intercepted() {
+    let state = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let mut results = run(policy_db(state), XLAYER_DEVNET_CHAIN_ID, vec![deposit_tx(SENDER)]);
+    let outcome = results.remove(0).expect("deposit must be represented as a failed deposit");
+    assert!(
+        matches!(outcome.result, ExecutionResult::Halt { reason: OpHaltReason::FailedDeposit, .. }),
+        "unexpected execution result: {:?}",
+        outcome.result
+    );
+}
+
+#[test]
+fn deposit_sender_is_accepted_when_policy_disabled_or_feature_off() {
+    let disabled = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let policy_off = PolicyState { enabled: false, ..disabled };
+    let outcome = run(policy_db(policy_off), XLAYER_DEVNET_CHAIN_ID, vec![deposit_tx(SENDER)])
+        .remove(0)
+        .expect("policy-off deposit must execute");
+    assert!(matches!(outcome.result, ExecutionResult::Success { .. }));
+
+    let mut feature_off = policy_db(disabled);
+    seed_xlayer_config(&mut feature_off, U256::ZERO);
+    let outcome = run(feature_off, XLAYER_DEVNET_CHAIN_ID, vec![deposit_tx(SENDER)])
+        .remove(0)
+        .expect("feature-off deposit must execute");
+    assert!(matches!(outcome.result, ExecutionResult::Success { .. }));
 }
 
 #[test]

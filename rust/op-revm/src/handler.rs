@@ -114,6 +114,29 @@ where
         let (block, tx, cfg, journal, chain, _) = evm.ctx().all_mut();
         let spec = cfg.spec();
 
+        let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
+            Some(config) => {
+                let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+                if enabled {
+                    let policy = values
+                        .first()
+                        .map(|value| Address::from_word(*value))
+                        .filter(|address| !address.is_zero());
+                    if let Some(policy) = policy {
+                        eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if eoa_sign_disabled {
+            return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
+        }
+
         if tx.tx_type() == DEPOSIT_TRANSACTION_TYPE {
             let basefee = block.basefee() as u128;
             let blob_price = block.blob_gasprice().unwrap_or_default();
@@ -145,25 +168,6 @@ where
             }
 
             return Ok(());
-        }
-
-        let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
-            Some(config) => {
-                let (_, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
-                let policy = values
-                    .first()
-                    .map(|value| Address::from_word(*value))
-                    .filter(|address| !address.is_zero());
-                if let Some(policy) = policy {
-                    eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
-                } else {
-                    false
-                }
-            }
-            None => false,
-        };
-        if eoa_sign_disabled {
-            return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
         }
 
         let is_gasless = tx.is_gasless();
