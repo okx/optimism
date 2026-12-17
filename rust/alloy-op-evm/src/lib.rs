@@ -592,7 +592,11 @@ where
         let chain_id = input.cfg_env.chain_id;
         let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
+            if xlayer_precompiles::xlayer_precompiles_active(chain_id, input.block_env.number) {
+                XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner()
+            } else {
+                PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles())
+            };
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
@@ -616,7 +620,11 @@ where
         let chain_id = input.cfg_env.chain_id;
         let chain = load_xlayer_evm_config(&mut db, chain_id, input.block_env.number);
         let precompiles =
-            XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner();
+            if xlayer_precompiles::xlayer_precompiles_active(chain_id, input.block_env.number) {
+                XLayerPrecompiles::new(spec_id, chain.xlayer_config.as_ref()).into_inner()
+            } else {
+                PrecompilesMap::from_static(OpPrecompiles::new_with_spec(spec_id).precompiles())
+            };
         let inner = Context::mainnet()
             .with_tx(OpTx(OpTransaction::builder().build_fill()))
             .with_cfg(CfgEnv::new_with_spec(OpSpecId::BEDROCK))
