@@ -59,9 +59,7 @@ func DefaultXLayerRuntimePorts() XLayerRuntimePorts {
 	}
 }
 
-// OpRethWithXLayerRuntimePorts maps the sequencer and validator ELs to their
-// stable local RPC, Engine API, and P2P ports. The sequencer also publishes
-// flashblocks on the configured port.
+// XLayerSequencerName returns the stable component name for a 1-based sequencer index.
 func XLayerSequencerName(index int) string {
 	if index == 1 {
 		return XLayerSequencerNodeName

@@ -38,7 +38,9 @@ type OpRethConfig struct {
 	FlashblocksPort int
 }
 
-// OpRethWithDataDir assigns a stable datadir per target beneath root.
+// OpRethWithDataDir assigns a stable datadir per target beneath root. root must
+// be <runtime>/data/l2; the immutable persisted genesis is read from
+// <runtime>/config/l2-genesis.json.
 func OpRethWithDataDir(root string) OpRethOption {
 	return OpRethOptionFn(func(_ devtest.T, target ComponentTarget, cfg *OpRethConfig) {
 		cfg.DataDir = filepath.Join(root, target.Name)

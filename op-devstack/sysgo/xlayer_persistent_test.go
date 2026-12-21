@@ -51,3 +51,36 @@ func TestXLayerRCSFilterBindingBySequencer(t *testing.T) {
 		t.Fatalf("RPC node unexpectedly received RCS args: %#v", rpc.ExtraArgs)
 	}
 }
+
+func TestXLayerFlashblocksProducerPort(t *testing.T) {
+	chainID := eth.ChainIDFromUInt64(XLayerDefaultL2ChainID)
+	target := NewComponentTarget(XLayerSequencerName(1), chainID)
+
+	dynamic := DefaultOpRethConfig()
+	xlayerFlashblocksProducerOption().Apply(nil, target, dynamic)
+	if !containsArgPair(dynamic.ExtraArgs, "--flashblocks.port", "0") {
+		t.Fatalf("unpinned producer must use a dynamic port, got %#v", dynamic.ExtraArgs)
+	}
+
+	pinned := DefaultOpRethConfig()
+	ports := DefaultXLayerRuntimePorts()
+	OpRethWithXLayerRuntimePorts(ports).Apply(nil, target, pinned)
+	xlayerFlashblocksProducerOption().Apply(nil, target, pinned)
+	for _, arg := range pinned.ExtraArgs {
+		if arg == "--flashblocks.port" {
+			t.Fatalf("pinned producer must not also request a dynamic port, got %#v", pinned.ExtraArgs)
+		}
+	}
+	if pinned.FlashblocksPort != ports.Sequencers[0].Flashblocks {
+		t.Fatalf("flashblocks port = %d, want %d", pinned.FlashblocksPort, ports.Sequencers[0].Flashblocks)
+	}
+}
+
+func containsArgPair(args []string, flag, value string) bool {
+	for i := 0; i+1 < len(args); i++ {
+		if args[i] == flag && args[i+1] == value {
+			return true
+		}
+	}
+	return false
+}

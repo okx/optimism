@@ -18,14 +18,22 @@ const (
 
 // xlayerFlashblocksProducerOption enables the sequencer's built-in flashblocks
 // producer on an OS-assigned local endpoint.
+//
+// The port is dynamic (0) unless a pinned port was configured through
+// OpRethWithXLayerRuntimePorts, which adds its own --flashblocks.port.
 func xlayerFlashblocksProducerOption() OpRethOption {
-	return OpRethWithExtraArgs(
-		"--xlayer.sequencer-mode",
-		"--flashblocks.enabled",
-		"--flashblocks.addr", xlayerFlashblocksListenAddr,
-		"--flashblocks.block-time", strconv.FormatUint(XLayerFlashblockTimeMS, 10),
-		"--rollup.chain-block-time", strconv.FormatUint(XLayerDefaultL2BlockTime*1_000, 10),
-	)
+	return OpRethOptionFn(func(_ devtest.T, _ ComponentTarget, cfg *OpRethConfig) {
+		cfg.ExtraArgs = append(cfg.ExtraArgs,
+			"--xlayer.sequencer-mode",
+			"--flashblocks.enabled",
+			"--flashblocks.addr", xlayerFlashblocksListenAddr,
+			"--flashblocks.block-time", strconv.FormatUint(XLayerFlashblockTimeMS, 10),
+			"--rollup.chain-block-time", strconv.FormatUint(XLayerDefaultL2BlockTime*1_000, 10),
+		)
+		if cfg.FlashblocksPort == 0 {
+			cfg.ExtraArgs = append(cfg.ExtraArgs, "--flashblocks.port", "0")
+		}
+	})
 }
 
 // NewXLayerFlashblocksRuntime builds the default XLayer flashblocks devnet

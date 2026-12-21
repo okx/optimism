@@ -117,9 +117,9 @@ func NewMinimalWithConductorsRuntimeWithConfig(t devtest.T, cfg PresetConfig) *S
 	nodeB := addSingleChainOpNode(t, runtime, "b", true, "", cfg.GlobalL2CLOptions...)
 	nodeC := addSingleChainOpNode(t, runtime, "c", true, "", cfg.GlobalL2CLOptions...)
 
-	conductorA := startConductorNode(t, "sequencer", runtime.L2Network, runtime.L2CL.(*OpNode), runtime.L2EL, true, false)
-	conductorB := startConductorNode(t, "b", runtime.L2Network, nodeB.CL.(*OpNode), nodeB.EL, false, true)
-	conductorC := startConductorNode(t, "c", runtime.L2Network, nodeC.CL.(*OpNode), nodeC.EL, false, true)
+	conductorA := startConductorNode(t, "sequencer", runtime.L2Network, runtime.L2CL.(*OpNode), runtime.L2EL, true, false, false)
+	conductorB := startConductorNode(t, "b", runtime.L2Network, nodeB.CL.(*OpNode), nodeB.EL, false, true, false)
+	conductorC := startConductorNode(t, "c", runtime.L2Network, nodeC.CL.(*OpNode), nodeC.EL, false, true, false)
 	startConductorCluster(t, conductorA, []*Conductor{conductorB, conductorC})
 
 	runtime.Conductors = map[string]*Conductor{
@@ -235,6 +235,7 @@ func startConductorNode(
 	l2EL L2ELNode,
 	bootstrap bool,
 	paused bool,
+	keepBootstrapSequencerActive bool,
 ) *Conductor {
 	require := t.Require()
 	serverID := conductorName
@@ -256,10 +257,10 @@ func startConductorNode(
 			}
 		}
 	}
-	// Keep the bootstrap sequencer active so the conductor has an unsafe head
-	// to compare during cluster formation. Standby candidates start stopped and
-	// are activated only after they join the conductor cluster.
-	if !bootstrap || paused {
+	// Standby candidates always start stopped. The bootstrap sequencer is also
+	// stopped unless the caller needs it to keep producing an unsafe head for the
+	// conductor to compare during cluster formation (the XLayer topology).
+	if !keepBootstrapSequencerActive || !bootstrap || paused {
 		opNode.cfg.Driver.SequencerStopped = true
 	}
 	opNode.Stop()

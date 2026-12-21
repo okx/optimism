@@ -376,7 +376,7 @@ func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRunti
 		for index, node := range sequencers {
 			opNode, ok := node.CL.(*OpNode)
 			t.Require().True(ok, "XLayer sequencer %s does not use op-node", node.Name)
-			conductor := startConductorNode(t, node.Name, runtime.L2Network, opNode, node.EL, index == 0, index != 0)
+			conductor := startConductorNode(t, node.Name, runtime.L2Network, opNode, node.EL, index == 0, index != 0, true)
 			conductors = append(conductors, conductor)
 		}
 		startConductorCluster(t, conductors[0], conductors[1:])
