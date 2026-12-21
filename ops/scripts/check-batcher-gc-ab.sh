@@ -70,14 +70,18 @@ for name in ('baseline', 'fixed', 'behavior'):
             pass
     code = int((out / (name + '.exit')).read_text())
     gc_failed = any(r.get('Test') == 'TestChannelManagerGC' and r.get('Action') == 'fail' for r in rows)
-    gc_passed = any(r.get('Test') == 'TestChannelManagerGC' and r.get('Action') == 'pass' for r in rows)
+    gc_passes = sum(r.get('Test') == 'TestChannelManagerGC' and r.get('Action') == 'pass' for r in rows)
+    retention_failed = any('removed payloads remain reachable' in r.get('Output', '') for r in rows)
+    panicked = any('panic:' in r.get('Output', '') for r in rows)
     tests_ran = any(r.get('Action') == 'run' and r.get('Test') for r in rows)
     if name == 'baseline':
-        ok = code != 0 and gc_failed
+        ok = code != 0 and gc_failed and retention_failed and not panicked
     elif name == 'fixed':
-        ok = code == 0 and gc_passed
+        ok = code == 0 and gc_passes == 3
     else:
-        ok = code == 0 and tests_ran
+        expected = {'TestChannelManagerBatchType', 'TestChannelManager_PruneBlocks', 'TestChannelManager_PruneChannels', 'TestChannelManager_handleChannelInvalidated'}
+        completed = {r.get('Test') for r in rows if r.get('Action') == 'pass'}
+        ok = code == 0 and tests_ran and expected <= completed
     passed = passed and ok
     print('{}: {} (exit={})'.format(name, 'expected result observed' if ok else 'NOT VERIFIED', code))
     for r in rows:
