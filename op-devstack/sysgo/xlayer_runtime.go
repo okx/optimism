@@ -1,7 +1,10 @@
 package sysgo
 
 import (
+	"fmt"
 	"math/big"
+	"os"
+	"path/filepath"
 
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common/hexutil"
@@ -102,7 +105,10 @@ func WithXLayerFeeMarketConfig() DeployerOption {
 // scalar are not part of the typed OPCM deployment input, despite being present
 // in ChainIntent. Until that initialization path is extended, configure these
 // values as owner transactions after L1 starts and before any L2 component does.
-func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth) {
+func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleChainRuntimeWorld, l1EL *L1Geth, cfg PresetConfig) {
+	if cfg.PersistentStateLoaded {
+		return
+	}
 	require := t.Require()
 	client, err := ethclient.DialContext(t.Ctx(), l1EL.UserRPC())
 	require.NoError(err, "dial L1 for XLayer SystemConfig initialization")
@@ -156,6 +162,7 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 		_, err := wait.ForReceiptOK(t.Ctx(), client, tx.Hash())
 		require.NoError(err, "SystemConfig.%s failed", calls[i].name)
 	}
+	markXLayerSystemConfigReady(t, cfg.PersistentDir)
 }
 
 // buildXLayerWorld builds the XLayer single-chain world from the local
@@ -166,6 +173,9 @@ func configureXLayerSystemConfig(t devtest.T, keys devkeys.Keys, world singleCha
 // which the op-deployer Go script host now implements (see cheatcodes host), so
 // genesis runs against the in-repo contracts rather than a downloaded bundle.
 func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleChainRuntimeWorld {
+	if world, loaded := loadXLayerPersistentWorld(t, cfg, keys); loaded {
+		return world
+	}
 	wb := &worldBuilder{
 		p:       t,
 		logger:  t.Logger(),
@@ -202,6 +212,7 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 		keys:       keys,
 	}
 
+	injectXLayerAdditionalGenesisAlloc(t, l2Net, cfg.L2AdditionalGenesisAlloc)
 	// Install the XLayer system predeploys, then finalize the genesis hash exactly
 	// once. Order matters: both predeploys must be present before the single re-pin.
 	// Neither injector re-pins.
@@ -209,7 +220,27 @@ func buildXLayerWorld(t devtest.T, keys devkeys.Keys, cfg PresetConfig) singleCh
 	injectXLayerTxBlacklist(t, l2Net, cfg.LocalContractArtifactsPath)       // blacklist only, no re-pin
 	repinXLayerGenesisL2Hash(l2Net)                                         // exactly once, after both
 
-	return singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
+	world := singleChainRuntimeWorld{L1Network: l1Net, L2Network: l2Net}
+	persistXLayerWorld(t, cfg.PersistentDir, world, cfg.XLayerPorts)
+	return world
+}
+
+// injectXLayerAdditionalGenesisAlloc overlays caller-provided contracts into
+// L2 genesis before the final genesis hash repin. Overlapping addresses are
+// rejected to avoid silently replacing predeploys or chain-specific state.
+func injectXLayerAdditionalGenesisAlloc(t devtest.T, l2 *L2Network, alloc types.GenesisAlloc) {
+	if len(alloc) == 0 || l2 == nil || l2.genesis == nil {
+		return
+	}
+	if l2.genesis.Alloc == nil {
+		l2.genesis.Alloc = make(types.GenesisAlloc, len(alloc))
+	}
+	for address, account := range alloc {
+		if _, exists := l2.genesis.Alloc[address]; exists {
+			t.Require().Failf("additional L2 genesis alloc overlaps an existing account", "address", address)
+		}
+		l2.genesis.Alloc[address] = account
+	}
 }
 
 // repinXLayerGenesisL2Hash finalizes the XLayer L2 genesis after all predeploys are written.
@@ -243,17 +274,17 @@ func xlayerSequencerPrimary(seqExtraOpts ...OpRethOption) func(devtest.T, devkey
 	}
 }
 
-// addXLayerFollowerNode starts an XLayer follower (RPC/validator or flashblocks
-// relay) node and registers it in the runtime. The follower is L1-derivation-only
+// addXLayerExecutionNode starts an XLayer execution node and registers it in the
+// runtime. Followers are L1-derivation-only
 // unless its caller explicitly connects it to another node after startup.
 // elOpts carries the execution binary and any per-node CLI arguments (e.g. the
 // flashblocks subscription URL for a relay).
-func addXLayerFollowerNode(t devtest.T, runtime *SingleChainRuntime, name string, elOpts []OpRethOption, clOpts []L2CLOption) *SingleChainNodeRuntime {
+func addXLayerExecutionNode(t devtest.T, runtime *SingleChainRuntime, name string, isSequencer bool, elOpts []OpRethOption, clOpts []L2CLOption) *SingleChainNodeRuntime {
 	jwtPath := runtime.L2EL.JWTPath()
 	jwtSecret := readJWTSecretFromPath(t, jwtPath)
 	l2EL := startL2ELForKey(t, runtime.L2Network, jwtPath, jwtSecret, name, NewELNodeIdentity(0), elOpts...)
-	l2CL := startL2CLForKey(t, runtime.Keys, runtime.L1Network, runtime.L2Network, runtime.L1EL, runtime.L1CL, l2EL, jwtSecret, name, name, false, "", clOpts)
-	node := newSingleChainNodeRuntime(name, false, l2EL, l2CL)
+	l2CL := startL2CLForKey(t, runtime.Keys, runtime.L1Network, runtime.L2Network, runtime.L1EL, runtime.L1CL, l2EL, jwtSecret, name, name, isSequencer, "", clOpts)
+	node := newSingleChainNodeRuntime(name, isSequencer, l2EL, l2CL)
 	runtime.Nodes[name] = node
 	return node
 }
@@ -264,16 +295,51 @@ func NewXLayerRuntime(t devtest.T) *SingleChainRuntime {
 }
 
 // NewXLayerRuntimeWithConfig assembles the XLayer single-chain topology: an L1
-// execution + beacon pair, an L2 sequencer, one L2 RPC/validator node (keyed
-// XLayerValidatorNodeName), a batcher and a proposer. It deliberately omits the
-// challenger, op-conductor and any fault-proof dependency.
+// execution + beacon pair, N L2 sequencers, M L2 RPC/validator nodes, a batcher
+// and a proposer. With more than one sequencer, an op-conductor cluster elects a
+// single active writer while all other sequencers remain standby.
 //
 // Every L2 execution node runs the XLayer reth binary supplied via
-// cfg.OpRethOptions. The validator node is started with discovery disabled and no
-// P2P link to the sequencer, so it can only advance its safe head through L1
-// derivation, matching the XLayer requirement that a validator follow the
-// sequencer purely from L1 even with EL/CL P2P turned off.
+// cfg.OpRethOptions. RPC nodes are started with discovery disabled and no P2P
+// link to the sequencers, so they advance through L1 derivation.
 func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRuntime {
+	if cfg.XLayerSequencerCount == 0 {
+		cfg.XLayerSequencerCount = 1
+	}
+	if cfg.XLayerRPCCount == 0 {
+		cfg.XLayerRPCCount = 1
+	}
+	t.Require().Positive(cfg.XLayerSequencerCount, "XLayer sequencer count must be positive")
+	t.Require().Positive(cfg.XLayerRPCCount, "XLayer RPC count must be positive")
+	if cfg.XLayerPorts != nil {
+		t.Require().Len(cfg.XLayerPorts.Sequencers, cfg.XLayerSequencerCount, "XLayer sequencer port count does not match topology")
+		t.Require().Len(cfg.XLayerPorts.RPCs, cfg.XLayerRPCCount, "XLayer RPC port count does not match topology")
+	}
+	if cfg.PersistentDir != "" {
+		_, stateErr := os.Stat(xlayerPersistentStatePath(cfg.PersistentDir))
+		if stateErr == nil {
+			cfg.PersistentStateLoaded = true
+		} else if !os.IsNotExist(stateErr) {
+			t.Require().NoError(stateErr, "inspect persistent XLayer deployment snapshot")
+		} else {
+			for _, partialPath := range []string{
+				filepath.Join(cfg.PersistentDir, "state"),
+				filepath.Join(cfg.PersistentDir, "config", "jwt.hex"),
+				filepath.Join(cfg.PersistentDir, "data", "l1", ".xlayer-l1-initialized"),
+			} {
+				if _, err := os.Stat(partialPath); err == nil {
+					panic(fmt.Errorf("persistent XLayer state is partial: %s exists but deployment snapshot is missing", partialPath))
+				}
+			}
+		}
+	}
+	if cfg.PersistentDir != "" {
+		cfg.OpRethOptions = append(cfg.OpRethOptions, OpRethWithDataDir(filepath.Join(cfg.PersistentDir, "data", "l2")))
+	}
+	if cfg.XLayerPorts != nil {
+		cfg.OpRethOptions = append(cfg.OpRethOptions, OpRethWithXLayerRuntimePorts(*cfg.XLayerPorts))
+		cfg.GlobalL2CLOptions = append(cfg.GlobalL2CLOptions, L2CLWithXLayerRuntimePorts(*cfg.XLayerPorts))
+	}
 	// Start the L2 genesis at the non-zero XLayer height with the production
 	// one-second block cadence. The proposer derives the same height from the
 	// resulting rollup config.
@@ -294,6 +360,30 @@ func NewXLayerRuntimeWithConfig(t devtest.T, cfg PresetConfig) *SingleChainRunti
 		StartChallenger: false,
 	})
 
-	addXLayerFollowerNode(t, runtime, XLayerValidatorNodeName, cfg.OpRethOptions, cfg.GlobalL2CLOptions)
+	sequencers := []*SingleChainNodeRuntime{runtime.Nodes[XLayerSequencerNodeName]}
+	for index := 2; index <= cfg.XLayerSequencerCount; index++ {
+		name := XLayerSequencerName(index)
+		node := addXLayerExecutionNode(t, runtime, name, true, cfg.OpRethOptions, cfg.GlobalL2CLOptions)
+		connectSingleChainNodes(t, runtime.L2EL, runtime.L2CL, node)
+		sequencers = append(sequencers, node)
+	}
+	for index := 1; index <= cfg.XLayerRPCCount; index++ {
+		addXLayerExecutionNode(t, runtime, XLayerRPCName(index), false, cfg.OpRethOptions, cfg.GlobalL2CLOptions)
+	}
+
+	if cfg.XLayerSequencerCount > 1 {
+		conductors := make([]*Conductor, 0, cfg.XLayerSequencerCount)
+		for index, node := range sequencers {
+			opNode, ok := node.CL.(*OpNode)
+			t.Require().True(ok, "XLayer sequencer %s does not use op-node", node.Name)
+			conductor := startConductorNode(t, node.Name, runtime.L2Network, opNode, node.EL, index == 0, index != 0)
+			conductors = append(conductors, conductor)
+		}
+		startConductorCluster(t, conductors[0], conductors[1:])
+		runtime.Conductors = make(map[string]*Conductor, len(conductors))
+		for index, conductor := range conductors {
+			runtime.Conductors[XLayerSequencerName(index+1)] = conductor
+		}
+	}
 	return runtime
 }

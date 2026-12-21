@@ -43,8 +43,28 @@ func (c *L2Network) RollupConfig() *rollup.Config {
 	return c.rollupCfg
 }
 
+// Genesis returns the chain genesis persisted and used by the runtime.
+func (c *L2Network) Genesis() *core.Genesis {
+	return c.genesis
+}
+
 func (c *L2Network) Deployment() stack.L2Deployment {
 	return c.deployment
+}
+
+// XLayerSystemContractAddresses returns the deployed system contract addresses
+// captured by the XLayer persistent runtime.
+func (c *L2Network) XLayerSystemContractAddresses() map[string]common.Address {
+	if c.deployment == nil {
+		return nil
+	}
+	return map[string]common.Address{
+		"system_config":               c.deployment.SystemConfigProxyAddr(),
+		"dispute_game_factory":        c.deployment.DisputeGameFactoryProxyAddr(),
+		"l1_standard_bridge":          c.deployment.L1StandardBridgeProxyAddr(),
+		"proxy_admin":                 c.deployment.ProxyAdminAddr(),
+		"permissionless_delayed_weth": c.deployment.PermissionlessDelayedWETHProxyAddr(),
+	}
 }
 
 func (c *L2Network) Keys() devkeys.Keys {

@@ -38,6 +38,8 @@ type L2CLConfig struct {
 	// SequencerMaxSafeLag caps the gap between unsafe and safe L2 heads;
 	// the sequencer stalls block production when the gap is exceeded. 0 disables.
 	SequencerMaxSafeLag uint64
+	RPCListenPort       int
+	P2PListenPort       int
 }
 
 func L2CLSequencer() L2CLOption {
@@ -57,6 +59,14 @@ func L2CLFollowSource(source string) L2CLOption {
 func L2CLSequencerMaxSafeLag(maxSafeLag uint64) L2CLOption {
 	return L2CLOptionFn(func(p devtest.T, _ ComponentTarget, cfg *L2CLConfig) {
 		cfg.SequencerMaxSafeLag = maxSafeLag
+	})
+}
+
+// L2CLWithListenPorts configures the op-node RPC and P2P TCP/UDP listen ports.
+func L2CLWithListenPorts(rpcPort, p2pPort int) L2CLOption {
+	return L2CLOptionFn(func(_ devtest.T, _ ComponentTarget, cfg *L2CLConfig) {
+		cfg.RPCListenPort = rpcPort
+		cfg.P2PListenPort = p2pPort
 	})
 }
 

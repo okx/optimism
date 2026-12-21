@@ -2,6 +2,7 @@ package sysgo
 
 import (
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -52,9 +53,30 @@ func startInProcessL1WithClockConfig(t devtest.T, l1Net *L1Network, jwtPath stri
 	t.Cleanup(func() {
 		_ = bcn.Close()
 	})
-	require.NoError(bcn.Start("127.0.0.1:0"))
-	beaconAddr := bcn.BeaconAddr()
+	beaconAddr := "127.0.0.1:0"
+	if cfg.XLayerPorts != nil && cfg.XLayerPorts.L1Beacon > 0 {
+		beaconAddr = fmt.Sprintf("127.0.0.1:%d", cfg.XLayerPorts.L1Beacon)
+	}
+	require.NoError(bcn.Start(beaconAddr))
+	beaconAddr = bcn.BeaconAddr()
 	require.NotEmpty(beaconAddr, "beacon API listener must be up")
+	gethOpts := []geth.GethOption{geth.WithAuth(jwtPath)}
+	if cfg.PersistentDir != "" {
+		l1DataDir := filepath.Join(cfg.PersistentDir, "data", "l1")
+		require.NoError(os.MkdirAll(l1DataDir, 0o755), "must create persistent L1 datadir")
+		marker := filepath.Join(l1DataDir, ".xlayer-l1-initialized")
+		markerData, markerErr := os.ReadFile(marker)
+		if cfg.PersistentStateLoaded {
+			require.NoError(markerErr, "persistent L1 database is partial: initialization marker is missing")
+			require.Equal("xlayer-persistent-v1\n", string(markerData), "persistent L1 database marker is incompatible")
+		} else {
+			require.True(os.IsNotExist(markerErr), "persistent L1 database exists without its deployment snapshot")
+		}
+		gethOpts = append(gethOpts, geth.WithDataDir(l1DataDir))
+	}
+	if cfg.XLayerPorts != nil {
+		gethOpts = append(gethOpts, geth.WithRPCPorts(cfg.XLayerPorts.L1RPC, cfg.XLayerPorts.L1AuthRPC))
+	}
 
 	l1Geth, fp, err := geth.InitL1(
 		l1Net.blockTime,
@@ -63,10 +85,14 @@ func startInProcessL1WithClockConfig(t devtest.T, l1Net *L1Network, jwtPath stri
 		l1Clock,
 		filepath.Join(blobPath, "l1_el"),
 		bcn,
-		geth.WithAuth(jwtPath),
+		gethOpts...,
 	)
 	require.NoError(err)
 	require.NoError(l1Geth.Node.Start())
+	if cfg.PersistentDir != "" && !cfg.PersistentStateLoaded {
+		marker := filepath.Join(cfg.PersistentDir, "data", "l1", ".xlayer-l1-initialized")
+		require.NoError(writeAtomic(marker, []byte("xlayer-persistent-v1\n"), 0o600), "mark persistent L1 database initialized")
+	}
 	t.Cleanup(func() {
 		t.Logger().Info("Closing L1 geth")
 		_ = l1Geth.Close()

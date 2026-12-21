@@ -87,6 +87,16 @@ func (sp *SubProcess) Exited() <-chan struct{} {
 	return sp.exited
 }
 
+// PID returns the current child PID, or zero when the subprocess is stopped.
+func (sp *SubProcess) PID() int {
+	sp.mu.Lock()
+	defer sp.mu.Unlock()
+	if sp.cmd == nil || sp.cmd.Process == nil {
+		return 0
+	}
+	return sp.cmd.Process.Pid
+}
+
 // Stop waits for the process to stop, interrupting the process if it has not completed and
 // interrupt is true.
 func (sp *SubProcess) Stop(interrupt bool) error {

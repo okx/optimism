@@ -23,7 +23,6 @@ func xlayerFlashblocksProducerOption() OpRethOption {
 		"--xlayer.sequencer-mode",
 		"--flashblocks.enabled",
 		"--flashblocks.addr", xlayerFlashblocksListenAddr,
-		"--flashblocks.port", "0",
 		"--flashblocks.block-time", strconv.FormatUint(XLayerFlashblockTimeMS, 10),
 		"--rollup.chain-block-time", strconv.FormatUint(XLayerDefaultL2BlockTime*1_000, 10),
 	)
@@ -85,9 +84,9 @@ func NewXLayerFlashblocksRuntimeWithConfig(t devtest.T, cfg PresetConfig) *Singl
 	// the next flashblock sequence. Connect both CL and EL peers: op-node's follow
 	// source reports head references but does not transfer the payload bodies that
 	// a fresh op-reth database needs to advance from genesis.
-	relay1 := addXLayerFollowerNode(t, runtime, XLayerFlashblocksRelay1NodeName, relayOpts(), cfg.GlobalL2CLOptions)
+	relay1 := addXLayerExecutionNode(t, runtime, XLayerFlashblocksRelay1NodeName, false, relayOpts(), cfg.GlobalL2CLOptions)
 	connectSingleChainNodes(t, runtime.L2EL, runtime.L2CL, relay1)
-	relay2 := addXLayerFollowerNode(t, runtime, XLayerFlashblocksRelay2NodeName, relayOpts(), cfg.GlobalL2CLOptions)
+	relay2 := addXLayerExecutionNode(t, runtime, XLayerFlashblocksRelay2NodeName, false, relayOpts(), cfg.GlobalL2CLOptions)
 	connectSingleChainNodes(t, runtime.L2EL, runtime.L2CL, relay2)
 	runtime.P2PEnabled = true
 	return runtime

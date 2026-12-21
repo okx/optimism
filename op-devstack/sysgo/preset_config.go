@@ -6,6 +6,7 @@ import (
 	gameTypes "github.com/ethereum-optimism/optimism/op-challenger/game/types"
 	nodeSync "github.com/ethereum-optimism/optimism/op-node/rollup/sync"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
+	"github.com/ethereum/go-ethereum/core/types"
 )
 
 type PreGenesisSuperGameConfig struct {
@@ -15,6 +16,25 @@ type PreGenesisSuperGameConfig struct {
 // PresetConfig captures preset constructor mutations.
 // It is independent from orchestrator lifecycle hooks.
 type PresetConfig struct {
+	L2AdditionalGenesisAlloc types.GenesisAlloc
+
+	// PersistentDir enables the standalone XLayer runtime state store. The first
+	// start writes deployment outputs there; later starts reload them verbatim.
+	PersistentDir string
+	// PersistentStateLoaded is set by the XLayer preset after validating its
+	// durable deployment snapshot. It prevents one-time L1 configuration txs from
+	// being submitted again on restart.
+	PersistentStateLoaded bool
+	// XLayerPorts optionally pins the public listeners used by the standalone
+	// launcher. Zero fields retain the test runtime's dynamic-port behavior.
+	XLayerPorts *XLayerRuntimePorts
+	// XLayerSequencerCount controls the number of conductor-managed sequencer
+	// candidates. Values below one default to one.
+	XLayerSequencerCount int
+	// XLayerRPCCount controls the number of L1-derivation-only RPC nodes.
+	// Values below one default to one.
+	XLayerRPCCount int
+
 	LocalContractArtifactsPath string
 	DeployerOptions            []DeployerOption
 	BatcherOptions             []BatcherOption

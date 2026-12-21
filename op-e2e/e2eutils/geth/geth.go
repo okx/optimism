@@ -84,6 +84,23 @@ func WithAuth(jwtPath string) GethOption {
 	}
 }
 
+// WithDataDir configures a durable node database directory.
+func WithDataDir(dataDir string) GethOption {
+	return func(_ *ethconfig.Config, nodeCfg *node.Config) error {
+		nodeCfg.DataDir = dataDir
+		return nil
+	}
+}
+
+// WithRPCPorts pins the local HTTP and authenticated Engine API ports.
+func WithRPCPorts(httpPort, authPort int) GethOption {
+	return func(_ *ethconfig.Config, nodeCfg *node.Config) error {
+		nodeCfg.HTTPPort = httpPort
+		nodeCfg.AuthPort = authPort
+		return nil
+	}
+}
+
 func WithSequencerHTTP(sequencerHTTP string) GethOption {
 	return func(ethCfg *ethconfig.Config, _ *node.Config) error {
 		ethCfg.RollupSequencerHTTP = sequencerHTTP

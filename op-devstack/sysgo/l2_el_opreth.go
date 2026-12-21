@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/url"
+	"path/filepath"
 	"strings"
 	"sync"
 
@@ -23,6 +24,26 @@ type OpRethConfig struct {
 	// (e.g. "op-reth-premium", which accepts every op-reth subcommand/flag plus the --subblocks.*
 	// namespace) may be selected via OpRethWithBinary.
 	Binary string
+	// BinaryPath selects an explicit executable path for managed runtimes.
+	BinaryPath string
+	// DataDir overrides the generated node datadir for persistent runtimes.
+	DataDir string
+	// GenesisPath points at the immutable persisted chain genesis for a managed runtime.
+	GenesisPath     string
+	PinnedPorts     bool
+	HTTPPort        int
+	WSPort          int
+	AuthPort        int
+	P2PPort         int
+	FlashblocksPort int
+}
+
+// OpRethWithDataDir assigns a stable datadir per target beneath root.
+func OpRethWithDataDir(root string) OpRethOption {
+	return OpRethOptionFn(func(_ devtest.T, target ComponentTarget, cfg *OpRethConfig) {
+		cfg.DataDir = filepath.Join(root, target.Name)
+		cfg.GenesisPath = filepath.Join(filepath.Dir(filepath.Dir(root)), "config", "l2-genesis.json")
+	})
 }
 
 // DefaultOpRethConfig returns a zero-valued OpRethConfig that callers can mutate via OpRethOptions.
@@ -72,6 +93,13 @@ func OpRethWithExtraArgs(args ...string) OpRethOption {
 func OpRethWithBinary(binary string) OpRethOption {
 	return OpRethOptionFn(func(p devtest.T, _ ComponentTarget, cfg *OpRethConfig) {
 		cfg.Binary = binary
+	})
+}
+
+// OpRethWithBinaryPath selects an explicit executable path for managed runtimes.
+func OpRethWithBinaryPath(path string) OpRethOption {
+	return OpRethOptionFn(func(_ devtest.T, _ ComponentTarget, cfg *OpRethConfig) {
+		cfg.BinaryPath = path
 	})
 }
 
@@ -258,4 +286,14 @@ func (n *OpReth) FlashblocksWS() string {
 
 func (n *OpReth) JWTPath() string {
 	return n.jwtPath
+}
+
+// PID reports the op-reth child process PID while running.
+func (n *OpReth) PID() int {
+	n.mu.Lock()
+	defer n.mu.Unlock()
+	if n.sub == nil {
+		return 0
+	}
+	return n.sub.PID()
 }

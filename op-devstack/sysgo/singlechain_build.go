@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"flag"
 	"fmt"
+	"strconv"
 	"time"
 
 	"github.com/urfave/cli/v2"
@@ -342,11 +343,12 @@ func startL2CLNode(
 		require.NoError(f.Apply(fs))
 	}
 	require.NoError(fs.Set(opNodeFlags.AdvertiseIPName, "127.0.0.1"))
-	require.NoError(fs.Set(opNodeFlags.AdvertiseTCPPortName, "0"))
-	require.NoError(fs.Set(opNodeFlags.AdvertiseUDPPortName, "0"))
+	p2pPort := strconv.Itoa(cfg.P2PListenPort)
+	require.NoError(fs.Set(opNodeFlags.AdvertiseTCPPortName, p2pPort))
+	require.NoError(fs.Set(opNodeFlags.AdvertiseUDPPortName, p2pPort))
 	require.NoError(fs.Set(opNodeFlags.ListenIPName, "127.0.0.1"))
-	require.NoError(fs.Set(opNodeFlags.ListenTCPPortName, "0"))
-	require.NoError(fs.Set(opNodeFlags.ListenUDPPortName, "0"))
+	require.NoError(fs.Set(opNodeFlags.ListenTCPPortName, p2pPort))
+	require.NoError(fs.Set(opNodeFlags.ListenUDPPortName, p2pPort))
 	require.NoError(fs.Set(opNodeFlags.DiscoveryPathName, "memory"))
 	require.NoError(fs.Set(opNodeFlags.PeerstorePathName, "memory"))
 	require.NoError(fs.Set(opNodeFlags.BootnodesName, ""))
@@ -411,7 +413,7 @@ func startL2CLNode(
 		P2PSigner:     p2pSignerSetup,
 		RPC: oprpc.CLIConfig{
 			ListenAddr:  "127.0.0.1",
-			ListenPort:  0,
+			ListenPort:  cfg.RPCListenPort,
 			EnableAdmin: true,
 		},
 		P2P:                         p2pConfig,

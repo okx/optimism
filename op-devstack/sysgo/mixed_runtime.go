@@ -1,15 +1,18 @@
 package sysgo
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/ethereum/go-ethereum/common/hexutil"
+	"github.com/ethereum/go-ethereum/core"
 	"github.com/ethereum/go-ethereum/crypto"
 	"github.com/ethereum/go-ethereum/ethclient"
 	"github.com/ethereum/go-ethereum/log"
@@ -342,13 +345,30 @@ func buildMixedOpRethNode(
 	opts ...OpRethOption,
 ) *OpReth {
 	tempDir := t.TempDirWithPrefix("l2-el-" + NewComponentTarget(key, l2Net.ChainID()).String())
+	// Apply options before resolving paths and binary selection.
+	opRethCfg := DefaultOpRethConfig()
+	OpRethOptionBundle(opts).Apply(t, NewComponentTarget(key, l2Net.ChainID()), opRethCfg)
 
 	data, err := json.Marshal(l2Net.genesis)
 	t.Require().NoError(err, "must json-encode genesis")
 	chainConfigPath := filepath.Join(tempDir, "genesis.json")
-	t.Require().NoError(os.WriteFile(chainConfigPath, data, 0o640), "must write genesis file")
+	if opRethCfg.GenesisPath != "" {
+		chainConfigPath = opRethCfg.GenesisPath
+		saved, readErr := os.ReadFile(chainConfigPath)
+		t.Require().NoError(readErr, "read immutable persistent L2 genesis")
+		var savedGenesis core.Genesis
+		t.Require().NoError(json.Unmarshal(saved, &savedGenesis), "decode persistent L2 genesis")
+		canonicalSaved, marshalErr := json.Marshal(savedGenesis)
+		t.Require().NoError(marshalErr, "canonicalize persistent L2 genesis")
+		t.Require().True(bytes.Equal(data, canonicalSaved), "persistent L2 genesis differs from deployment snapshot")
+	} else {
+		t.Require().NoError(os.WriteFile(chainConfigPath, data, 0o640), "must write genesis file")
+	}
 
 	dataDirPath := filepath.Join(tempDir, "data")
+	if opRethCfg.DataDir != "" {
+		dataDirPath = opRethCfg.DataDir
+	}
 	t.Require().NoError(os.MkdirAll(dataDirPath, 0o755), "must create datadir")
 
 	logDirPath := filepath.Join(tempDir, "logs")
@@ -356,28 +376,31 @@ func buildMixedOpRethNode(
 
 	tempP2PPath := filepath.Join(tempDir, "p2pkey.txt")
 
-	// Apply options before resolving the binary so OpRethWithBinary can select a CLI-compatible
-	// superset (e.g. op-reth-premium). cfg.ExtraArgs is appended to the CLI further below.
-	opRethCfg := DefaultOpRethConfig()
-	OpRethOptionBundle(opts).Apply(t, NewComponentTarget(key, l2Net.ChainID()), opRethCfg)
 	elBinary := opRethCfg.Binary
 	if elBinary == "" {
 		elBinary = "op-reth"
 	}
 
-	execPath, err := rustbin.Spec{
-		SrcDir:  "rust",
-		Package: elBinary,
-		Binary:  elBinary,
-	}.EnsureExists(t.Ctx(), t.Logger())
-	t.Require().NoError(err, "%s binary not available (build with 'just build-rust-release', set RUST_JIT_BUILD=1, or for op-reth-premium set RUST_BINARY_PATH_OP_RETH_PREMIUM)", elBinary)
+	execPath := opRethCfg.BinaryPath
+	if execPath != "" {
+		info, statErr := os.Stat(execPath)
+		t.Require().NoError(statErr, "configured op-reth binary path must exist")
+		t.Require().True(info.Mode().IsRegular() && info.Mode()&0o111 != 0, "configured op-reth binary must be executable")
+	} else {
+		execPath, err = rustbin.Spec{
+			SrcDir:  "rust",
+			Package: elBinary,
+			Binary:  elBinary,
+		}.EnsureExists(t.Ctx(), t.Logger())
+		t.Require().NoError(err, "%s binary not available (build with 'just build-rust-release', set RUST_JIT_BUILD=1, or for op-reth-premium set RUST_BINARY_PATH_OP_RETH_PREMIUM)", elBinary)
+	}
 
 	args := []string{
 		"node",
 		"--addr=127.0.0.1",
 		"--authrpc.addr=127.0.0.1",
 		"--authrpc.jwtsecret=" + jwtPath,
-		"--authrpc.port=0",
+		"--authrpc.port=" + strconv.Itoa(opRethCfg.AuthPort),
 		"--builder.deadline=2",
 		"--builder.interval=100ms",
 		"--chain=" + chainConfigPath,
@@ -387,25 +410,32 @@ func buildMixedOpRethNode(
 		"--http",
 		"--http.api=admin,debug,eth,net,trace,txpool,web3,rpc,reth,miner",
 		"--http.addr=127.0.0.1",
-		"--http.port=0",
+		"--http.port=" + strconv.Itoa(opRethCfg.HTTPPort),
 		"--ipcdisable",
 		"--log.file.directory=" + logDirPath,
 		"--log.stdout.format=json",
 		"--nat=none",
 		"--p2p-secret-key=" + tempP2PPath,
-		"--port=0",
+		"--port=" + strconv.Itoa(opRethCfg.P2PPort),
 		"--txpool.minimum-priority-fee=1",
 		"--txpool.nolocals",
-		"--with-unused-ports",
 		"--ws",
 		"--ws.api=admin,debug,eth,net,trace,txpool,web3,rpc,reth,miner",
 		"--ws.addr=127.0.0.1",
-		"--ws.port=0",
+		"--ws.port=" + strconv.Itoa(opRethCfg.WSPort),
 		"-vvvv",
+	}
+	if !opRethCfg.PinnedPorts {
+		args = append(args, "--with-unused-ports")
 	}
 
 	if areMetricsEnabled() {
 		args = append(args, "--metrics=127.0.0.1:0")
+	}
+	if opRethCfg.PinnedPorts {
+		if opRethCfg.FlashblocksPort > 0 {
+			args = append(args, "--flashblocks.port="+strconv.Itoa(opRethCfg.FlashblocksPort))
+		}
 	}
 
 	initArgs := []string{
@@ -413,10 +443,31 @@ func buildMixedOpRethNode(
 		"--datadir=" + dataDirPath,
 		"--chain=" + chainConfigPath,
 	}
-	err = exec.Command(execPath, initArgs...).Run()
-	t.Require().NoError(err, "must init op-reth node")
+	initMarker := filepath.Join(dataDirPath, ".xlayer-genesis-initialized")
+	markerData, initMarkerErr := os.ReadFile(initMarker)
+	initialized := initMarkerErr == nil
+	t.Require().True(initialized || os.IsNotExist(initMarkerErr), "cannot inspect persistent op-reth genesis marker")
+	if initialized {
+		t.Require().Equal("xlayer-persistent-v1\n", string(markerData), "persistent op-reth genesis marker is incompatible")
+	} else {
+		entries, readDirErr := os.ReadDir(dataDirPath)
+		t.Require().NoError(readDirErr, "inspect op-reth datadir before initialization")
+		t.Require().Empty(entries, "persistent op-reth datadir is partial without its genesis marker")
+	}
+	if !initialized {
+		err = exec.Command(execPath, initArgs...).Run()
+		t.Require().NoError(err, "must init op-reth node")
+	}
 
 	proofHistoryDir := filepath.Join(tempDir, "proof-history")
+	if opRethCfg.DataDir != "" {
+		proofHistoryDir = filepath.Join(opRethCfg.DataDir, "proof-history")
+	}
+	if initialized {
+		proofInfo, proofStatErr := os.Stat(proofHistoryDir)
+		t.Require().NoError(proofStatErr, "persistent op-reth proof-history state is missing")
+		t.Require().True(proofInfo.IsDir(), "persistent op-reth proof-history path is not a directory")
+	}
 
 	initProofsArgs := []string{
 		"proofs",
@@ -432,8 +483,11 @@ func buildMixedOpRethNode(
 	if storageVersion == "v1" {
 		initProofsArgs = append(initProofsArgs, "--proofs-history.skip-backfill")
 	}
-	initOut, initErr := exec.Command(execPath, initProofsArgs...).CombinedOutput()
-	t.Require().NoError(initErr, "must init op-reth proof history: %s", string(initOut))
+	if !initialized {
+		initOut, initErr := exec.Command(execPath, initProofsArgs...).CombinedOutput()
+		t.Require().NoError(initErr, "must init op-reth proof history: %s", string(initOut))
+		t.Require().NoError(os.WriteFile(initMarker, []byte("xlayer-persistent-v1\n"), 0o600), "mark op-reth genesis initialized")
+	}
 
 	args = append(
 		args,

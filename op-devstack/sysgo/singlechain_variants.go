@@ -256,7 +256,12 @@ func startConductorNode(
 			}
 		}
 	}
-	opNode.cfg.Driver.SequencerStopped = true
+	// Keep the bootstrap sequencer active so the conductor has an unsafe head
+	// to compare during cluster formation. Standby candidates start stopped and
+	// are activated only after they join the conductor cluster.
+	if !bootstrap || paused {
+		opNode.cfg.Driver.SequencerStopped = true
+	}
 	opNode.Stop()
 	opNode.Start()
 
@@ -281,8 +286,9 @@ func startConductorNode(
 			SafeInterval:   3600,
 			MinPeerCount:   1,
 		},
-		RollupCfg:      *l2Net.rollupCfg,
-		RPCEnableProxy: false,
+		RollupCfg:       *l2Net.rollupCfg,
+		RPCEnableProxy:  false,
+		HTTPBodyLimitMB: 5,
 		LogConfig: oplog.CLIConfig{
 			Level:  log.LevelInfo,
 			Format: oplog.FormatText,
