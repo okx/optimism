@@ -78,7 +78,8 @@ func (s *channelManager) SetChannelOutFactory(outFactory ChannelOutFactory) {
 // It is intended to be used before launching op-batcher and after an L2 reorg.
 func (s *channelManager) Clear(l1OriginLastSubmittedChannel eth.BlockID) {
 	s.log.Trace("clearing channel manager state")
-	s.blocks.Clear()
+	// Drop the backing array as well: a length-zero queue can retain old block pointers.
+	s.blocks = nil
 	s.blockCursor = 0
 	s.l1OriginLastSubmittedChannel = l1OriginLastSubmittedChannel
 	s.tip = common.Hash{}
@@ -190,6 +191,8 @@ func (s *channelManager) handleChannelInvalidated(c *channel) {
 			}
 		}
 	}
+	// A shortened slice still keeps its backing array alive. Release invalidated channels.
+	clear(s.channelQueue[invalidatedChannelIdx:])
 	s.channelQueue = s.channelQueue[:invalidatedChannelIdx]
 
 	s.metr.RecordChannelQueueLength(len(s.channelQueue))
@@ -550,6 +553,8 @@ func (s *channelManager) PruneSafeBlocks(num int) {
 		}
 		s.blockCursor = 0
 	}
+	// Metrics above still need the removed blocks. Only release their references afterwards.
+	clear(discardedBlocks)
 }
 
 // PruneChannels dequeues the provided number of channels from the internal channels queue
@@ -560,6 +565,8 @@ func (s *channelManager) PruneChannels(num int) {
 			clearCurrentChannel = true
 		}
 	}
+	// The retained suffix shares this array; clear the removed pointer slots before reslicing.
+	clear(s.channelQueue[:num])
 	s.channelQueue = s.channelQueue[num:]
 	s.metr.RecordChannelQueueLength(len(s.channelQueue))
 	if clearCurrentChannel {
