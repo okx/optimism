@@ -476,12 +476,6 @@ func TestLoadBlocksYieldsForSafePruning(t *testing.T) {
 	for _, block := range chain[1:] {
 		ep.ethClient.ExpectBlockByNumber(block.Number(), block, nil)
 	}
-	var fixtureBytes uint64
-	for _, block := range chain[1:1025] {
-		sized := SizedBlock{Block: block}
-		fixtureBytes += sized.RawSize()
-	}
-	require.Less(t, fixtureBytes, uint64(32<<20), "fixture must exercise block-count budget")
 	signals := make(chan pubInfo, 1)
 	unsafeBytes := make(chan int64, 1)
 	require.NoError(t, bs.loadBlocksIntoState(context.Background(), 1, 1056, signals, unsafeBytes))

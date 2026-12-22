@@ -286,7 +286,6 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	}
 
 	var latestBlock *types.Block
-	var rawBytes uint64
 	// Add all blocks to "state"
 	for i := start; i <= end; i++ {
 		block, err := l.loadBlockIntoState(ctx, i)
@@ -304,11 +303,8 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 			l.sendToThrottlingLoop(unsafeBytesUpdated)
 			l.tryPublishSignal(publishSignal, pubInfo{ignoreMaxChannelDuration: i < end})
 		}
-		sized := SizedBlock{Block: block}
-		rawBytes += sized.RawSize()
 		// Return to syncAndPrune regularly, even while catching up a large range.
-		// The byte budget is soft: a single block can exceed it.
-		if i-start+1 >= 1024 || rawBytes >= 32<<20 {
+		if i-start+1 >= 1024 {
 			break
 		}
 	}
