@@ -468,3 +468,30 @@ func TestBatchSubmitter_CriticalError(t *testing.T) {
 	}
 
 }
+
+// A catch-up batch must yield so safe data can be pruned before the range ends.
+func TestLoadBlocksYieldsForSafePruning(t *testing.T) {
+	bs, ep := setup(t, nil)
+	chain := newChain(65)
+	for _, block := range chain[1:] {
+		ep.ethClient.ExpectBlockByNumber(block.Number(), block, nil)
+	}
+	signals := make(chan pubInfo, 1)
+	unsafeBytes := make(chan int64, 1)
+	require.NoError(t, bs.loadBlocksIntoState(context.Background(), 1, 64, signals, unsafeBytes))
+	require.Equal(t, uint64(32), bs.channelMgr.LastStoredBlock().Number)
+
+	origin := eth.L1BlockRef{Hash: chain[1].Hash(), Number: 1}
+	remaining := bs.syncAndPrune(&eth.SyncStatus{
+		HeadL1: origin, CurrentL1: origin,
+		LocalSafeL2: eth.L2BlockRef{Hash: chain[16].Hash(), Number: 16},
+		UnsafeL2:    eth.L2BlockRef{Hash: chain[64].Hash(), Number: 64},
+	})
+	require.NotNil(t, remaining)
+	require.Equal(t, uint64(33), remaining.start)
+	require.Equal(t, uint64(64), remaining.end)
+	require.Equal(t, 16, bs.channelMgr.blocks.Len())
+	require.NoError(t, bs.loadBlocksIntoState(context.Background(), remaining.start, remaining.end, signals, unsafeBytes))
+	require.Equal(t, uint64(64), bs.channelMgr.LastStoredBlock().Number)
+	ep.ethClient.AssertExpectations(t)
+}
