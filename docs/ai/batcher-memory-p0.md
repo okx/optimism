@@ -4,9 +4,9 @@ These changes preserve Brotli-10 and the configured frame target. They need test
 
 ## Bounded loading
 
-`loadBlocksIntoState` now loads a prefix of the requested range. It returns after 32 blocks, 32 MiB of raw transaction data, or two seconds, whichever is observed first after a successful block load. One RPC or block may exceed the byte or time budget. The next poll recomputes safe pruning and the remaining range from the actual stored tip.
+`loadBlocksIntoState` now loads a prefix of the requested range. It returns after 1024 blocks or 32 MiB of raw transaction data, whichever is observed first after a successful block load. The byte budget is checked after each block, so a single block can exceed it. There is no per-chunk elapsed-time budget. The next poll recomputes safe pruning and the remaining range from the actual stored tip.
 
-Publishing continues between chunks. While the sampled range has more blocks, the publisher retains `ignoreMaxChannelDuration`, so yielding does not itself force a partial channel closed. Range errors and reorgs retain their existing handling. These budgets are internal constants, not CLI flags.
+Publishing continues between chunks. While the sampled range has more blocks, the publisher retains `ignoreMaxChannelDuration`, so yielding does not itself force a partial channel closed. Range errors and reorgs retain their existing handling. These budgets are internal constants, not CLI flags. RawSize counts an estimated 70-byte block overhead plus each non-deposit transaction’s encoded size and two bytes of RLP overhead. It is not a process heap or RSS limit. A 1 MiB/block workload will reach the byte budget after about 32 blocks, before the 1024-block limit.
 
 ## Release drained encoding state
 

@@ -286,7 +286,6 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	}
 
 	var latestBlock *types.Block
-	started := time.Now()
 	var rawBytes uint64
 	// Add all blocks to "state"
 	for i := start; i <= end; i++ {
@@ -300,11 +299,16 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 		}
 		latestBlock = block
 
+		// Large catch-up chunks can publish and update backpressure before yielding.
+		if (i-start+1)%100 == 0 {
+			l.sendToThrottlingLoop(unsafeBytesUpdated)
+			l.tryPublishSignal(publishSignal, pubInfo{ignoreMaxChannelDuration: i < end})
+		}
 		sized := SizedBlock{Block: block}
 		rawBytes += sized.RawSize()
 		// Return to syncAndPrune regularly, even while catching up a large range.
-		// These are soft budgets: a single RPC or block can exceed them.
-		if i-start+1 >= 32 || rawBytes >= 32<<20 || time.Since(started) >= 2*time.Second {
+		// The byte budget is soft: a single block can exceed it.
+		if i-start+1 >= 1024 || rawBytes >= 32<<20 {
 			break
 		}
 	}
