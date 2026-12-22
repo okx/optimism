@@ -272,7 +272,8 @@ func (l *BatchSubmitter) Flush(ctx context.Context) error {
 	return nil
 }
 
-// loadBlocksIntoState loads the blocks between start and end (inclusive).
+// loadBlocksIntoState loads a bounded prefix of start..end (inclusive).
+// The next sync iteration recomputes the remaining range after pruning safe data.
 // If there is a reorg, it will return an error.
 func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uint64, publishSignal chan pubInfo, unsafeBytesUpdated chan int64) error {
 	if end < start {
@@ -285,6 +286,8 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	}
 
 	var latestBlock *types.Block
+	started := time.Now()
+	var rawBytes uint64
 	// Add all blocks to "state"
 	for i := start; i <= end; i++ {
 		block, err := l.loadBlockIntoState(ctx, i)
@@ -297,14 +300,13 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 		}
 		latestBlock = block
 
-		if numBlocksLoaded := (i - start + 1); numBlocksLoaded%100 == 0 {
-			// Every 100 blocks, signal the publishing loop to publish.
-			// This allows the batcher to start publishing sooner in the
-			// case of a large backlog of blocks to load.
-			l.sendToThrottlingLoop(unsafeBytesUpdated)
-			l.tryPublishSignal(publishSignal, pubInfo{ignoreMaxChannelDuration: i < end})
+		sized := SizedBlock{Block: block}
+		rawBytes += sized.RawSize()
+		// Return to syncAndPrune regularly, even while catching up a large range.
+		// These are soft budgets: a single RPC or block can exceed them.
+		if i-start+1 >= 32 || rawBytes >= 32<<20 || time.Since(started) >= 2*time.Second {
+			break
 		}
-
 	}
 
 	l2ref, err := derive.L2BlockToBlockRef(l.RollupConfig, latestBlock)
@@ -558,6 +560,7 @@ func (l *BatchSubmitter) blockLoadingLoop(ctx context.Context, wg *sync.WaitGrou
 			}
 			blocksToLoad := l.syncAndPrune(syncStatus)
 
+			pi := pubInfo{}
 			if blocksToLoad != nil {
 				// Get fresh unsafe blocks
 				err := l.loadBlocksIntoState(ctx, blocksToLoad.start, blocksToLoad.end, publishSignal, unsafeBytesUpdated)
@@ -570,10 +573,13 @@ func (l *BatchSubmitter) blockLoadingLoop(ctx context.Context, wg *sync.WaitGrou
 					l.Log.Warn("error loading blocks, retrying on next tick", "err", err)
 					continue
 				default:
+					l.channelMgrMutex.Lock()
+					pi.ignoreMaxChannelDuration = l.channelMgr.LastStoredBlock().Number < blocksToLoad.end
+					l.channelMgrMutex.Unlock()
 					l.sendToThrottlingLoop(unsafeBytesUpdated) // we have increased the unsafe data. Signal the throttling loop to check if it should throttle.
 				}
 			}
-			l.tryPublishSignal(publishSignal, pubInfo{}) // always signal the publishing loop to ensure we periodically publish even if we aren't loading blocks
+			l.tryPublishSignal(publishSignal, pi) // always signal the publishing loop to ensure we periodically publish even if we aren't loading blocks
 		case <-ctx.Done():
 			l.Log.Info("blockLoadingLoop returning")
 			return
