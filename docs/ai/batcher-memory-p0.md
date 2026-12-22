@@ -28,4 +28,4 @@ Focused checks are `TestLoadBlocksYieldsForSafePruning`, `TestSpanChannelDiscard
 
 For the devnet comparison, keep transaction selection, offered rate, compression, DA limits and observation settings fixed. Record actual successful TPS, channel depth, prune intervals, post-GC heap, RSS and blobs per million successful transactions. Compare windows at similar retained queue depths as well as elapsed time. A reduced peak with increasing unsafe/safe distance is not sufficient to establish sustained capacity. Observe EL resources after load stops as well.
 
-Local compilation, unit tests and live pressure tests have not been run for this change.
+No local compilation or tests were run. The test machine passed both affected packages and built the earlier P0 revision b131d76aaf. That revision used 32 blocks / 32 MiB / two seconds. Its ERC20 run showed low post-GC heap and RSS while the safe gap still grew. The final 1024-block count-only configuration and this main-based branch have not yet been compiled, tested, or pressure-tested.

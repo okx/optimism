@@ -1,6 +1,6 @@
 # Validate batcher queue reference release
 
-This branch changes reference cleanup in the batcher channel manager. It does not change compression, channel timing, block loading, transaction formats, or consensus behavior. The baseline production source is `ebaff34266fd161d3ea0c546b60b626e8cd9edb4`. The batcher, op-node, op-service, go.mod, and go.sum paths have no diff from the reused `op-stack:26f6e1e08b` source revision.
+This document describes the queue-reference cleanup portion of the branch. The additional catch-up loading and encoding-state changes are documented in batcher-memory-p0.md. Compression settings and transaction formats are preserved. The baseline production source is `ebaff34266fd161d3ea0c546b60b626e8cd9edb4`. The batcher, op-node, op-service, go.mod, and go.sum paths have no diff from the reused `op-stack:26f6e1e08b` source revision.
 
 The observed heap profile attributed about 72.4% of the sampled increase to channel construction and encoding. The monitored channel queue peaked at 486 and later fell to four. This motivates the fix but does not establish that all four GiB of publishing allocations were retained by pruned channels. A/B results remain required.
 
@@ -79,4 +79,4 @@ Use the toolkit supervisor's `--heap-force-gc` option in both runs. It forces GC
 
 Compare post-GC heap profiles, in-use RLP/transaction allocations, heap trends, throughput, failures, and safe-head progress. Reduced post-GC heap with comparable work supports a contribution from obsolete references. Continued growth means further retention paths remain. Stable RSS is not required immediately after releasing references because Go may keep idle heap pages.
 
-No local tests or node builds were executed while preparing this change. The test-machine regression and devnet comparison are pending.
+No local tests or node builds were executed. The test machine reproduced all six baseline GC failures and passed the fixed GC checks across three repetitions and adjacent behavior checks. Final count-only loading changes still require test-machine validation.
