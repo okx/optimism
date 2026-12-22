@@ -3,7 +3,7 @@
 set -euo pipefail
 
 repo_root=$(git rev-parse --show-toplevel)
-baseline_commit=b683a15f0e8c094b6748c143a36b2f7eaefc1b1e
+baseline_commit=70e065e652dc908cc8a8cfa444694d9d11afd8d2
 output_dir="$repo_root/.batcher-gc-ab"
 baseline_dir="$output_dir/baseline"
 mkdir -p "$output_dir"

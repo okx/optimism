@@ -8,7 +8,7 @@ The observed heap profile attributed about 72.4% of the sampled increase to chan
 
 Use the same test file against both production implementations:
 
-- Baseline `b683a15f0e8c094b6748c143a36b2f7eaefc1b1e`: adds the GC test to otherwise unchanged production source.
+- Baseline `70e065e652dc908cc8a8cfa444694d9d11afd8d2`: adds the GC test to otherwise unchanged production source.
 - This branch: adds the reference cleanup.
 
 From this branch's worktree:
