@@ -4,7 +4,7 @@ These changes preserve Brotli-10 and the configured frame target. They need test
 
 ## Bounded loading
 
-`loadBlocksIntoState` loads at most 1024 blocks from the requested range per sync iteration. There is no byte or elapsed-time budget. The next poll recomputes safe pruning and the remaining range from the actual stored tip.
+`loadBlocksIntoState` loads at most 1024 blocks from the requested range per sync iteration. There is no byte or elapsed-time budget. When the sampled range still has unloaded blocks, the next iteration immediately refreshes sync status and safe pruning. Caught-up and error states wait for the normal polling ticker. Cancellation is checked before immediate iterations.
 
 Large chunks still notify publishing and backpressure every 100 blocks. While the sampled range has more blocks, the publisher retains `ignoreMaxChannelDuration`, so yielding does not itself force a partial channel closed. Range errors and reorgs retain their existing handling. The count is an internal constant, not a CLI flag.
 
@@ -28,4 +28,6 @@ Focused checks are `TestLoadBlocksYieldsForSafePruning`, `TestSpanChannelDiscard
 
 For the devnet comparison, keep transaction selection, offered rate, compression, DA limits and observation settings fixed. Record actual successful TPS, channel depth, prune intervals, post-GC heap, RSS and blobs per million successful transactions. Compare windows at similar retained queue depths as well as elapsed time. A reduced peak with increasing unsafe/safe distance is not sufficient to establish sustained capacity. Observe EL resources after load stops as well.
 
-No local compilation or tests were run. The test machine passed both affected packages and built the earlier P0 revision b131d76aaf. That revision used 32 blocks / 32 MiB / two seconds. Its ERC20 run showed low post-GC heap and RSS while the safe gap still grew. The final 1024-block count-only configuration and this main-based branch have not yet been compiled, tested, or pressure-tested.
+No local compilation or tests were run. The test machine passed both affected packages and built the earlier P0 revision b131d76aaf. That revision used 32 blocks / 32 MiB / two seconds. Its ERC20 run showed low post-GC heap and RSS while the safe gap still grew. The test machine subsequently passed both affected packages and built the main-based count-only revision dbfd38321a. At a 2000 TPS ceiling, sampled RSS and post-GC heap remained low and the safe gap was 63 in both ends of a one-minute observation. The immediate catch-up scheduling change has not yet been compiled or tested.
+
+The scheduling regression tests inject a ticker channel into the same loading loop used in production. A single tick must process both sides of a 1024-block boundary and prune the newly safe prefix. Separate checks ensure caught-up state and sync errors do not spin without ticks. These new tests have not been run locally.

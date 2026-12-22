@@ -23,6 +23,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-service/txmgr"
 	"github.com/ethereum/go-ethereum/log"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
 
@@ -493,5 +494,140 @@ func TestLoadBlocksYieldsForSafePruning(t *testing.T) {
 	require.Equal(t, 512, bs.channelMgr.blocks.Len())
 	require.NoError(t, bs.loadBlocksIntoState(context.Background(), remaining.start, remaining.end, signals, unsafeBytes))
 	require.Equal(t, uint64(1056), bs.channelMgr.LastStoredBlock().Number)
+	ep.ethClient.AssertExpectations(t)
+}
+
+// Only the initial tick is provided: remaining catch-up work must refresh safe state immediately.
+func TestBlockLoadingLoopContinuesKnownBacklog(t *testing.T) {
+	bs, ep := setup(t, nil)
+	bs.Config.NetworkTimeout = time.Minute
+	chain := newChain(1026)
+	origin := eth.L1BlockRef{Hash: chain[0].Hash(), Number: 1}
+	status := &eth.SyncStatus{
+		HeadL1: origin, CurrentL1: origin,
+		LocalSafeL2: eth.L2BlockRef{Hash: chain[0].Hash()},
+		UnsafeL2:    eth.L2BlockRef{Hash: chain[1025].Hash(), Number: 1025},
+	}
+	ep.rollupClient.ExpectSyncStatus(status, nil)
+	refreshed := *status
+	refreshed.LocalSafeL2 = eth.L2BlockRef{Hash: chain[512].Hash(), Number: 512}
+	ep.rollupClient.ExpectSyncStatus(&refreshed, nil)
+	for _, block := range chain[1:] {
+		ep.ethClient.ExpectBlockByNumber(block.Number(), block, nil)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	ticks := make(chan time.Time, 1)
+	signals := make(chan pubInfo, 32)
+	go bs.blockLoadingLoopWithTicks(ctx, &wg, make(chan int64, 1), signals, ticks)
+	defer func() { cancel(); wg.Wait() }()
+	ticks <- time.Now()
+	// The last publication signal has no catch-up flag, after the second chunk.
+	require.Eventually(t, func() bool {
+		select {
+		case pi := <-signals:
+			return !pi.ignoreMaxChannelDuration
+		default:
+			return false
+		}
+	}, 30*time.Second, time.Millisecond)
+	bs.channelMgrMutex.Lock()
+	tip := bs.channelMgr.LastStoredBlock()
+	oldest := bs.channelMgr.blocks[0].NumberU64()
+	bs.channelMgrMutex.Unlock()
+	require.Equal(t, uint64(1025), tip.Number)
+	require.Equal(t, uint64(513), oldest, "safe prefix must be pruned between chunks")
+	// Caught-up state must not issue another sync request without a tick.
+	select {
+	case <-signals:
+		t.Fatal("unexpected idle publication without a tick")
+	case <-time.After(50 * time.Millisecond):
+	}
+	cancel()
+	wg.Wait()
+	ep.rollupClient.AssertNumberOfCalls(t, "SyncStatus", 2)
+	ep.rollupClient.AssertExpectations(t)
+	ep.ethClient.AssertExpectations(t)
+}
+
+func TestBlockLoadingLoopSyncErrorWaitsForTick(t *testing.T) {
+	bs, ep := setup(t, nil)
+	bs.Config.NetworkTimeout = time.Minute
+	chain := newChain(1)
+	origin := eth.L1BlockRef{Hash: chain[0].Hash(), Number: 1}
+	status := &eth.SyncStatus{
+		HeadL1: origin, CurrentL1: origin,
+		LocalSafeL2: eth.L2BlockRef{Hash: chain[0].Hash()},
+		UnsafeL2:    eth.L2BlockRef{Hash: chain[0].Hash()},
+	}
+	failed := make(chan struct{})
+	ep.rollupClient.On("SyncStatus").Once().Return((*eth.SyncStatus)(nil), errors.New("RPC unavailable")).Run(func(mock.Arguments) { close(failed) })
+	ep.rollupClient.ExpectSyncStatus(status, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	var wg sync.WaitGroup
+	wg.Add(1)
+	ticks := make(chan time.Time, 1)
+	signals := make(chan pubInfo, 1)
+	go bs.blockLoadingLoopWithTicks(ctx, &wg, make(chan int64, 1), signals, ticks)
+	defer func() { cancel(); wg.Wait() }()
+	ticks <- time.Now()
+	select {
+	case <-failed:
+	case <-time.After(10 * time.Second):
+		t.Fatal("first poll was not executed")
+	}
+	select {
+	case <-signals:
+		t.Fatal("error retried without a tick")
+	case <-time.After(50 * time.Millisecond):
+	}
+	ticks <- time.Now()
+	select {
+	case <-signals:
+	case <-time.After(10 * time.Second):
+		t.Fatal("next tick did not retry sync")
+	}
+	cancel()
+	wg.Wait()
+	ep.rollupClient.AssertNumberOfCalls(t, "SyncStatus", 2)
+	ep.rollupClient.AssertExpectations(t)
+}
+
+func TestBlockLoadingLoopCancelBetweenChunks(t *testing.T) {
+	bs, ep := setup(t, nil)
+	bs.Config.NetworkTimeout = time.Minute
+	chain := newChain(1026)
+	origin := eth.L1BlockRef{Hash: chain[0].Hash(), Number: 1}
+	ep.rollupClient.ExpectSyncStatus(&eth.SyncStatus{
+		HeadL1: origin, CurrentL1: origin,
+		LocalSafeL2: eth.L2BlockRef{Hash: chain[0].Hash()},
+		UnsafeL2:    eth.L2BlockRef{Hash: chain[1025].Hash(), Number: 1025},
+	}, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	for _, block := range chain[1:1024] {
+		ep.ethClient.ExpectBlockByNumber(block.Number(), block, nil)
+	}
+	block := chain[1024]
+	ep.ethClient.On("BlockByNumber", block.Number()).Once().Return(block, nil).Run(func(mock.Arguments) { cancel() })
+	var wg sync.WaitGroup
+	wg.Add(1)
+	ticks := make(chan time.Time, 1)
+	done := make(chan struct{})
+	go func() {
+		bs.blockLoadingLoopWithTicks(ctx, &wg, make(chan int64, 1), make(chan pubInfo, 32), ticks)
+		close(done)
+	}()
+	ticks <- time.Now()
+	select {
+	case <-done:
+	case <-time.After(30 * time.Second):
+		cancel()
+		wg.Wait()
+		t.Fatal("catch-up did not stop after cancellation")
+	}
+	wg.Wait()
+	ep.rollupClient.AssertNumberOfCalls(t, "SyncStatus", 1)
 	ep.ethClient.AssertExpectations(t)
 }

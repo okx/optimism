@@ -528,62 +528,76 @@ func (l *BatchSubmitter) publishingLoop(ctx context.Context, wg *sync.WaitGroup,
 func (l *BatchSubmitter) blockLoadingLoop(ctx context.Context, wg *sync.WaitGroup, unsafeBytesUpdated chan int64, publishSignal chan pubInfo) {
 	ticker := time.NewTicker(l.Config.PollInterval)
 	defer ticker.Stop()
+	l.blockLoadingLoopWithTicks(ctx, wg, unsafeBytesUpdated, publishSignal, ticker.C)
+}
+
+// blockLoadingLoopWithTicks keeps polling for idle/error states, but continues known catch-up
+// work immediately. Each chunk still refreshes sync status and prunes safe data.
+func (l *BatchSubmitter) blockLoadingLoopWithTicks(ctx context.Context, wg *sync.WaitGroup, unsafeBytesUpdated chan int64, publishSignal chan pubInfo, ticks <-chan time.Time) {
 	defer close(unsafeBytesUpdated)
 	defer close(publishSignal)
 	defer wg.Done()
 	// X Layer: debug log about unsafe/safe block on op-batcher
 	var preL2unsafeBlock eth.L2BlockRef
 	var preL2SafeBlock eth.L2BlockRef
+	catchingUp := false
 	for {
-		select {
-		case <-ticker.C:
-			syncStatus, err := l.getSyncStatus(ctx)
-			if err != nil {
-				l.Log.Warn("could not get sync status, retrying on next tick", "err", err)
-				continue
+		if !catchingUp {
+			select {
+			case <-ticks:
+			case <-ctx.Done():
+				l.Log.Info("blockLoadingLoop returning")
+				return
 			}
-			curL2unsafeBlock, curL2SafeBlock := syncStatus.UnsafeL2, syncStatus.SafeL2
-			if curL2unsafeBlock != preL2unsafeBlock || curL2SafeBlock != preL2SafeBlock {
-				if curL2unsafeBlock.Number >= curL2SafeBlock.Number {
-					l.Log.Debug("L2 sync status updated",
-						"unsafe_l2", curL2unsafeBlock,
-						"safe_l2", curL2SafeBlock, "gap", curL2unsafeBlock.Number-curL2SafeBlock.Number,
-					)
-				} else {
-					l.Log.Warn("L2 sync status updated with unsafe < safe (possible reorg)",
-						"unsafe_l2", curL2unsafeBlock,
-						"safe_l2", curL2SafeBlock,
-					)
-				}
-				preL2unsafeBlock = curL2unsafeBlock
-				preL2SafeBlock = curL2SafeBlock
-			}
-			blocksToLoad := l.syncAndPrune(syncStatus)
-
-			pi := pubInfo{}
-			if blocksToLoad != nil {
-				// Get fresh unsafe blocks
-				err := l.loadBlocksIntoState(ctx, blocksToLoad.start, blocksToLoad.end, publishSignal, unsafeBytesUpdated)
-				switch {
-				case errors.Is(err, ErrReorg):
-					l.Log.Warn("error loading blocks, clearing state and waiting for node sync", "err", err)
-					l.waitNodeSyncAndClearState()
-					continue
-				case err != nil:
-					l.Log.Warn("error loading blocks, retrying on next tick", "err", err)
-					continue
-				default:
-					l.channelMgrMutex.Lock()
-					pi.ignoreMaxChannelDuration = l.channelMgr.LastStoredBlock().Number < blocksToLoad.end
-					l.channelMgrMutex.Unlock()
-					l.sendToThrottlingLoop(unsafeBytesUpdated) // we have increased the unsafe data. Signal the throttling loop to check if it should throttle.
-				}
-			}
-			l.tryPublishSignal(publishSignal, pi) // always signal the publishing loop to ensure we periodically publish even if we aren't loading blocks
-		case <-ctx.Done():
-			l.Log.Info("blockLoadingLoop returning")
+		}
+		catchingUp = false // Errors return to the normal polling cadence.
+		if ctx.Err() != nil {
 			return
 		}
+		syncStatus, err := l.getSyncStatus(ctx)
+		if err != nil {
+			l.Log.Warn("could not get sync status, retrying on next tick", "err", err)
+			continue
+		}
+		curL2unsafeBlock, curL2SafeBlock := syncStatus.UnsafeL2, syncStatus.SafeL2
+		if curL2unsafeBlock != preL2unsafeBlock || curL2SafeBlock != preL2SafeBlock {
+			if curL2unsafeBlock.Number >= curL2SafeBlock.Number {
+				l.Log.Debug("L2 sync status updated",
+					"unsafe_l2", curL2unsafeBlock,
+					"safe_l2", curL2SafeBlock, "gap", curL2unsafeBlock.Number-curL2SafeBlock.Number,
+				)
+			} else {
+				l.Log.Warn("L2 sync status updated with unsafe < safe (possible reorg)",
+					"unsafe_l2", curL2unsafeBlock,
+					"safe_l2", curL2SafeBlock,
+				)
+			}
+			preL2unsafeBlock = curL2unsafeBlock
+			preL2SafeBlock = curL2SafeBlock
+		}
+		blocksToLoad := l.syncAndPrune(syncStatus)
+
+		pi := pubInfo{}
+		if blocksToLoad != nil {
+			// Get fresh unsafe blocks
+			err := l.loadBlocksIntoState(ctx, blocksToLoad.start, blocksToLoad.end, publishSignal, unsafeBytesUpdated)
+			switch {
+			case errors.Is(err, ErrReorg):
+				l.Log.Warn("error loading blocks, clearing state and waiting for node sync", "err", err)
+				l.waitNodeSyncAndClearState()
+				continue
+			case err != nil:
+				l.Log.Warn("error loading blocks, retrying on next tick", "err", err)
+				continue
+			default:
+				l.channelMgrMutex.Lock()
+				pi.ignoreMaxChannelDuration = l.channelMgr.LastStoredBlock().Number < blocksToLoad.end
+				l.channelMgrMutex.Unlock()
+				l.sendToThrottlingLoop(unsafeBytesUpdated) // we have increased the unsafe data. Signal the throttling loop to check if it should throttle.
+			}
+		}
+		catchingUp = pi.ignoreMaxChannelDuration
+		l.tryPublishSignal(publishSignal, pi) // always signal the publishing loop to ensure we periodically publish even if we aren't loading blocks
 	}
 }
 
