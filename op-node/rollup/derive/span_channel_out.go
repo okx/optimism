@@ -26,7 +26,10 @@ type SpanChannelOut struct {
 	// it is used to measure the growth of the RLP buffer when adding a new batch to optimize compression
 	lastCompressedRLPSize int
 	// the compressor for the channel
-	compressor ChannelCompressor
+	compressor      ChannelCompressor
+	compressionAlgo CompressionAlgo
+	discarded       bool
+	finalInputBytes int
 	// target is the target size of the compressed data
 	target uint64
 	// closed indicates if the channel is closed
@@ -87,12 +90,13 @@ func TestWithContractCreationBitsMod(mod func(*big.Int) *big.Int) SpanChannelOut
 
 func NewSpanChannelOut(targetOutputSize uint64, compressionAlgo CompressionAlgo, chainSpec *rollup.ChainSpec, opts ...SpanChannelOutOption) (*SpanChannelOut, error) {
 	c := &SpanChannelOut{
-		id:        ChannelID{},
-		frame:     0,
-		spanBatch: NewSpanBatch(chainSpec.L2GenesisTime(), chainSpec.L2ChainID()),
-		rlp:       [2]*bytes.Buffer{{}, {}},
-		target:    targetOutputSize,
-		chainSpec: chainSpec,
+		id:              ChannelID{},
+		frame:           0,
+		spanBatch:       NewSpanBatch(chainSpec.L2GenesisTime(), chainSpec.L2ChainID()),
+		rlp:             [2]*bytes.Buffer{{}, {}},
+		target:          targetOutputSize,
+		compressionAlgo: compressionAlgo,
+		chainSpec:       chainSpec,
 
 		// default rlp encoder for raw span batches
 		rawSpanBatchRLPEncoder: func(rsb *RawSpanBatch) rlp.Encoder {
@@ -116,10 +120,27 @@ func NewSpanChannelOut(targetOutputSize uint64, compressionAlgo CompressionAlgo,
 }
 
 func (co *SpanChannelOut) DiscardCompressor() {
+	// Only discard once every compressed byte has been copied into frames.
+	if co.discarded || (!co.closed && co.full == nil) || co.compressor.Len() != 0 {
+		return
+	}
+	co.finalInputBytes = co.InputBytes()
 	co.compressor = nil
+	co.rlp = [2]*bytes.Buffer{{}, {}}
+	co.resetSpanBatch()
+	co.discarded = true
 }
 
 func (co *SpanChannelOut) Reset() error {
+	if co.discarded {
+		compressor, err := NewChannelCompressor(co.compressionAlgo)
+		if err != nil {
+			return err
+		}
+		co.compressor = compressor
+		co.discarded = false
+		co.finalInputBytes = 0
+	}
 	co.closed = false
 	co.full = nil
 	co.frame = 0
@@ -295,12 +316,18 @@ func (co *SpanChannelOut) compress() error {
 
 // InputBytes returns the total amount of RLP-encoded input bytes.
 func (co *SpanChannelOut) InputBytes() int {
+	if co.discarded {
+		return co.finalInputBytes
+	}
 	return co.activeRLP().Len()
 }
 
 // ReadyBytes returns the total amount of compressed bytes that are ready to be output.
 // Span Channel Out does not provide early output, so this will always be 0 until the channel is closed or full
 func (co *SpanChannelOut) ReadyBytes() int {
+	if co.discarded {
+		return 0
+	}
 	if co.closed || co.FullErr() != nil {
 		return co.compressor.Len()
 	}
@@ -357,6 +384,9 @@ func (co *SpanChannelOut) OutputFrame(w *bytes.Buffer, maxSize uint64) (uint16, 
 		return 0, ErrMaxFrameSizeTooSmall
 	}
 
+	if co.discarded {
+		return 0, io.EOF
+	}
 	f := createEmptyFrame(co.id, co.frame, co.ReadyBytes(), co.closed, maxSize)
 
 	if _, err := io.ReadFull(co.compressor.GetCompressed(), f.Data); err != nil {

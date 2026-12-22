@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strconv"
 	"testing"
+	"time"
 
 	"github.com/ethereum/go-ethereum/common"
 	"github.com/ethereum/go-ethereum/core/types"
@@ -514,4 +515,65 @@ func testSpanChannelOut_MaxRLPBytesPerChannel(t *testing.T, algo CompressionAlgo
 
 	require.Equal(t, cout.activeRLP().Len(), maxRLPBytesPerChannel, "active RLP should be equal to the max RLP limit")
 	require.Greater(t, cout.inactiveRLP().Len(), maxRLPBytesPerChannel, "inactive RLP should be greater than max RLP limit")
+}
+
+// Discarding drained encoding state must not affect saved frames or metadata.
+func TestSpanChannelDiscardEncodingState(t *testing.T) {
+	for _, algo := range []CompressionAlgo{Zlib, Brotli10} {
+		t.Run(string(algo), func(t *testing.T) {
+			co, batches := SpanChannelAndBatches(t, 128000, 8, algo)
+			baseline, _ := SpanChannelAndBatches(t, 128000, 8, algo)
+			baseline.id = co.id
+			for i, batch := range batches {
+				require.NoError(t, co.addSingularBatch(batch, uint64(i)))
+				require.NoError(t, baseline.addSingularBatch(batch, uint64(i)))
+			}
+			require.NoError(t, co.Close())
+			require.NoError(t, baseline.Close())
+			// An early request must preserve compressed bytes that still need framing.
+			co.DiscardCompressor()
+			require.NotNil(t, co.compressor)
+			drain := func(c *SpanChannelOut) []byte {
+				var out bytes.Buffer
+				for {
+					_, err := c.OutputFrame(&out, 1000)
+					if err == io.EOF {
+						return out.Bytes()
+					}
+					require.NoError(t, err)
+				}
+			}
+			frames := drain(co)
+			require.Equal(t, drain(baseline), frames)
+			size, id := co.InputBytes(), co.ID()
+			collected := make(chan struct{}, 1)
+			runtime.SetFinalizer(co.spanBatch, func(*SpanBatch) { collected <- struct{}{} })
+			co.DiscardCompressor()
+			co.DiscardCompressor()
+			require.Nil(t, co.compressor)
+			require.Zero(t, co.rlp[0].Cap())
+			require.Zero(t, co.rlp[1].Cap())
+			require.Empty(t, co.spanBatch.Batches)
+			require.Equal(t, size, co.InputBytes())
+			require.Equal(t, id, co.ID())
+			require.Eventually(t, func() bool {
+				runtime.GC()
+				runtime.KeepAlive(co)
+				select {
+				case <-collected:
+					return true
+				default:
+					return false
+				}
+			}, 10*time.Second, 20*time.Millisecond, "discarded batch remains reachable")
+			require.Zero(t, co.ReadyBytes())
+			_, err := co.OutputFrame(new(bytes.Buffer), 1000)
+			require.ErrorIs(t, err, io.EOF)
+			require.NoError(t, co.Reset())
+			require.Zero(t, co.InputBytes())
+			require.NoError(t, co.addSingularBatch(batches[0], 0))
+			require.NoError(t, co.Close())
+			require.NotEmpty(t, drain(co))
+		})
+	}
 }
