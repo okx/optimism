@@ -107,7 +107,8 @@ type CLIConfig struct {
 	MaxL1TxSize uint64
 
 	// Maximum number of blocks to add to a span batch. Default is 0 - no maximum.
-	MaxBlocksPerSpanBatch int
+	MaxBlocksPerSpanBatch  int
+	SpanCompressionWorkers int
 
 	// The target number of frames to create per channel. Controls number of blobs
 	// per blob tx, if using Blob DA.
@@ -178,6 +179,9 @@ func (c *CLIConfig) Check() error {
 	if c.MaxL1TxSize <= 1 {
 		return errors.New("MaxL1TxSize must be greater than 1")
 	}
+	if c.SpanCompressionWorkers < 0 || c.SpanCompressionWorkers > derive.MaxSpanCompressionWorkers {
+		return fmt.Errorf("invalid span compression worker count %d", c.SpanCompressionWorkers)
+	}
 	if c.TargetNumFrames < 1 {
 		return errors.New("TargetNumFrames must be at least 1")
 	}
@@ -238,6 +242,7 @@ func NewConfig(ctx *cli.Context) *CLIConfig {
 		MaxRetainedBytes:             ctx.Uint64(flags.MaxRetainedBytesFlag.Name),
 		MaxChannelDuration:           ctx.Uint64(flags.MaxChannelDurationFlag.Name),
 		MaxL1TxSize:                  ctx.Uint64(flags.MaxL1TxSizeBytesFlag.Name),
+		SpanCompressionWorkers:       ctx.Int(flags.SpanCompressionWorkers.Name),
 		MaxBlocksPerSpanBatch:        ctx.Int(flags.MaxBlocksPerSpanBatch.Name),
 		TargetNumFrames:              ctx.Int(flags.TargetNumFramesFlag.Name),
 		ApproxComprRatio:             ctx.Float64(flags.ApproxComprRatioFlag.Name),

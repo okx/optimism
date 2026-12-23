@@ -266,14 +266,15 @@ func (bs *BatcherService) initChannelConfig(cfg *CLIConfig) error {
 		channelTimeout = params.ChannelTimeoutGranite
 	}
 	cc := ChannelConfig{
-		SeqWindowSize:         bs.RollupConfig.SeqWindowSize,
-		ChannelTimeout:        channelTimeout,
-		MaxChannelDuration:    cfg.MaxChannelDuration,
-		MaxFrameSize:          cfg.MaxL1TxSize - 1, // account for version byte prefix; reset for blobs
-		MaxBlocksPerSpanBatch: cfg.MaxBlocksPerSpanBatch,
-		TargetNumFrames:       cfg.TargetNumFrames,
-		SubSafetyMargin:       cfg.SubSafetyMargin,
-		BatchType:             cfg.BatchType,
+		SeqWindowSize:          bs.RollupConfig.SeqWindowSize,
+		ChannelTimeout:         channelTimeout,
+		MaxChannelDuration:     cfg.MaxChannelDuration,
+		MaxFrameSize:           cfg.MaxL1TxSize - 1, // account for version byte prefix; reset for blobs
+		SpanCompressionWorkers: cfg.SpanCompressionWorkers,
+		MaxBlocksPerSpanBatch:  cfg.MaxBlocksPerSpanBatch,
+		TargetNumFrames:        cfg.TargetNumFrames,
+		SubSafetyMargin:        cfg.SubSafetyMargin,
+		BatchType:              cfg.BatchType,
 	}
 
 	switch cfg.DataAvailabilityType {
@@ -319,6 +320,7 @@ func (bs *BatcherService) initChannelConfig(cfg *CLIConfig) error {
 		"max_frame_size", cc.MaxFrameSize,
 		"target_num_frames", cc.TargetNumFrames,
 		"compressor", cc.CompressorConfig.Kind,
+		"span_compression_workers", cc.SpanCompressionWorkers,
 		"compression_algo", cc.CompressorConfig.CompressionAlgo,
 		"batch_type", cc.BatchType,
 		"max_channel_duration", cc.MaxChannelDuration,

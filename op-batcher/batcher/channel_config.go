@@ -32,6 +32,8 @@ type ChannelConfig struct {
 	// MaxBlocksPerSpanBatch is the maximum number of blocks to add to a span batch.
 	// A value of 0 disables a maximum.
 	MaxBlocksPerSpanBatch int
+	// Zero-value programmatic configs and one worker use serial compression.
+	SpanCompressionWorkers int
 
 	// Target number of frames to create per channel.
 	// For blob transactions, this controls the number of blobs to target adding

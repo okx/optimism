@@ -18,6 +18,93 @@ go test ./...
 
 from this directory. There are also end-to-end tests in [`op-e2e`](../op-e2e/) which integrate the batcher.
 
+## Experimental span compression
+
+`--span-compression-workers` (`OP_BATCHER_SPAN_COMPRESSION_WORKERS`) accepts
+1 through 8 and defaults to 1. One worker keeps the serial encoder. The option
+only affects span batches. It does not select a compression level, DA type,
+or batch type. An omitted field in a programmatic Go config also stays serial.
+
+With a backlog, the publisher prepares up to this many consecutive RLP
+prefixes of **one** channel. Each worker gets an immutable prefix and a
+private encoder. The publisher joins the window outside the manager lock
+and evaluates the usual RLP limit, growth check, exact compressed size and
+rollback in block order. A larger prefix can compress to fewer bytes. A later
+fit never overrides an earlier overflow. Only the selected complete stream
+reaches framing. The existing publisher still orders retries, frames and
+L1 submission.
+
+There is one window per publisher and no queued window. Up to seven extra
+prefixes can be compressed per window. Each worker input is capped by the
+chain RLP limit (100,000,000 bytes after Fjord). Budget separately for the
+prior RLP buffer, encoders, output buffers, span state, temporary RLP
+encoding and Go GC. The retained block limits (4,096 blocks and 512 MiB by
+default) govern the block queue, not total process memory. Invalidation
+discards stale results. Cancellation stops admission and waits for already
+started compression calls to return. Single-block arrivals have no parallel
+speedup. An incompressible workload can be slower and use significantly more
+CPU because several prefixes can overflow together.
+
+### Reproduce locally
+
+From the repository root, use the pinned Go 1.26.4 toolchain and the pinned
+superchain-registry submodule. The bundle script needs yq, jq and zip.
+
+```sh
+git submodule update --init -- superchain-registry
+bash op-core/superchain/sync-superchain.sh
+(cd op-core/superchain && sha256sum -c superchain-configs.zip.sha256)
+go build -o ./op-batcher/bin/op-batcher ./op-batcher/cmd
+go test ./op-batcher/... ./op-node/rollup/derive/...
+go vet ./op-batcher/... ./op-node/rollup/derive/...
+go test -race -run 'TestParallel|TestPublication|TestLoadingLimits|TestSpanCompression' \
+  ./op-batcher/batcher ./op-node/rollup/derive
+```
+
+For a Linux A/B run, give the process one dedicated core per worker. This
+command runs each setting separately, using the same deterministic input.
+Allow tens of minutes for the six-frame runs.
+
+```sh
+for workers in 1 2 4 8; do
+  GOMAXPROCS=8 go test ./op-batcher/batcher -run '^$' -count=1 -timeout=90m \
+    -bench "^BenchmarkSpanPublication$/.*/^workers=${workers}$" -benchtime=1x -benchmem -v
+done
+```
+
+The benchmark drives `BatchSubmitter.nextTxData` on one preloaded stream,
+including channel close and frame production. It force-closes the tail.
+Each synthetic one-second block carries 100 legacy transactions with
+deterministic signature fields. Rotating uses 204 blocks, 16 rotating
+5,476-byte binary payloads and six target blobs. Representative stops at
+101 blocks. Short uses 32 blocks and two target blobs. ERC20 uses 48 blocks
+of transfer-shaped data and one target blob. Diverse uses eight blocks of
+independent random payloads and six target blobs.
+
+Use one iteration per run. Compare channel end blocks, frame counts and
+framed bytes for equal input. CPU seconds cover all process threads. Peak
+heap is sampled every 25 ms and may miss spikes. Live heap follows GC with
+the manager still reachable. Both include fixtures. Allocation totals
+cover timed publication. Compression calls and bytes include full prefix
+rewrites and rollback. Wasted work counts results skipped by serial rules
+or discarded after a boundary. RPC, L1 inclusion, receipt latency, block
+loading and EVM execution are outside the measurement.
+
+For the operator's separate devnet runs, keep the same network, retention,
+duration and transaction settings. Use the same binary and add these flags
+to the existing launch command, choosing one worker count per run.
+
+```sh
+# Set workers to 1, 2 or 4 for the main comparison. Test 8 separately if memory permits.
+./op-batcher/bin/op-batcher "$@" --batch-type=1 --compression-algo=brotli-10 \
+  --data-availability-type=blobs --target-num-frames=6 --span-compression-workers="${workers}"
+```
+
+Check the startup log for `span_compression_workers`. Compare consecutive
+channel close intervals after warmup, oldest/latest L2 blocks, input bytes,
+output bytes, frames, CPU, RSS, loading pauses and receipt latency separately.
+Restore one worker to return to serial publication.
+
 ## Architecture
 
 The architecture of this batcher implementation is shown on the left side of the following diagram:

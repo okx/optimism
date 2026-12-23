@@ -14,7 +14,8 @@ import (
 )
 
 type SpanChannelOut struct {
-	id ChannelID
+	id    ChannelID
+	stats SpanCompressionStats
 	// Frame ID of the next frame to emit. Increment after emitting
 	frame uint64
 	// rlp is the encoded, uncompressed data of the channel. length must be less than MAX_RLP_BYTES_PER_CHANNEL
@@ -58,6 +59,7 @@ type SpanChannelOut struct {
 	// for testing purposes, this can be overridden to modify the raw span batch
 	// before rlp encoding.
 	rawSpanBatchRLPEncoder func(*RawSpanBatch) rlp.Encoder
+	compressPrefix         func(CompressionAlgo, []byte) ([]byte, error)
 }
 
 func (co *SpanChannelOut) ID() ChannelID {
@@ -101,6 +103,7 @@ func NewSpanChannelOut(targetOutputSize uint64, compressionAlgo CompressionAlgo,
 		rlp:             [2]*bytes.Buffer{{}, {}},
 		target:          targetOutputSize,
 		compressionAlgo: compressionAlgo,
+		compressPrefix:  compressPrefix,
 		chainSpec:       chainSpec,
 
 		// default rlp encoder for raw span batches
@@ -148,6 +151,7 @@ func (co *SpanChannelOut) Reset() error {
 		co.discarded = false
 		co.finalInputBytes = 0
 	}
+	co.stats = SpanCompressionStats{}
 	co.closed = false
 	co.full = nil
 	co.frame = 0
@@ -211,6 +215,19 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 		return err
 	}
 
+	if err := co.encodeBatch(batch, seqNum); err != nil {
+		return err
+	}
+	return co.finishBatch(co.chainSpec.MaxRLPBytesPerChannel(batch.Timestamp), co.firstBlock(), nil)
+}
+
+func (co *SpanChannelOut) firstBlock() bool {
+	return co.sealedRLPBytes == 0 && co.spanBatch.GetBlockCount() == 1
+}
+
+// encodeBatch advances only the span and RLP buffers. Compression and the
+// decision to retain this block belong to finishBatch.
+func (co *SpanChannelOut) encodeBatch(batch *SingularBatch, seqNum uint64) error {
 	co.ensureOpenSpanBatch()
 	// update the SpanBatch with the SingularBatch
 	if err := co.spanBatch.AppendSingularBatch(batch, seqNum); err != nil {
@@ -225,8 +242,6 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	// switch to the other buffer and truncate it for new use
 	// (the RLP buffer which is being made inactive holds the RLP encoded span batch(es)
 	// just before the new batch was added)
-	previousCompressed := co.compressedActive
-	co.compressedActive = false
 	co.swapRLP()
 	active := co.activeRLP()
 	active.Truncate(co.sealedRLPBytes)
@@ -234,18 +249,29 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 		return fmt.Errorf("failed to encode RawSpanBatch into bytes: %w", err)
 	}
 
+	return nil
+}
+
+func (co *SpanChannelOut) needsCompression(size int) bool {
+	rlpGrowth := size - co.lastCompressedRLPSize
+	return uint64(co.compressor.Len()+rlpGrowth) >= co.target
+}
+
+func (co *SpanChannelOut) finishBatch(maxRLPBytesPerChannel uint64, first bool, result *prefixResult) error {
+	previousCompressed := co.compressedActive
+	co.compressedActive = false
+	active := co.activeRLP()
 	// Fjord increases the max RLP bytes per channel. Activation of this change in the derivation pipeline
 	// is dependent on the timestamp of the L1 block that this channel got included in. So using the timestamp
 	// of the current batch guarantees that this channel will be included in an L1 block with a timestamp well after
 	// the Fjord activation.
-	maxRLPBytesPerChannel := co.chainSpec.MaxRLPBytesPerChannel(batch.Timestamp)
 	if active.Len() > int(maxRLPBytesPerChannel) {
 
 		// if active size exceeds MaxRLPBytesPerChannel we revert the last batch
 		// without disturbing an already finalized previous output
 		co.swapRLP()
 		co.compressedActive = previousCompressed
-		if err = co.compress(); err != nil {
+		if err := co.compress(); err != nil {
 			return err
 		}
 		return fmt.Errorf("could not take %d bytes as replacement of channel of %d bytes, max is %d. err: %w",
@@ -254,8 +280,7 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 
 	// if the compressed data *plus* the new rlp data is under the target size, return early
 	// this optimizes out cases where the compressor will obviously come in under the target size
-	rlpGrowth := active.Len() - co.lastCompressedRLPSize
-	if uint64(co.compressor.Len()+rlpGrowth) < co.target {
+	if !co.needsCompression(active.Len()) {
 		return nil
 	}
 
@@ -265,14 +290,25 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 		co.rollback = append(co.rollback[:0], co.compressor.GetCompressed().Bytes()...)
 	}
 	// we must compress the data to check if we've met or exceeded the target size
-	if err = co.compress(); err != nil {
+	if result != nil {
+		if result.err != nil {
+			return result.err
+		}
+		out := co.compressor.GetCompressed()
+		out.Reset()
+		_, _ = out.Write(result.data)
+		co.lastCompressedRLPSize = active.Len()
+		co.compressedActive = true
+		co.checkFull()
+		result.used = true
+	} else if err := co.compress(); err != nil {
 		return err
 	}
 
 	// if the channel is now full, either return the compressed data, or the compressed previous data
 	if err := co.FullErr(); err != nil {
 		// if it's the first singular batch/block of the channel, it *must* fit in
-		if co.sealedRLPBytes == 0 && co.spanBatch.GetBlockCount() == 1 {
+		if first {
 			return nil
 		}
 
@@ -331,6 +367,7 @@ func (co *SpanChannelOut) compress() error {
 	// buffer is not advanced as a ReadWriter, making it possible to later use
 	// Truncate().
 	rlpBytes := co.activeRLP().Bytes()
+	co.stats.record(len(rlpBytes))
 	if _, err := co.compressor.Write(rlpBytes); err != nil {
 		return err
 	}

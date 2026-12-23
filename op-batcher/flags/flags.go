@@ -90,6 +90,18 @@ var (
 		Value:   120_000, // will be overwritten to max for blob da-type
 		EnvVars: prefixEnvVars("MAX_L1_TX_SIZE_BYTES"),
 	}
+	SpanCompressionWorkers = &cli.IntFlag{
+		Name:    "span-compression-workers",
+		Usage:   "Experimental parallel compression of span prefixes (1-8, 1 is serial)",
+		Value:   1,
+		EnvVars: prefixEnvVars("SPAN_COMPRESSION_WORKERS"),
+		Action: func(_ *cli.Context, n int) error {
+			if n < 1 || n > derive.MaxSpanCompressionWorkers {
+				return fmt.Errorf("span-compression-workers must be between 1 and %d", derive.MaxSpanCompressionWorkers)
+			}
+			return nil
+		},
+	}
 	MaxBlocksPerSpanBatch = &cli.IntFlag{
 		Name:    "max-blocks-per-span-batch",
 		Usage:   "Maximum number of blocks to add to a span batch. Default is 0 - no maximum.",
@@ -191,6 +203,7 @@ var optionalFlags = []cli.Flag{
 	MaxRetainedBytesFlag,
 	MaxChannelDurationFlag,
 	MaxL1TxSizeBytesFlag,
+	SpanCompressionWorkers,
 	MaxBlocksPerSpanBatch,
 	TargetNumFramesFlag,
 	ApproxComprRatioFlag,

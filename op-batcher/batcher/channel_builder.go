@@ -2,6 +2,7 @@ package batcher
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/queue"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
 
@@ -180,6 +182,15 @@ func (c *ChannelBuilder) AddBlock(block SizedBlock) (*derive.L1BlockInfo, error)
 		return l1info, fmt.Errorf("adding block to channel out: %w", err)
 	}
 
+	c.recordBlock(block, l1info)
+	if err = c.co.FullErr(); err != nil {
+		c.setFullErr(err)
+		// Adding this block still worked, so don't return error, just mark as full
+	}
+	return l1info, nil
+}
+
+func (c *ChannelBuilder) recordBlock(block SizedBlock, l1info *derive.L1BlockInfo) {
 	c.blocks.Enqueue(block)
 	c.updateSwTimeout(l1info.Number)
 
@@ -201,13 +212,25 @@ func (c *ChannelBuilder) AddBlock(block SizedBlock) (*derive.L1BlockInfo, error)
 	if c.oldestL2.Number == 0 || block.NumberU64() < c.oldestL2.Number {
 		c.oldestL2 = eth.ToBlockID(block)
 	}
+}
 
-	if err = c.co.FullErr(); err != nil {
-		c.setFullErr(err)
-		// Adding this block still worked, so don't return error, just mark as full
+func (c *ChannelBuilder) addSpanBlocks(ctx context.Context, blocks []SizedBlock) ([]*derive.L1BlockInfo, error) {
+	raw := make([]*types.Block, len(blocks))
+	for i, block := range blocks {
+		raw[i] = block.Block
 	}
-
-	return l1info, nil
+	infos, err := c.co.(*derive.SpanChannelOut).AddBlocks(ctx, c.rollupCfg, raw)
+	for i, info := range infos {
+		c.recordBlock(blocks[i], info)
+	}
+	if errors.Is(err, derive.ErrTooManyRLPBytes) || errors.Is(err, derive.ErrCompressorFull) {
+		c.setFullErr(err)
+		return infos, c.FullErr()
+	}
+	if full := c.co.FullErr(); full != nil {
+		c.setFullErr(full)
+	}
+	return infos, err
 }
 
 // FramePublished should be called whenever a frame of this channel got
