@@ -1,9 +1,13 @@
 //!Handler related to Optimism chain
+#[cfg(test)]
+use crate::L1BlockInfo;
 use crate::{
-    L1BlockInfo, OpHaltReason, OpSpecId,
+    OpHaltReason, OpSpecId,
     api::exec::OpContextTr,
     constants::{BASE_FEE_RECIPIENT, L1_FEE_RECIPIENT, OPERATOR_FEE_RECIPIENT},
     transaction::{OpTransactionError, OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE},
+    xlayer_config::FEATURE_EOA_SIGN_POLICY,
+    xlayer_eoa_policy::{apply_xlayer_eip7702_auth_list, eoa_sign_disabled_at},
 };
 use revm::{
     context::{
@@ -27,7 +31,7 @@ use revm::{
     interpreter::{
         Gas, InitialAndFloorGas, interpreter::EthInterpreter, interpreter_action::FrameInit,
     },
-    primitives::{U256, hardfork::SpecId},
+    primitives::{Address, U256, hardfork::SpecId},
 };
 use std::{boxed::Box, vec::Vec};
 
@@ -110,6 +114,29 @@ where
         let (block, tx, cfg, journal, chain, _) = evm.ctx().all_mut();
         let spec = cfg.spec();
 
+        let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
+            Some(config) => {
+                let (enabled, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+                if enabled {
+                    let policy = values
+                        .first()
+                        .map(|value| Address::from_word(*value))
+                        .filter(|address| !address.is_zero());
+                    if let Some(policy) = policy {
+                        eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            }
+            None => false,
+        };
+        if eoa_sign_disabled {
+            return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
+        }
+
         if tx.tx_type() == DEPOSIT_TRANSACTION_TYPE {
             let basefee = block.basefee() as u128;
             let blob_price = block.blob_gasprice().unwrap_or_default();
@@ -150,7 +177,7 @@ where
         // L1 block info is used for OP fee accounting. Gasless txs do not charge or reward those
         // fees, so they should not require fee metadata to be loaded.
         if !is_gasless && chain.l2_block != Some(block.number()) {
-            *chain = L1BlockInfo::try_fetch(journal.db_mut(), block.number(), spec)?;
+            chain.try_reload_preserving_xlayer_config(journal.db_mut(), block.number(), spec)?;
         }
 
         let mut caller_account = journal.load_account_with_code_mut(tx.caller())?.data;
@@ -195,6 +222,14 @@ where
         }
 
         Ok(())
+    }
+
+    fn apply_eip7702_auth_list(
+        &self,
+        evm: &mut Self::Evm,
+        init_and_floor_gas: &mut InitialAndFloorGas,
+    ) -> Result<u64, Self::Error> {
+        apply_xlayer_eip7702_auth_list(evm.ctx_mut(), init_and_floor_gas)
     }
 
     fn last_frame_result(
@@ -876,7 +911,8 @@ mod tests {
                 operator_fee_scalar: Some(U256::from(OPERATOR_FEE_SCALAR)),
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
-                da_footprint_gas_scalar: None
+                da_footprint_gas_scalar: None,
+                xlayer_config: Some(Default::default()),
             }
         );
     }
@@ -958,6 +994,7 @@ mod tests {
                 operator_fee_constant: Some(U256::from(OPERATOR_FEE_CONST)),
                 tx_l1_cost: Some(U256::ZERO),
                 da_footprint_gas_scalar: Some(DA_FOOTPRINT_GAS_SCALAR as u16),
+                xlayer_config: Some(Default::default()),
             }
         );
     }

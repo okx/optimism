@@ -12,6 +12,8 @@ extend-exclude = [
     "op-reth/testing/ef-tests",
     "op-rbuilder",
     "rollup-boost",
+    # Third-party test vectors (X Layer ML-DSA-65 prototype)
+    "alloy-op-evm/testdata/ml_dsa_65_verify_vectors.json",
 ]
 
 [default]

@@ -3,15 +3,11 @@
 use alloy_eips::eip4788::SYSTEM_ADDRESS;
 use alloy_evm::Evm;
 use alloy_primitives::{Address, B256, Bytes, address};
-use op_revm::transaction::{OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE};
+use op_revm::{
+    transaction::{OpTxTr, deposit::DEPOSIT_TRANSACTION_TYPE},
+    xlayer_config::{XLAYER_DEVNET_CHAIN_ID, XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID},
+};
 use revm::context_interface::result::{ExecutionResult, Output};
-
-/// X Layer devnet chain ID.
-pub const XLAYER_DEVNET_CHAIN_ID: u64 = 195;
-/// X Layer testnet chain ID.
-pub const XLAYER_TESTNET_CHAIN_ID: u64 = 1952;
-/// X Layer mainnet chain ID.
-pub const XLAYER_MAINNET_CHAIN_ID: u64 = 196;
 
 /// Devnet blacklist proxy.
 pub const XLAYER_DEVNET_BLACKLIST_CONTRACT: Option<Address> =

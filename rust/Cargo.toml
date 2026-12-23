@@ -536,6 +536,11 @@ enr = { version = "0.13", default-features = false }
 k256 = { version = "0.13", default-features = false, features = ["ecdsa"] }
 kzg-rs = { version = "0.2.6", features = ["rkyv", "serde"] }
 sha2 = { version = "0.10.9", default-features = false }
+# 0.2.0-rc.5 is the newest 0.2 release on the internal registry mirror; bump to 0.2.0 once mirrored.
+# Default features (`alloc` + `pkcs8/alloc`, still `no_std`): slh-dsa 0.2 does not build with
+# `default-features = false, features = ["alloc"]` because its `alloc` feature does not enable
+# `pkcs8/alloc`.
+slh-dsa = { version = "0.2.0-rc.5" }
 secp256k1 = { version = "0.31.1", default-features = false }
 ark-ff = { version = "0.5.0", default-features = false }
 ark-bls12-381 = { version = "0.5.0", default-features = false }

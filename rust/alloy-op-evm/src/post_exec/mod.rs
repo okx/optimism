@@ -9,6 +9,7 @@ use core::{
     ops::{Deref, DerefMut},
 };
 use op_alloy::consensus::post_exec::SDMGasEntry;
+use op_revm::xlayer_config::XLayerConfigSnapshot;
 use revm::{Inspector, context::DBErrorMarker, inspector::NoOpInspector};
 
 pub use inspector::{
@@ -20,6 +21,11 @@ use crate::block::{OpBlockExecutor, receipt_builder::OpReceiptBuilder};
 
 /// Extension trait for EVMs that can track post-exec per-transaction warming results.
 pub trait PostExecEvm: alloy_evm::Evm {
+    /// Returns the block-scoped `XLayer` config snapshot, when available.
+    fn xlayer_config(&self) -> Option<XLayerConfigSnapshot> {
+        None
+    }
+
     /// Begin post-exec tracking for the next transaction.
     fn begin_post_exec_tx(&mut self, ctx: PostExecTxContext);
 
@@ -40,6 +46,16 @@ pub trait PostExecEvm: alloy_evm::Evm {
 /// itself without requiring the compiler to prove that every `EvmFactory::Evm<DB, I>` associated
 /// type directly implements [`PostExecEvm`].
 pub trait PostExecEvmFactoryHooks: EvmFactory {
+    /// Returns the block-scoped `XLayer` config snapshot from the produced EVM.
+    fn xlayer_config<DB, I>(evm: &Self::Evm<DB, I>) -> Option<XLayerConfigSnapshot>
+    where
+        DB: Database,
+        I: Inspector<Self::Context<DB>>,
+    {
+        let _ = evm;
+        None
+    }
+
     /// Begin post-exec tracking for the next transaction.
     fn begin_post_exec_tx<DB, I>(evm: &mut Self::Evm<DB, I>, ctx: PostExecTxContext)
     where
@@ -164,6 +180,10 @@ where
     DB: Database,
     I: Inspector<F::Context<DB>>,
 {
+    fn xlayer_config(&self) -> Option<XLayerConfigSnapshot> {
+        F::xlayer_config(&self.inner)
+    }
+
     fn begin_post_exec_tx(&mut self, ctx: PostExecTxContext) {
         F::begin_post_exec_tx(&mut self.inner, ctx);
     }

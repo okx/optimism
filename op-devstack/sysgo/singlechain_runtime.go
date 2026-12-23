@@ -30,9 +30,10 @@ import (
 )
 
 type singleChainRuntimeWorld struct {
-	L1Network *L1Network
-	L2Network *L2Network
-	Interop   *SingleChainInteropSupport
+	L1Network             *L1Network
+	L2Network             *L2Network
+	Interop               *SingleChainInteropSupport
+	ContractArtifactsPath string
 }
 
 type singleChainPrimaryRuntime struct {
