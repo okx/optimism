@@ -208,6 +208,11 @@ func TestSpanCompressionSkippedPrefix(t *testing.T) {
 	require.ErrorIs(t, co.addSingularBatch(batches[2], 2), ErrCompressorFull)
 	require.NoError(t, co.Close())
 	require.Equal(t, 3, c.calls)
+	stats := co.CompressionStats()
+	require.Equal(t, uint64(c.calls), stats.Calls)
+	require.Equal(t, uint64(c.input), stats.InputBytes)
+	require.Equal(t, co.InputBytes(), stats.AcceptedBytes)
+	require.Greater(t, stats.Amplification(), float64(2))
 	require.Equal(t, expected.GetCompressed().Bytes(), co.compressor.GetCompressed().Bytes())
 }
 

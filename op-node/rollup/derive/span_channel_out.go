@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	"time"
 
 	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/rlp"
@@ -35,6 +36,8 @@ type SpanChannelOut struct {
 	compressionAlgo CompressionAlgo
 	discarded       bool
 	finalInputBytes int
+	stats           SpanCompressionStats
+	probeGrowth     int
 	// target is the target size of the compressed data
 	target uint64
 	// closed indicates if the channel is closed
@@ -155,6 +158,8 @@ func (co *SpanChannelOut) Reset() error {
 	co.rlp[0].Reset()
 	co.rlp[1].Reset()
 	co.lastCompressedRLPSize = 0
+	co.stats = SpanCompressionStats{}
+	co.probeGrowth = 0
 	co.compressedActive = false
 	co.rollback = nil
 	co.compressor.Reset()
@@ -216,6 +221,12 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	if err := co.spanBatch.AppendSingularBatch(batch, seqNum); err != nil {
 		return fmt.Errorf("failed to append SingularBatch to SpanBatch: %w", err)
 	}
+	return co.finishSpan(batch.Timestamp, false)
+}
+
+// finishSpan encodes the open span into the inactive buffer. A forced probe
+// checks the exact output even if the ordinary raw-growth heuristic would skip.
+func (co *SpanChannelOut) finishSpan(timestamp uint64, force bool) error {
 	// convert Span batch to RawSpanBatch
 	rawSpanBatch, err := co.spanBatch.ToRawSpanBatch()
 	if err != nil {
@@ -238,7 +249,7 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	// is dependent on the timestamp of the L1 block that this channel got included in. So using the timestamp
 	// of the current batch guarantees that this channel will be included in an L1 block with a timestamp well after
 	// the Fjord activation.
-	maxRLPBytesPerChannel := co.chainSpec.MaxRLPBytesPerChannel(batch.Timestamp)
+	maxRLPBytesPerChannel := co.chainSpec.MaxRLPBytesPerChannel(timestamp)
 	if active.Len() > int(maxRLPBytesPerChannel) {
 
 		// if active size exceeds MaxRLPBytesPerChannel we revert the last batch
@@ -255,7 +266,7 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	// if the compressed data *plus* the new rlp data is under the target size, return early
 	// this optimizes out cases where the compressor will obviously come in under the target size
 	rlpGrowth := active.Len() - co.lastCompressedRLPSize
-	if uint64(co.compressor.Len()+rlpGrowth) < co.target {
+	if !force && uint64(co.compressor.Len()+rlpGrowth) < co.target {
 		return nil
 	}
 
@@ -326,6 +337,10 @@ func (co *SpanChannelOut) compress() error {
 	if co.compressedActive {
 		return nil
 	}
+	start := time.Now()
+	co.stats.Calls++
+	co.stats.InputBytes += uint64(co.activeRLP().Len())
+	defer func() { co.stats.Elapsed += time.Since(start) }()
 	co.compressor.Reset()
 	// we write Bytes() of the active RLP to the compressor, so the active RLP's
 	// buffer is not advanced as a ReadWriter, making it possible to later use
@@ -341,6 +356,28 @@ func (co *SpanChannelOut) compress() error {
 	co.compressedActive = true
 	co.checkFull()
 	return nil
+}
+
+// SpanCompressionStats counts actual compressor passes, including rejected
+// probes and rollback recompressions. Cache hits do not add work.
+type SpanCompressionStats struct {
+	Calls, InputBytes uint64
+	AcceptedBytes     int
+	Elapsed           time.Duration
+}
+
+func (s SpanCompressionStats) Amplification() float64 {
+	if s.AcceptedBytes == 0 {
+		return 0
+	}
+	return float64(s.InputBytes) / float64(s.AcceptedBytes)
+}
+
+// CompressionStats remains available after DiscardCompressor.
+func (co *SpanChannelOut) CompressionStats() SpanCompressionStats {
+	stats := co.stats
+	stats.AcceptedBytes = co.InputBytes()
+	return stats
 }
 
 // InputBytes returns the total amount of RLP-encoded input bytes.

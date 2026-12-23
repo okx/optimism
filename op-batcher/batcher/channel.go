@@ -15,6 +15,7 @@ import (
 type channel struct {
 	*ChannelBuilder                  // pending channel builder
 	id              derive.ChannelID // remains available while the publisher owns co
+	deferred        int              // pending blocks waiting for a span probe
 
 	log  log.Logger
 	metr metrics.Metricer

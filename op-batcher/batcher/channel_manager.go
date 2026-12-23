@@ -326,6 +326,12 @@ func (s *channelManager) firstWithTxData() *channel {
 // generate frames for them.
 func (s *channelPublisher) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*channel, error) {
 	if pi.forcePublish && s.currentChannel != nil && s.currentChannel.TotalFrames() == 0 {
+		// Include the short group left pending by the previous pass.
+		if n := s.currentChannel.deferred; n > 0 {
+			if err := s.processPending(min(n, s.pendingBlocks()), l1Head, pi); err != nil {
+				return nil, err
+			}
+		}
 		s.log.Info("Force-closing channel and creating frames", "channel_id", s.currentChannel.ID())
 		s.currentChannel.Close()
 		if err := s.outputFrames(); err != nil {
@@ -348,7 +354,7 @@ func (s *channelPublisher) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*cha
 		if err := s.ensureChannelWithSpace(l1Head); err != nil {
 			return nil, err
 		}
-		if err := s.processBlocks(); err != nil {
+		if err := s.processPending(s.pendingBlocks(), l1Head, pi); err != nil {
 			return nil, err
 		}
 	}
@@ -445,21 +451,22 @@ func (s *channelManager) registerL1Block(l1Head eth.BlockID) {
 // build transfers the encoder to a private builder. Only immutable block
 // contents cross the unlock. Neither queue shares writable storage with the
 // manager. Receipts still own the live frame cursor and may tighten timeout.
-// A nil block means output frames (including a potentially expensive Close).
-func (s *channelPublisher) build(block *SizedBlock) (*derive.L1BlockInfo, error) {
+// A nil slice means output frames (including a potentially expensive Close).
+func (s *channelPublisher) build(blocks []SizedBlock) ([]*derive.L1BlockInfo, error) {
 	ch := s.currentChannel
 	live := ch.ChannelBuilder
+	hadBlocks := len(live.blocks) > 0
 	work := *live
 	work.blocks = nil
 	work.frames = nil
 	live.co = nil
-	var info *derive.L1BlockInfo
+	var infos []*derive.L1BlockInfo
 	var err error
 	func() {
 		s.mu.Unlock()
 		defer s.mu.Lock()
-		if block != nil {
-			info, err = work.AddBlock(*block)
+		if blocks != nil {
+			infos, err = work.addBlocks(s.ctx, blocks)
 		} else {
 			err = work.OutputFrames()
 		}
@@ -474,7 +481,7 @@ func (s *channelPublisher) build(block *SizedBlock) (*derive.L1BlockInfo, error)
 		s.handleChannelInvalidated(ch)
 		return nil, ErrReorg
 	}
-	if len(live.blocks) > 0 && s.blockCursor == 0 {
+	if hadBlocks && s.blockCursor == 0 {
 		// All previously accepted blocks became safe during close or add.
 		s.handleChannelInvalidated(ch)
 		return nil, io.EOF
@@ -486,12 +493,12 @@ func (s *channelPublisher) build(block *SizedBlock) (*derive.L1BlockInfo, error)
 		return nil, cancel
 	}
 	var full *ChannelFullError
-	if err != nil && (block == nil || !errors.As(err, &full)) {
+	if err != nil && (blocks == nil || !errors.As(err, &full)) {
 		s.handleChannelInvalidated(ch)
 		return nil, err
 	}
-	if block != nil {
-		next, ok := s.blocks.PeekN(s.blockCursor)
+	for i, block := range blocks {
+		next, ok := s.blocks.PeekN(s.blockCursor + i)
 		if !ok || next.Block != block.Block {
 			// The block being encoded was itself pruned.
 			s.handleChannelInvalidated(ch)
@@ -505,36 +512,75 @@ func (s *channelPublisher) build(block *SizedBlock) (*derive.L1BlockInfo, error)
 	work.blocks = append(live.blocks, work.blocks...)
 	work.frames = append(live.frames, work.frames...)
 	*live = work
-	return info, err
+	return infos, err
 }
 
-// processBlocks processes the pending prefix at entry. Later appends remain
+// Keep at most one short probe window pending across passes. These blocks
+// still belong to the bounded loading queue and can be pruned normally.
+func (s *channelPublisher) probeCount(remaining int, flush bool) int {
+	span, ok := s.currentChannel.co.(spanProber)
+	if !ok {
+		return 1
+	}
+	limit := span.ProbeBlockLimit()
+	const maxProbeBytes = 12 << 20
+	var size uint64
+	for i := 0; i < min(limit, remaining); i++ {
+		next := s.blocks[s.blockCursor+i].Size()
+		if next > maxProbeBytes-size {
+			return max(i, 1)
+		}
+		size += next
+	}
+	if remaining < limit && !flush && !s.loadingPaused {
+		return 0
+	}
+	return min(limit, remaining)
+}
+
+// processPending processes the pending prefix at entry. Later appends remain
 // queued for the next pass. Commit each block and its metrics together.
-func (s *channelPublisher) processBlocks() error {
+func (s *channelPublisher) processPending(remaining int, head eth.BlockID, pi pubInfo) error {
 	ch := s.currentChannel
+	ch.deferred = 0
 	var added int
 	var latest eth.L2BlockRef
-	for remaining := s.pendingBlocks(); remaining > 0; remaining-- {
+	for remaining > 0 {
 		if err := s.ctx.Err(); err != nil {
 			return err
 		}
-		block := s.blocks[s.blockCursor]
-		info, err := s.build(&block)
-		var full *ChannelFullError
-		if errors.As(err, &full) {
+		// Adding the first block can introduce a sequencing deadline.
+		due := !pi.ignoreMaxChannelDuration && ch.timeout != 0 && head.Number >= ch.timeout
+		count := s.probeCount(remaining, pi.forcePublish || due)
+		if count == 0 {
+			ch.deferred = remaining
 			break
 		}
+		// Never take the live queue across the unlock. Pruning clears its slots.
+		blocks := slices.Clone(s.blocks[s.blockCursor : s.blockCursor+count])
+		infos, err := s.build(blocks)
+		var full *ChannelFullError
 		if err == io.EOF || errors.Is(err, ErrReorg) {
 			return err
 		}
-		if err != nil {
+		if err != nil && !errors.As(err, &full) {
 			return fmt.Errorf("adding block[%d] to channel builder: %w", s.blockCursor, err)
 		}
-		s.blockCursor++
-		added++
-		latest = l2BlockRefFromBlockAndL1Info(block.Block, info)
-		s.metr.RecordL2BlockInChannel(block.RawSize(), block.EstimatedDABytes())
-		s.log.Debug("Added block to channel", "id", ch.ID(), "block", eth.ToBlockID(block))
+		if errors.Is(err, derive.ErrTooManyRLPBytes) && ch.InputBytes() == 0 {
+			// An empty channel cannot make progress on a protocol-oversized
+			// first block. Leave it queued and never publish empty frames.
+			s.handleChannelInvalidated(ch)
+			return fmt.Errorf("first block exceeds channel RLP limit: %w", err)
+		}
+		for i, info := range infos {
+			block := blocks[i]
+			s.blockCursor++
+			added++
+			remaining--
+			latest = l2BlockRefFromBlockAndL1Info(block.Block, info)
+			s.metr.RecordL2BlockInChannel(block.RawSize(), block.EstimatedDABytes())
+			s.log.Debug("Added block to channel", "id", ch.ID(), "block", eth.ToBlockID(block))
+		}
 		if ch.IsFull() {
 			break
 		}
@@ -571,7 +617,13 @@ func (s *channelPublisher) outputFrames() error {
 		comprRatio = float64(outBytes) / float64(inBytes)
 	}
 
-	s.log.Info("Channel closed",
+	logger := s.log
+	if span, ok := s.currentChannel.co.(*derive.SpanChannelOut); ok {
+		stats := span.CompressionStats()
+		logger = logger.With("compression_calls", stats.Calls, "compression_input_bytes", stats.InputBytes,
+			"accepted_rlp_bytes", stats.AcceptedBytes, "compression_elapsed", stats.Elapsed, "compression_amplification", stats.Amplification())
+	}
+	logger.Info("Channel closed",
 		"id", s.currentChannel.ID(),
 		"blocks_pending", s.pendingBlocks(),
 		"block_cursor", s.blockCursor,

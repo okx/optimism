@@ -2,6 +2,7 @@ package batcher
 
 import (
 	"bytes"
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"github.com/ethereum-optimism/optimism/op-node/rollup/derive"
 	"github.com/ethereum-optimism/optimism/op-service/eth"
 	"github.com/ethereum-optimism/optimism/op-service/queue"
+	"github.com/ethereum/go-ethereum/core/types"
 	"github.com/ethereum/go-ethereum/log"
 )
 
@@ -180,6 +182,52 @@ func (c *ChannelBuilder) AddBlock(block SizedBlock) (*derive.L1BlockInfo, error)
 		return l1info, fmt.Errorf("adding block to channel out: %w", err)
 	}
 
+	c.recordBlock(block, l1info)
+
+	if err = c.co.FullErr(); err != nil {
+		c.setFullErr(err)
+		// Adding this block still worked, so don't return error, just mark as full
+	}
+
+	return l1info, nil
+}
+
+// Only span encoders with an exact checkpoint support grouped additions.
+type spanProber interface {
+	ProbeBlockLimit() int
+	AddBlockGroup(context.Context, *rollup.Config, []*types.Block) ([]*derive.L1BlockInfo, error)
+}
+
+// addBlocks is used by the publisher, which keeps the entire prospective
+// group pending until the encoder reports an exact accepted prefix.
+func (c *ChannelBuilder) addBlocks(ctx context.Context, blocks []SizedBlock) ([]*derive.L1BlockInfo, error) {
+	if len(blocks) == 1 {
+		info, err := c.AddBlock(blocks[0])
+		if err != nil {
+			return nil, err
+		}
+		return []*derive.L1BlockInfo{info}, nil
+	}
+	span := c.co.(spanProber)
+	raw := make([]*types.Block, len(blocks))
+	for i, b := range blocks {
+		raw[i] = b.Block
+	}
+	infos, err := span.AddBlockGroup(ctx, c.rollupCfg, raw)
+	for i, info := range infos {
+		c.recordBlock(blocks[i], info)
+	}
+	if errors.Is(err, derive.ErrTooManyRLPBytes) || errors.Is(err, derive.ErrCompressorFull) {
+		c.setFullErr(err)
+		return infos, c.FullErr()
+	}
+	if c.co.FullErr() != nil {
+		c.setFullErr(c.co.FullErr())
+	}
+	return infos, err
+}
+
+func (c *ChannelBuilder) recordBlock(block SizedBlock, l1info *derive.L1BlockInfo) {
 	c.blocks.Enqueue(block)
 	c.updateSwTimeout(l1info.Number)
 
@@ -201,13 +249,6 @@ func (c *ChannelBuilder) AddBlock(block SizedBlock) (*derive.L1BlockInfo, error)
 	if c.oldestL2.Number == 0 || block.NumberU64() < c.oldestL2.Number {
 		c.oldestL2 = eth.ToBlockID(block)
 	}
-
-	if err = c.co.FullErr(); err != nil {
-		c.setFullErr(err)
-		// Adding this block still worked, so don't return error, just mark as full
-	}
-
-	return l1info, nil
 }
 
 // FramePublished should be called whenever a frame of this channel got
