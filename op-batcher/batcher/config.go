@@ -97,6 +97,11 @@ type CLIConfig struct {
 	// transactions sent to the transaction manager (0 == no limit).
 	MaxPendingTransactions uint64
 
+	// Loading limits apply to all locally retained unsafe blocks. Each
+	// limit can be disabled independently by setting it to zero.
+	MaxRetainedBlocks uint64
+	MaxRetainedBytes  uint64
+
 	// MaxL1TxSize is the maximum size of a batch tx submitted to L1.
 	// If using blobs, this setting is ignored and the max blob size is used.
 	MaxL1TxSize uint64
@@ -229,6 +234,8 @@ func NewConfig(ctx *cli.Context) *CLIConfig {
 
 		/* Optional Flags */
 		MaxPendingTransactions:       ctx.Uint64(flags.MaxPendingTransactionsFlag.Name),
+		MaxRetainedBlocks:            ctx.Uint64(flags.MaxRetainedBlocksFlag.Name),
+		MaxRetainedBytes:             ctx.Uint64(flags.MaxRetainedBytesFlag.Name),
 		MaxChannelDuration:           ctx.Uint64(flags.MaxChannelDurationFlag.Name),
 		MaxL1TxSize:                  ctx.Uint64(flags.MaxL1TxSizeBytesFlag.Name),
 		MaxBlocksPerSpanBatch:        ctx.Int(flags.MaxBlocksPerSpanBatch.Name),

@@ -41,6 +41,12 @@ type channelManager struct {
 
 	// All blocks which are not yet safe
 	blocks queue.Queue[SizedBlock]
+	// Count the encoded blocks once, even after they move into channels.
+	// Only pruning or clearing releases capacity. A deferred block is
+	// fetched again after pruning, so retain just its size.
+	retainedBytes     uint64
+	loadingPaused     bool
+	deferredBlockSize uint64
 	// blockCursor is an index into blocks queue. It points at the next block
 	// to build a channel with. blockCursor = len(blocks) is reserved for when
 	// there are no blocks ready to build with.
@@ -84,6 +90,9 @@ func (s *channelManager) Clear(l1OriginLastSubmittedChannel eth.BlockID) {
 	s.log.Trace("clearing channel manager state")
 	// Drop the backing array as well: a length-zero queue can retain old block pointers.
 	s.blocks = nil
+	s.retainedBytes = 0
+	s.loadingPaused = false
+	s.deferredBlockSize = 0
 	s.blockCursor = 0
 	s.l1OriginLastSubmittedChannel = l1OriginLastSubmittedChannel
 	s.tip = common.Hash{}
@@ -357,13 +366,17 @@ func (s *channelPublisher) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*cha
 		return nil, io.EOF
 	}
 
-	if !pi.ignoreMaxChannelDuration {
-		// Register current L1 head (which checks for the max duration timeout)
-		// only after all blocks in the manager's state have been
-		// processed, and only if we weren't told to ignore the max channel duration.
-		// The aim is to prefer to optimally pack blocks into channels when
-		// instead of timing out the channel when more blocks soon to be processed.
+	// A buffered catch-up signal may predate the pause. Once all available
+	// blocks are packed, allow timeouts even if the remote backlog continues.
+	draining := s.loadingPaused && s.pendingBlocks() == 0
+	if !pi.ignoreMaxChannelDuration || draining {
 		s.registerL1Block(l1Head)
+	}
+
+	// If no older channel can free capacity, finish this one even with
+	// duration timeouts disabled, including partial singular channels.
+	if draining && len(s.channelQueue) == 1 {
+		s.currentChannel.Close()
 	}
 
 	if err := s.outputFrames(); err != nil {
@@ -579,11 +592,47 @@ func (s *channelPublisher) outputFrames() error {
 	return s.ctx.Err()
 }
 
+// fitsRetainedBytes permits one oversized block on an empty queue to ensure
+// progress. Use the full encoded block size, including deposits and headers.
+func (s *channelManager) fitsRetainedBytes(limit, size uint64) bool {
+	return limit == 0 || len(s.blocks) == 0 ||
+		(s.retainedBytes < limit && size <= limit-s.retainedBytes)
+}
+
+// Compute floor(3*limit/4) without overflowing when the limit is near MaxUint64.
+func belowResumeThreshold(used, limit uint64) bool {
+	return limit == 0 || used <= limit/4*3+(limit%4)*3/4
+}
+
+// updateLoadingPause runs under channelMgrMutex after admission or pruning.
+// Both limits must recover and a previously deferred block must fit.
+func (s *channelManager) updateLoadingPause(cfg *BatcherConfig) {
+	count := uint64(len(s.blocks))
+	if s.loadingPaused && (!belowResumeThreshold(count, cfg.MaxRetainedBlocks) ||
+		!belowResumeThreshold(s.retainedBytes, cfg.MaxRetainedBytes)) {
+		return
+	}
+	paused := (cfg.MaxRetainedBlocks > 0 && count >= cfg.MaxRetainedBlocks) ||
+		!s.fitsRetainedBytes(cfg.MaxRetainedBytes, s.deferredBlockSize)
+	if paused != s.loadingPaused {
+		s.log.Info("L2 loading backpressure changed", "paused", paused, "retained_blocks", len(s.blocks),
+			"retained_bytes", s.retainedBytes, "deferred_block_bytes", s.deferredBlockSize)
+		s.loadingPaused = paused
+	}
+	if !paused {
+		s.deferredBlockSize = 0
+	}
+}
+
+func (s *channelManager) extendsTip(block *types.Block) bool {
+	return s.tip == (common.Hash{}) || s.tip == block.ParentHash()
+}
+
 // AddL2Block adds an L2 block to the internal blocks queue. It returns ErrReorg
 // if the block does not extend the last block loaded into the state. If no
 // blocks were added yet, the parent hash check is skipped.
 func (s *channelManager) AddL2Block(block *types.Block) error {
-	if s.tip != (common.Hash{}) && s.tip != block.ParentHash() {
+	if !s.extendsTip(block) {
 		s.reorg = true
 		return ErrReorg
 	}
@@ -591,6 +640,7 @@ func (s *channelManager) AddL2Block(block *types.Block) error {
 	b := ToSizedBlock(block)
 	s.metr.RecordL2BlockInPendingQueue(b.RawSize(), b.EstimatedDABytes())
 	s.blocks.Enqueue(b)
+	s.retainedBytes += block.Size()
 	s.tip = block.Hash()
 
 	return nil
@@ -614,6 +664,9 @@ func (s *channelManager) PruneSafeBlocks(num int) {
 	discardedBlocks, ok := s.blocks.DequeueN(int(num))
 	if !ok {
 		panic("tried to prune more blocks than available")
+	}
+	for _, block := range discardedBlocks {
+		s.retainedBytes -= block.Size()
 	}
 	s.blockCursor -= int(num)
 	if s.blockCursor < 0 {
@@ -646,6 +699,16 @@ func (s *channelManager) PruneChannels(num int) {
 	// The retained suffix shares this array; clear the removed pointer slots before reslicing.
 	clear(s.channelQueue[:num])
 	s.channelQueue = s.channelQueue[num:]
+	// The safe head may split the oldest surviving channel. Drop its
+	// duplicate block references too, retaining the frames for retries.
+	if len(s.channelQueue) > 0 && len(s.blocks) > 0 {
+		ch := s.channelQueue[0]
+		firstUnsafe := s.blocks[0].NumberU64()
+		for len(ch.blocks) > 0 && ch.blocks[0].NumberU64() < firstUnsafe {
+			ch.blocks[0] = SizedBlock{}
+			ch.blocks = ch.blocks[1:]
+		}
+	}
 	s.metr.RecordChannelQueueLength(len(s.channelQueue))
 	if clearCurrentChannel {
 		s.currentChannel = nil

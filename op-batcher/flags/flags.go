@@ -66,6 +66,18 @@ var (
 		Value:   1,
 		EnvVars: prefixEnvVars("MAX_PENDING_TX"),
 	}
+	MaxRetainedBlocksFlag = &cli.Uint64Flag{
+		Name:    "max-retained-blocks",
+		Usage:   "Pause loading at this many unsafe L2 blocks, including blocks in channels. Resume at 75% of both enabled limits. 0 disables this limit.",
+		Value:   4096,
+		EnvVars: prefixEnvVars("MAX_RETAINED_BLOCKS"),
+	}
+	MaxRetainedBytesFlag = &cli.Uint64Flag{
+		Name:    "max-retained-bytes",
+		Usage:   "Maximum total encoded size of retained L2 blocks in bytes. A single oversized block can load into an empty queue. Resume at 75% of both enabled limits. 0 disables this limit.",
+		Value:   512 << 20,
+		EnvVars: prefixEnvVars("MAX_RETAINED_BYTES"),
+	}
 	MaxChannelDurationFlag = &cli.Uint64Flag{
 		Name:    "max-channel-duration",
 		Usage:   "The maximum duration of L1-blocks to keep a channel open. 0 to disable.",
@@ -175,6 +187,8 @@ var optionalFlags = []cli.Flag{
 	SubSafetyMarginFlag,
 	PollIntervalFlag,
 	MaxPendingTransactionsFlag,
+	MaxRetainedBlocksFlag,
+	MaxRetainedBytesFlag,
 	MaxChannelDurationFlag,
 	MaxL1TxSizeBytesFlag,
 	MaxBlocksPerSpanBatch,

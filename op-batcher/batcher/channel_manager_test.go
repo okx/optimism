@@ -635,12 +635,20 @@ func TestChannelManager_PruneBlocks(t *testing.T) {
 			metrics := new(metrics.TestMetrics)
 			m := NewChannelManager(l, metrics, cfg, defaultTestRollupConfig)
 			m.blocks = tc.initialQ // not adding blocks via the API so metrics may be inaccurate
+			for _, b := range m.blocks {
+				m.retainedBytes += b.Size()
+			}
 			m.blockCursor = tc.initialBlockCursor
 			initialPendingDABytes := metrics.PendingDABytes()
 			initialPendingBlocks := m.pendingBlocks()
 			if tc.expectedQ != nil {
 				m.PruneSafeBlocks(tc.numBlocksToPrune)
 				require.Equal(t, tc.expectedQ, m.blocks)
+				var expectedBytes uint64
+				for _, b := range tc.expectedQ {
+					expectedBytes += b.Size()
+				}
+				require.Equal(t, expectedBytes, m.retainedBytes)
 			} else {
 				require.Panics(t, func() { m.PruneSafeBlocks(tc.numBlocksToPrune) })
 			}

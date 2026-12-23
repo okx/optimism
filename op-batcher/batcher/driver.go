@@ -280,6 +280,13 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	if end < start {
 		return fmt.Errorf("start number is > end number %d,%d", start, end)
 	}
+	l.channelMgrMutex.Lock()
+	l.channelMgr.updateLoadingPause(&l.Config)
+	paused := l.channelMgr.loadingPaused
+	l.channelMgrMutex.Unlock()
+	if paused {
+		return nil
+	}
 
 	// we don't want to print it in the 1-block case as `loadBlockIntoState` already does
 	if end > start {
@@ -289,7 +296,7 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	var latestBlock *types.Block
 	// Add all blocks to "state"
 	for i := start; i <= end; i++ {
-		block, err := l.loadBlockIntoState(ctx, i)
+		block, paused, err := l.loadBlockIntoState(ctx, i)
 		if errors.Is(err, ErrReorg) {
 			l.Log.Warn("Found L2 reorg", "block_number", i)
 			return err
@@ -297,7 +304,12 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 			l.Log.Warn("Failed to load block into state", "err", err)
 			return err
 		}
-		latestBlock = block
+		if block != nil {
+			latestBlock = block
+		}
+		if paused {
+			break
+		}
 
 		// Large catch-up chunks can publish and update backpressure before yielding.
 		if (i-start+1)%100 == 0 {
@@ -310,6 +322,9 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 		}
 	}
 
+	if latestBlock == nil {
+		return nil // the first requested block did not fit
+	}
 	l2ref, err := derive.L2BlockToBlockRef(l.RollupConfig, latestBlock)
 	if err != nil {
 		l.Log.Warn("Invalid L2 block loaded into state", "err", err)
@@ -320,11 +335,12 @@ func (l *BatchSubmitter) loadBlocksIntoState(ctx context.Context, start, end uin
 	return nil
 }
 
-// loadBlockIntoState fetches & stores a single block into `state`. It returns the block it loaded.
-func (l *BatchSubmitter) loadBlockIntoState(ctx context.Context, blockNumber uint64) (*types.Block, error) {
+// loadBlockIntoState returns the admitted block (nil if deferred) and whether
+// to stop fetching until safe pruning frees capacity.
+func (l *BatchSubmitter) loadBlockIntoState(ctx context.Context, blockNumber uint64) (*types.Block, bool, error) {
 	l2Client, err := l.EndpointProvider.EthClient(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("getting L2 client: %w", err)
+		return nil, false, fmt.Errorf("getting L2 client: %w", err)
 	}
 
 	cCtx, cancel := context.WithTimeout(ctx, l.Config.NetworkTimeout)
@@ -332,19 +348,28 @@ func (l *BatchSubmitter) loadBlockIntoState(ctx context.Context, blockNumber uin
 
 	block, err := l2Client.BlockByNumber(cCtx, new(big.Int).SetUint64(blockNumber))
 	if err != nil {
-		return nil, fmt.Errorf("getting L2 block: %w", err)
+		return nil, false, fmt.Errorf("getting L2 block: %w", err)
 	}
 
-	l.Log.Debug("Loaded L2 block", "size", block.Size())
+	size := block.Size()
+	l.Log.Debug("Loaded L2 block", "size", size)
 
 	l.channelMgrMutex.Lock()
 	defer l.channelMgrMutex.Unlock()
-	if err := l.channelMgr.AddL2Block(block); err != nil {
-		return nil, fmt.Errorf("adding L2 block to state: %w", err)
+	m := l.channelMgr
+	// Always let AddL2Block report a detected reorg, even at the byte limit.
+	if !m.fitsRetainedBytes(l.Config.MaxRetainedBytes, size) && m.extendsTip(block) {
+		m.deferredBlockSize = size
+		m.updateLoadingPause(&l.Config)
+		return nil, true, nil
 	}
+	if err := m.AddL2Block(block); err != nil {
+		return nil, false, fmt.Errorf("adding L2 block to state: %w", err)
+	}
+	m.updateLoadingPause(&l.Config)
 
 	l.Log.Info("Added L2 block to local state", "block", eth.ToBlockID(block), "tx_count", len(block.Transactions()), "time", block.Time())
-	return block, nil
+	return block, m.loadingPaused, nil
 }
 
 func (l *BatchSubmitter) getSyncStatus(ctx context.Context) (*eth.SyncStatus, error) {
@@ -478,6 +503,9 @@ func (l *BatchSubmitter) syncAndPrune(syncStatus *eth.SyncStatus) *inclusiveBloc
 	} else {
 		l.channelMgr.PruneSafeBlocks(syncActions.blocksToPrune)
 		l.channelMgr.PruneChannels(syncActions.channelsToPrune)
+		if syncActions.blocksToPrune > 0 {
+			l.channelMgr.updateLoadingPause(&l.Config)
+		}
 	}
 	return syncActions.blocksToLoad
 }
@@ -589,7 +617,7 @@ func (l *BatchSubmitter) blockLoadingLoopWithTicks(ctx context.Context, wg *sync
 				continue
 			default:
 				l.channelMgrMutex.Lock()
-				pi.ignoreMaxChannelDuration = l.channelMgr.LastStoredBlock().Number < blocksToLoad.end
+				pi.ignoreMaxChannelDuration = !l.channelMgr.loadingPaused && l.channelMgr.LastStoredBlock().Number < blocksToLoad.end
 				l.channelMgrMutex.Unlock()
 				l.sendToThrottlingLoop(unsafeBytesUpdated) // we have increased the unsafe data. Signal the throttling loop to check if it should throttle.
 			}

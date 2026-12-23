@@ -36,6 +36,8 @@ type BatcherConfig struct {
 	NetworkTimeout         time.Duration
 	PollInterval           time.Duration
 	MaxPendingTransactions uint64
+	MaxRetainedBlocks      uint64
+	MaxRetainedBytes       uint64
 
 	// UseAltDA is true if the rollup config has a DA challenge address so the batcher
 	// will post inputs to the DA server and post commitments to blobs or calldata.
@@ -105,6 +107,8 @@ func (bs *BatcherService) initFromCLIConfig(ctx context.Context, closeApp contex
 
 	bs.PollInterval = cfg.PollInterval
 	bs.MaxPendingTransactions = cfg.MaxPendingTransactions
+	bs.MaxRetainedBlocks = cfg.MaxRetainedBlocks
+	bs.MaxRetainedBytes = cfg.MaxRetainedBytes
 	bs.MaxConcurrentDARequests = cfg.AltDA.MaxConcurrentRequests
 	bs.NetworkTimeout = cfg.TxMgrConfig.NetworkTimeout
 	bs.CheckRecentTxsDepth = cfg.CheckRecentTxsDepth

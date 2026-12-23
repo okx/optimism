@@ -113,7 +113,9 @@ func prepareChannelManagerGC(t *testing.T, scenario string, finalized chan<- str
 		return manager, n
 	case "prune_blocks_partial", "prune_blocks_all":
 		for i := 0; i < count; i++ {
-			manager.blocks.Enqueue(newGCTrackedBlock(i, finalized))
+			block := newGCTrackedBlock(i, finalized)
+			manager.blocks.Enqueue(block)
+			manager.retainedBytes += block.Size()
 		}
 		// Prune past the cursor to exercise pending-byte accounting before references are cleared.
 		manager.blockCursor = 1
