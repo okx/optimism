@@ -1,10 +1,13 @@
 package batcher
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"slices"
+	"sync"
 
 	"github.com/ethereum-optimism/optimism/op-batcher/metrics"
 	"github.com/ethereum-optimism/optimism/op-node/rollup"
@@ -27,7 +30,7 @@ type ChannelOutFactory func(cfg ChannelConfig, rollupCfg *rollup.Config) (derive
 // For simplicity, it only creates a single pending channel at a time & waits for
 // the channel to either successfully be submitted or timeout before creating a new
 // channel.
-// Public functions on channelManager are safe for concurrent access.
+// The submitter guards manager state with channelMgrMutex.
 type channelManager struct {
 	log         log.Logger
 	metr        metrics.Metricer
@@ -48,7 +51,8 @@ type channelManager struct {
 	// The default ChannelConfig to use for the next channel
 	defaultCfg ChannelConfig
 	// last block hash - for reorg detection
-	tip common.Hash
+	tip   common.Hash
+	reorg bool // inhibit publication between detecting a fork and Clear
 
 	// channel to write new block data to
 	currentChannel *channel
@@ -83,6 +87,7 @@ func (s *channelManager) Clear(l1OriginLastSubmittedChannel eth.BlockID) {
 	s.blockCursor = 0
 	s.l1OriginLastSubmittedChannel = l1OriginLastSubmittedChannel
 	s.tip = common.Hash{}
+	s.reorg = false
 	s.currentChannel = nil
 	s.channelQueue = nil
 
@@ -153,25 +158,24 @@ func (s *channelManager) rewindToBlock(block eth.BlockID) {
 // and removes the channel from the channelQueue, along with
 // any channels which are newer than the provided channel.
 func (s *channelManager) handleChannelInvalidated(c *channel) {
-	if len(c.ChannelBuilder.blocks) > 0 {
-		// This is usually true, but there is an edge case
-		// where a channel timed out before any blocks got added.
-		// In that case we end up with an empty frame (header only),
-		// and there are no blocks to requeue.
-		blockID := eth.ToBlockID(c.ChannelBuilder.blocks[0])
-		s.rewindToBlock(blockID)
-	} else {
-		s.log.Debug("channelManager.handleChannelInvalidated: channel had no blocks")
+	// Trim provided channel and any newer channels:
+	invalidatedChannelIdx := slices.Index(s.channelQueue, c)
+	if invalidatedChannelIdx < 0 {
+		return // already pruned
 	}
 
-	// Trim provided channel and any newer channels:
-	invalidatedChannelIdx := 0
-
-	for i := range s.channelQueue {
-		if s.channelQueue[i] == c {
-			invalidatedChannelIdx = i
-			break
+	// Safe pruning may have removed a prefix while a receipt was in flight.
+	// Skip empty channels and rewind only the remaining unsafe suffix.
+	for _, ch := range s.channelQueue[invalidatedChannelIdx:] {
+		if s.blockCursor == 0 || len(ch.blocks) == 0 {
+			continue
 		}
+		first := eth.ToBlockID(ch.blocks[0])
+		if first.Number < s.blocks[0].NumberU64() {
+			first = eth.ToBlockID(s.blocks[0])
+		}
+		s.rewindToBlock(first)
+		break
 	}
 
 	for i := invalidatedChannelIdx; i < len(s.channelQueue); i++ {
@@ -219,6 +223,14 @@ func (s *channelManager) nextTxData(channel *channel) (txData, error) {
 	return tx, nil
 }
 
+// channelPublisher holds the manager lock on entry and return. Only one
+// publisher may run at a time, including while the lock is released.
+type channelPublisher struct {
+	*channelManager
+	mu  *sync.Mutex
+	ctx context.Context
+}
+
 // TxData returns the next tx data that should be submitted to L1.
 //
 // If the current channel is
@@ -228,7 +240,13 @@ func (s *channelManager) nextTxData(channel *channel) (txData, error) {
 // It will decide whether to switch DA type automatically.
 // When switching DA type, the channelManager state will be rebuilt
 // with a new ChannelConfig.
-func (s *channelManager) TxData(l1Head eth.BlockID, isThrottling bool, pi pubInfo) (txData, error) {
+func (s *channelPublisher) TxData(l1Head eth.BlockID, isThrottling bool, pi pubInfo) (txData, error) {
+	if s.reorg {
+		return emptyTxData, ErrReorg
+	}
+	if err := s.ctx.Err(); err != nil {
+		return emptyTxData, err
+	}
 	channel, err := s.getReadyChannel(l1Head, pi)
 	if err != nil {
 		return emptyTxData, err
@@ -280,6 +298,15 @@ type pubInfo struct {
 	ignoreMaxChannelDuration bool
 }
 
+func (s *channelManager) firstWithTxData() *channel {
+	for _, ch := range s.channelQueue {
+		if ch.HasTxData() {
+			return ch
+		}
+	}
+	return nil
+}
+
 // getReadyChannel returns the next channel ready to submit data, or an error.
 // It will create a new channel if necessary.
 // If there is no data ready to send, it adds blocks from the block queue
@@ -288,7 +315,7 @@ type pubInfo struct {
 // there is no channel with txData
 // If forcePublish is true, it will force close channels and
 // generate frames for them.
-func (s *channelManager) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*channel, error) {
+func (s *channelPublisher) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*channel, error) {
 	if pi.forcePublish && s.currentChannel != nil && s.currentChannel.TotalFrames() == 0 {
 		s.log.Info("Force-closing channel and creating frames", "channel_id", s.currentChannel.ID())
 		s.currentChannel.Close()
@@ -297,14 +324,7 @@ func (s *channelManager) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*chann
 		}
 	}
 
-	var firstWithTxData *channel
-	for _, ch := range s.channelQueue {
-		if ch.HasTxData() {
-			firstWithTxData = ch
-			break
-		}
-	}
-
+	firstWithTxData := s.firstWithTxData()
 	dataPending := firstWithTxData != nil
 	s.log.Debug("Requested tx data", "l1Head", l1Head, "txdata_pending", dataPending, "blocks_pending", s.blocks.Len())
 
@@ -350,8 +370,9 @@ func (s *channelManager) getReadyChannel(l1Head eth.BlockID, pi pubInfo) (*chann
 		return nil, err
 	}
 
-	if s.currentChannel.HasTxData() {
-		return s.currentChannel, nil
+	// A failure during the build may have rewound an earlier channel.
+	if ch := s.firstWithTxData(); ch != nil {
+		return ch, nil
 	}
 
 	return nil, io.EOF
@@ -408,65 +429,118 @@ func (s *channelManager) registerL1Block(l1Head eth.BlockID) {
 	)
 }
 
-// processBlocks adds blocks from the blocks queue to the current channel until
-// either the queue got exhausted or the channel is full.
-func (s *channelManager) processBlocks() error {
-	var (
-		blocksAdded int
-		_chFullErr  *ChannelFullError // throw away, just for type checking
-		latestL2ref eth.L2BlockRef
-	)
-
-	defer func() {
-		s.blockCursor += blocksAdded
-
-		s.metr.RecordL2BlocksAdded(latestL2ref,
-			blocksAdded,
-			s.pendingBlocks(),
-			s.currentChannel.InputBytes(),
-			s.currentChannel.ReadyBytes())
-		s.log.Debug("Added blocks to channel",
-			"blocks_added", blocksAdded,
-			"blocks_pending", s.pendingBlocks(),
-			"channel_full", s.currentChannel.IsFull(),
-			"input_bytes", s.currentChannel.InputBytes(),
-			"ready_bytes", s.currentChannel.ReadyBytes(),
-		)
+// build transfers the encoder to a private builder. Only immutable block
+// contents cross the unlock. Neither queue shares writable storage with the
+// manager. Receipts still own the live frame cursor and may tighten timeout.
+// A nil block means output frames (including a potentially expensive Close).
+func (s *channelPublisher) build(block *SizedBlock) (*derive.L1BlockInfo, error) {
+	ch := s.currentChannel
+	live := ch.ChannelBuilder
+	work := *live
+	work.blocks = nil
+	work.frames = nil
+	live.co = nil
+	var info *derive.L1BlockInfo
+	var err error
+	func() {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		if block != nil {
+			info, err = work.AddBlock(*block)
+		} else {
+			err = work.OutputFrames()
+		}
 	}()
 
-	for i := s.blockCursor; ; i++ {
-		block, ok := s.blocks.PeekN(i)
-		if !ok {
+	// Clear, pruning and timeout invalidation never reinstall a removed
+	// channel. A prefix prune can shift the cursor, so validate by identity.
+	if s.currentChannel != ch {
+		return nil, io.EOF
+	}
+	if s.reorg {
+		s.handleChannelInvalidated(ch)
+		return nil, ErrReorg
+	}
+	if len(live.blocks) > 0 && s.blockCursor == 0 {
+		// All previously accepted blocks became safe during close or add.
+		s.handleChannelInvalidated(ch)
+		return nil, io.EOF
+	}
+	// An encoder cannot undo an interrupted write. Rebuild unpublished
+	// channels on cancellation. Keep previously sent frames retryable.
+	if cancel := s.ctx.Err(); cancel != nil && live.TotalFrames() == 0 {
+		s.handleChannelInvalidated(ch)
+		return nil, cancel
+	}
+	var full *ChannelFullError
+	if err != nil && (block == nil || !errors.As(err, &full)) {
+		s.handleChannelInvalidated(ch)
+		return nil, err
+	}
+	if block != nil {
+		next, ok := s.blocks.PeekN(s.blockCursor)
+		if !ok || next.Block != block.Block {
+			// The block being encoded was itself pruned.
+			s.handleChannelInvalidated(ch)
+			return nil, io.EOF
+		}
+	}
+	work.frameCursor = live.frameCursor
+	if live.timeout != 0 {
+		work.updateTimeout(live.timeout, live.timeoutReason)
+	}
+	work.blocks = append(live.blocks, work.blocks...)
+	work.frames = append(live.frames, work.frames...)
+	*live = work
+	return info, err
+}
+
+// processBlocks processes the pending prefix at entry. Later appends remain
+// queued for the next pass. Commit each block and its metrics together.
+func (s *channelPublisher) processBlocks() error {
+	ch := s.currentChannel
+	var added int
+	var latest eth.L2BlockRef
+	for remaining := s.pendingBlocks(); remaining > 0; remaining-- {
+		if err := s.ctx.Err(); err != nil {
+			return err
+		}
+		block := s.blocks[s.blockCursor]
+		info, err := s.build(&block)
+		var full *ChannelFullError
+		if errors.As(err, &full) {
 			break
 		}
-
-		l1info, err := s.currentChannel.AddBlock(block)
-		if errors.As(err, &_chFullErr) {
-			// current block didn't get added because channel is already full
-			break
-		} else if err != nil {
-			return fmt.Errorf("adding block[%d] to channel builder: %w", i, err)
+		if err == io.EOF || errors.Is(err, ErrReorg) {
+			return err
 		}
-		s.log.Debug("Added block to channel", "id", s.currentChannel.ID(), "block", eth.ToBlockID(block))
-
-		blocksAdded += 1
-		latestL2ref = l2BlockRefFromBlockAndL1Info(block.Block, l1info)
+		if err != nil {
+			return fmt.Errorf("adding block[%d] to channel builder: %w", s.blockCursor, err)
+		}
+		s.blockCursor++
+		added++
+		latest = l2BlockRefFromBlockAndL1Info(block.Block, info)
 		s.metr.RecordL2BlockInChannel(block.RawSize(), block.EstimatedDABytes())
-		// current block got added but channel is now full
-		if s.currentChannel.IsFull() {
+		s.log.Debug("Added block to channel", "id", ch.ID(), "block", eth.ToBlockID(block))
+		if ch.IsFull() {
 			break
 		}
 	}
+	s.metr.RecordL2BlocksAdded(latest, added, s.pendingBlocks(), ch.InputBytes(), ch.ReadyBytes())
 	return nil
 }
 
 // outputFrames generates frames for the current channel, and computes and logs the compression ratio
-func (s *channelManager) outputFrames() error {
-	if err := s.currentChannel.OutputFrames(); err != nil {
+func (s *channelPublisher) outputFrames() error {
+	_, err := s.build(nil)
+	if err == io.EOF || errors.Is(err, ErrReorg) {
+		return err
+	}
+	if err != nil {
 		return fmt.Errorf("creating frames with channel builder: %w", err)
 	}
 	if !s.currentChannel.IsFull() {
-		return nil
+		return s.ctx.Err()
 	}
 
 	inBytes, outBytes := s.currentChannel.InputBytes(), s.currentChannel.OutputBytes()
@@ -502,7 +576,7 @@ func (s *channelManager) outputFrames() error {
 
 	s.currentChannel.ChannelBuilder.co.DiscardCompressor() // Free up memory by discarding the compressor
 
-	return nil
+	return s.ctx.Err()
 }
 
 // AddL2Block adds an L2 block to the internal blocks queue. It returns ErrReorg
@@ -510,6 +584,7 @@ func (s *channelManager) outputFrames() error {
 // blocks were added yet, the parent hash check is skipped.
 func (s *channelManager) AddL2Block(block *types.Block) error {
 	if s.tip != (common.Hash{}) && s.tip != block.ParentHash() {
+		s.reorg = true
 		return ErrReorg
 	}
 
@@ -546,7 +621,7 @@ func (s *channelManager) PruneSafeBlocks(num int) {
 		// This may happen if a previous batcher instance build a channel with that block
 		// which was confirmed _after_ the current batcher pulled it from the sequencer.
 		numDiscardedPendingBlocks := -1 * s.blockCursor
-		for i := 0; i < numDiscardedPendingBlocks; i++ {
+		for i := num - numDiscardedPendingBlocks; i < num; i++ {
 			s.metr.RecordPendingBlockPruned(
 				discardedBlocks[i].RawSize(),
 				discardedBlocks[i].EstimatedDABytes())
@@ -561,6 +636,9 @@ func (s *channelManager) PruneSafeBlocks(num int) {
 func (s *channelManager) PruneChannels(num int) {
 	clearCurrentChannel := false
 	for i := 0; i < num; i++ {
+		for id := range s.channelQueue[i].pendingTransactions {
+			delete(s.txChannels, id)
+		}
 		if s.channelQueue[i] == s.currentChannel {
 			clearCurrentChannel = true
 		}

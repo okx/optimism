@@ -111,6 +111,7 @@ type BatchSubmitter struct {
 	txpoolState       TxPoolState
 	txpoolBlockedBlob bool
 
+	publishMu       sync.Mutex // acquired before channelMgrMutex, never needed by receipts or loading
 	channelMgrMutex sync.Mutex // guards channelMgr and prevCurrentL1
 	channelMgr      *channelManager
 	prevCurrentL1   eth.L1BlockRef // cached CurrentL1 from the last syncStatus
@@ -447,22 +448,19 @@ func (l *BatchSubmitter) tryPublishSignal(c chan pubInfo, value pubInfo) {
 	}
 }
 
-// setTxPoolState locks the mutex, sets the parameters to the supplied ones, and release the mutex.
-func (l *BatchSubmitter) setTxPoolState(txPoolState TxPoolState, txPoolBlockedBlob bool) {
-	l.txpoolMutex.Lock()
-	l.txpoolState = txPoolState
-	l.txpoolBlockedBlob = txPoolBlockedBlob
-	l.txpoolMutex.Unlock()
-}
-
 // syncAndPrune computes actions to take based on the current sync status, prunes the channel manager state
 // and returns blocks to load.
 func (l *BatchSubmitter) syncAndPrune(syncStatus *eth.SyncStatus) *inclusiveBlockRange {
 	l.channelMgrMutex.Lock()
 	defer l.channelMgrMutex.Unlock()
 
-	// Decide appropriate actions
-	syncActions, outOfSync := computeSyncActions(*syncStatus, l.prevCurrentL1, l.channelMgr.blocks, l.channelMgr.channelQueue, l.Log)
+	// An in-flight first block has no committed LatestL2 yet. Don't let a
+	// routine sync prune its channel as if block zero had become safe.
+	channels := l.channelMgr.channelQueue
+	if ch := l.channelMgr.currentChannel; ch != nil && ch.co == nil && len(ch.blocks) == 0 {
+		channels = channels[:len(channels)-1]
+	}
+	syncActions, outOfSync := computeSyncActions(*syncStatus, l.prevCurrentL1, l.channelMgr.blocks, channels, l.Log)
 
 	if outOfSync {
 		// If the sequencer is out of sync
@@ -606,16 +604,18 @@ func (l *BatchSubmitter) receiptsLoop(wg *sync.WaitGroup, receiptsCh chan txmgr.
 	defer wg.Done()
 	l.Log.Info("Starting receipts processing loop")
 	for r := range receiptsCh {
+		l.txpoolMutex.Lock()
 
 		if errors.Is(r.Err, txpool.ErrAlreadyReserved) && l.txpoolState == TxpoolGood {
-			l.setTxPoolState(TxpoolBlocked, r.ID.isBlob)
+			l.txpoolState, l.txpoolBlockedBlob = TxpoolBlocked, r.ID.isBlob
 			l.Log.Warn("incompatible tx in txpool", "id", r.ID, "is_blob", r.ID.isBlob)
 		} else if r.ID.isCancel && l.txpoolState == TxpoolCancelPending {
 			// Set state to TxpoolGood even if the cancellation transaction ended in error
 			// since the stuck transaction could have cleared while we were waiting.
-			l.setTxPoolState(TxpoolGood, l.txpoolBlockedBlob)
+			l.txpoolState = TxpoolGood
 			l.Log.Info("txpool may no longer be blocked", "err", r.Err)
 		}
+		l.txpoolMutex.Unlock()
 		l.Log.Info("Handling receipt", "id", r.ID)
 		l.handleReceipt(r)
 	}
@@ -889,6 +889,15 @@ func (l *BatchSubmitter) clearState(ctx context.Context) {
 	}
 }
 
+func (l *BatchSubmitter) nextTxData(ctx context.Context, head eth.BlockID, throttling bool, pi pubInfo) (txData, error) {
+	l.publishMu.Lock()
+	defer l.publishMu.Unlock()
+	l.channelMgrMutex.Lock()
+	defer l.channelMgrMutex.Unlock()
+	p := channelPublisher{l.channelMgr, &l.channelMgrMutex, ctx}
+	return p.TxData(head, throttling, pi)
+}
+
 // publishTxToL1 submits a single state tx to the L1
 func (l *BatchSubmitter) publishTxToL1(ctx context.Context, queue *txmgr.Queue[txRef], receiptsCh chan txmgr.TxReceipt[txRef], daGroup *errgroup.Group, pi pubInfo) error {
 	// send all available transactions
@@ -902,9 +911,7 @@ func (l *BatchSubmitter) publishTxToL1(ctx context.Context, queue *txmgr.Queue[t
 	_, params := l.throttleController.Load()
 	// Collect next transaction data. This pulls data out of the channel, so we need to make sure
 	// to put it back if ever da or txmgr requests fail, by calling l.recordFailedDARequest/recordFailedTx.
-	l.channelMgrMutex.Lock()
-	txdata, err := l.channelMgr.TxData(l1tip.ID(), params.IsThrottling(), pi)
-	l.channelMgrMutex.Unlock()
+	txdata, err := l.nextTxData(ctx, l1tip.ID(), params.IsThrottling(), pi)
 
 	if err == io.EOF {
 		l.Log.Trace("No transaction data available")
@@ -914,6 +921,12 @@ func (l *BatchSubmitter) publishTxToL1(ctx context.Context, queue *txmgr.Queue[t
 		return err
 	}
 
+	// A receipt may have blocked the txpool during compression. Keep the
+	// frames retryable if nonce cancellation has taken priority.
+	if ctx.Err() != nil || !l.checkTxpool(queue, receiptsCh) {
+		l.recordFailedDARequest(txdata.ID(), nil)
+		return io.EOF
+	}
 	if err = l.sendTransaction(txdata, queue, receiptsCh, daGroup); err != nil {
 		return fmt.Errorf("BatchSubmitter.sendTransaction failed: %w", err)
 	}

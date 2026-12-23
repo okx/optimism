@@ -13,7 +13,8 @@ import (
 // channel is a lightweight wrapper around a ChannelBuilder which keeps track of pending
 // and confirmed transactions for a single channel.
 type channel struct {
-	*ChannelBuilder // pending channel builder
+	*ChannelBuilder                  // pending channel builder
+	id              derive.ChannelID // remains available while the publisher owns co
 
 	log  log.Logger
 	metr metrics.Metricer
@@ -30,6 +31,7 @@ func newChannel(log log.Logger, metr metrics.Metricer, cfg ChannelConfig, rollup
 	cb := NewChannelBuilderWithChannelOut(log, cfg, rollupCfg, latestL1OriginBlockNum, channelOut)
 	return &channel{
 		ChannelBuilder:        cb,
+		id:                    channelOut.ID(),
 		log:                   log,
 		metr:                  metr,
 		cfg:                   cfg,
@@ -38,6 +40,8 @@ func newChannel(log log.Logger, metr metrics.Metricer, cfg ChannelConfig, rollup
 		minInclusionBlock:     math.MaxUint64,
 	}
 }
+
+func (c *channel) ID() derive.ChannelID { return c.id }
 
 // TxFailed records a transaction as failed. It will attempt to resubmit the data
 // in the failed transaction.
@@ -103,7 +107,7 @@ func (c *channel) isTimedOut() bool {
 
 // isFullySubmitted returns true if the channel has been fully submitted (all transactions are confirmed).
 func (c *channel) isFullySubmitted() bool {
-	return c.IsFull() && len(c.pendingTransactions)+c.PendingFrames() == 0
+	return c.co != nil && c.IsFull() && len(c.pendingTransactions)+c.PendingFrames() == 0
 }
 
 func (c *channel) noneSubmitted() bool {

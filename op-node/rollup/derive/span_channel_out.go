@@ -25,6 +25,11 @@ type SpanChannelOut struct {
 	// lastCompressedRLPSize tracks the *uncompressed* size of the last RLP buffer that was compressed
 	// it is used to measure the growth of the RLP buffer when adding a new batch to optimize compression
 	lastCompressedRLPSize int
+	// compressedActive means the compressor holds the finalized encoding of
+	// activeRLP. Size alone cannot identify a buffer after a span rewrite.
+	compressedActive bool
+	// At most one previous, below-target output for an exact rollback.
+	rollback []byte
 	// the compressor for the channel
 	compressor      ChannelCompressor
 	compressionAlgo CompressionAlgo
@@ -125,6 +130,8 @@ func (co *SpanChannelOut) DiscardCompressor() {
 		return
 	}
 	co.finalInputBytes = co.InputBytes()
+	co.rollback = nil
+	co.compressedActive = false
 	co.compressor = nil
 	co.rlp = [2]*bytes.Buffer{{}, {}}
 	co.resetSpanBatch()
@@ -148,6 +155,8 @@ func (co *SpanChannelOut) Reset() error {
 	co.rlp[0].Reset()
 	co.rlp[1].Reset()
 	co.lastCompressedRLPSize = 0
+	co.compressedActive = false
+	co.rollback = nil
 	co.compressor.Reset()
 	co.resetSpanBatch()
 	// setting the new randomID is the only part of the reset that can fail
@@ -191,7 +200,7 @@ func (co *SpanChannelOut) AddBlock(rollupCfg *rollup.Config, block *types.Block)
 
 // addSingularBatch adds a SingularBatch to the channel, compressing the data if necessary.
 // if the new batch would make the channel exceed the target size, the last batch is reverted,
-// and the compression happens on the previous RLP buffer instead
+// and the previous compressed output is restored or rebuilt
 // if the input is too small to need compression, data is accumulated but not compressed
 func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) error {
 	// sentinel error for closed or full channel
@@ -216,6 +225,8 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	// switch to the other buffer and truncate it for new use
 	// (the RLP buffer which is being made inactive holds the RLP encoded span batch(es)
 	// just before the new batch was added)
+	previousCompressed := co.compressedActive
+	co.compressedActive = false
 	co.swapRLP()
 	active := co.activeRLP()
 	active.Truncate(co.sealedRLPBytes)
@@ -231,8 +242,9 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 	if active.Len() > int(maxRLPBytesPerChannel) {
 
 		// if active size exceeds MaxRLPBytesPerChannel we revert the last batch
-		// by switching the RLP buffer and doing a fresh compression
+		// without disturbing an already finalized previous output
 		co.swapRLP()
+		co.compressedActive = previousCompressed
 		if err = co.compress(); err != nil {
 			return err
 		}
@@ -247,6 +259,11 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 		return nil
 	}
 
+	// The size probe resets the compressor. Save its bytes only when they
+	// encode exactly the preceding state, never an older skipped prefix.
+	if previousCompressed {
+		co.rollback = append(co.rollback[:0], co.compressor.GetCompressed().Bytes()...)
+	}
 	// we must compress the data to check if we've met or exceeded the target size
 	if err = co.compress(); err != nil {
 		return err
@@ -265,8 +282,16 @@ func (co *SpanChannelOut) addSingularBatch(batch *SingularBatch, seqNum uint64) 
 		}
 
 		// if there is more than one batch in the channel, we revert the last batch
-		// by switching the RLP buffer and doing a fresh compression
+		// while retaining the full error from the rejected candidate.
 		co.swapRLP()
+		if previousCompressed {
+			out := co.compressor.GetCompressed()
+			out.Reset()
+			_, _ = out.Write(co.rollback)
+			co.lastCompressedRLPSize = co.activeRLP().Len()
+			return err
+		}
+		co.compressedActive = false
 		if cerr := co.compress(); cerr != nil {
 			return cerr
 		}
@@ -298,6 +323,9 @@ func (co *SpanChannelOut) ensureOpenSpanBatch() {
 // compress compresses the active RLP buffer and checks if the compressed data is over the target size.
 // it resets all the compression buffers because Span Batches aren't meant to be compressed incrementally.
 func (co *SpanChannelOut) compress() error {
+	if co.compressedActive {
+		return nil
+	}
 	co.compressor.Reset()
 	// we write Bytes() of the active RLP to the compressor, so the active RLP's
 	// buffer is not advanced as a ReadWriter, making it possible to later use
@@ -306,10 +334,11 @@ func (co *SpanChannelOut) compress() error {
 	if _, err := co.compressor.Write(rlpBytes); err != nil {
 		return err
 	}
-	co.lastCompressedRLPSize = len(rlpBytes)
 	if err := co.compressor.Close(); err != nil {
 		return err
 	}
+	co.lastCompressedRLPSize = len(rlpBytes)
+	co.compressedActive = true
 	co.checkFull()
 	return nil
 }

@@ -5,6 +5,7 @@ import (
 	"io"
 	"math/big"
 	"math/rand"
+	"sync"
 	"testing"
 	"time"
 
@@ -23,6 +24,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func testPublisher(t *testing.T, m *channelManager) *channelPublisher {
+	mu := new(sync.Mutex)
+	mu.Lock()
+	t.Cleanup(mu.Unlock)
+	return &channelPublisher{m, mu, t.Context()}
+}
 
 func channelManagerTestConfig(maxFrameSize uint64, batchType uint) ChannelConfig {
 	cfg := ChannelConfig{
@@ -96,7 +104,7 @@ func ChannelManagerReturnsErrReorgWhenDrained(t *testing.T, batchType uint) {
 	log := testlog.Logger(t, log.LevelCrit)
 	cfg := channelManagerTestConfig(120_000, batchType)
 	cfg.CompressorConfig.TargetOutputSize = 1 // full on first block
-	m := NewChannelManager(log, metrics.NoopMetrics, cfg, &rollup.Config{})
+	m := testPublisher(t, NewChannelManager(log, metrics.NoopMetrics, cfg, &rollup.Config{}))
 	m.Clear(eth.BlockID{})
 
 	a := newMiniL2Block(0)
@@ -125,7 +133,7 @@ func ChannelManager_Clear(t *testing.T, batchType uint) {
 	// clearing confirmed transactions, and resetting the pendingChannels map
 	cfg.ChannelTimeout = 10
 	cfg.InitRatioCompressor(1, derive.Zlib)
-	m := NewChannelManager(log, metrics.NewMetrics("test"), cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(log, metrics.NewMetrics("test"), cfg, defaultTestRollupConfig))
 
 	// Channel Manager state should be empty by default
 	require.Empty(m.blocks)
@@ -201,7 +209,7 @@ func ChannelManager_TxResend(t *testing.T, batchType uint) {
 	log := testlog.Logger(t, log.LevelError)
 	cfg := channelManagerTestConfig(120_000, batchType)
 	cfg.CompressorConfig.TargetOutputSize = 1 // full on first block
-	m := NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 	m.Clear(eth.BlockID{})
 
 	a := derivetest.RandomL2BlockWithChainId(rng, 4, defaultTestRollupConfig.L2ChainID)
@@ -328,7 +336,7 @@ func TestChannelManager_IgnoreMaxChannelDuration(t *testing.T) {
 	cfg.MaxChannelDuration = 20
 	cfg.InitNoneCompressor()
 
-	m := NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 
 	// Seed channel manager with blocks
 	rng := rand.New(rand.NewSource(99))
@@ -398,7 +406,7 @@ func TestChannelManager_TxData(t *testing.T) {
 			cfg := newFakeDynamicEthChannelConfig(l, 1000)
 
 			cfg.chooseBlobs = tc.chooseBlobsWhenChannelCreated
-			m := NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+			m := testPublisher(t, NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 			require.Equal(t, tc.chooseBlobsWhenChannelCreated, m.defaultCfg.UseBlobs)
 
 			// Seed channel manager with a block
@@ -451,7 +459,7 @@ func TestChannelManager_handleChannelInvalidated(t *testing.T) {
 	l := testlog.Logger(t, log.LevelDebug)
 	cfg := channelManagerTestConfig(100, derive.SingularBatchType)
 	metrics := new(metrics.TestMetrics)
-	m := NewChannelManager(l, metrics, cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(l, metrics, cfg, defaultTestRollupConfig))
 
 	// Seed channel manager with blocks
 	rng := rand.New(rand.NewSource(99))
@@ -746,7 +754,7 @@ func TestChannelManager_TxData_ForcePublish(t *testing.T) {
 
 	l := testlog.Logger(t, log.LevelCrit)
 	cfg := newFakeDynamicEthChannelConfig(l, 1000)
-	m := NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(l, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 
 	// Seed channel manager with a block
 	rng := rand.New(rand.NewSource(99))
@@ -855,7 +863,7 @@ func TestChannelManagerUnsafeBytes(t *testing.T) {
 			panic("unknown batch type")
 		}
 
-		manager := NewChannelManager(log.New(), metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+		manager := testPublisher(t, NewChannelManager(log.New(), metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 
 		for _, block := range tc.blocks {
 			require.NoError(t, manager.AddL2Block(block))
@@ -1061,7 +1069,7 @@ func TestChannelManager_SingleBlockBiggerThanMaxFrameSize(t *testing.T) {
 			// Use an extremely low frame size that will definitely not be enough for the random block
 			cfg := channelManagerTestConfig(derive.FrameV0OverHeadSize, derive.SingularBatchType)
 			cfg.InitShadowCompressor(ca)
-			m := NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+			m := testPublisher(t, NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 			require.NoError(m.AddL2Block(a))
 
 			// Make sure there is a channel
@@ -1091,7 +1099,7 @@ func TestChannelManager_SingleBlockBiggerThanMaxFrameSize(t *testing.T) {
 func TestChannelManager_getReadyChannel_NilChannel(t *testing.T) {
 	log := testlog.Logger(t, log.LevelCrit)
 	cfg := channelManagerTestConfig(120_000, derive.SingularBatchType)
-	m := NewChannelManager(log, metrics.NoopMetrics, cfg, &rollup.Config{})
+	m := testPublisher(t, NewChannelManager(log, metrics.NoopMetrics, cfg, &rollup.Config{}))
 	m.Clear(eth.BlockID{})
 
 	require.Nil(t, m.currentChannel, "currentChannel should be nil after Clear()")

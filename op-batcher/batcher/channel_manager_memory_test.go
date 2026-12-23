@@ -86,7 +86,7 @@ func runMemoryTest(t *testing.T, batchType uint, compressorType string, compress
 	setupCompressor(&cfg, compressionAlgo)
 
 	// Use the existing default test rollup config to ensure chain IDs match
-	m := NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig)
+	m := testPublisher(t, NewChannelManager(log, metrics.NoopMetrics, cfg, defaultTestRollupConfig))
 	m.Clear(eth.BlockID{})
 
 	// Measure initial memory
