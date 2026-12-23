@@ -19,6 +19,7 @@ alloy-evm = { workspace = true }
 alloy-eips = { workspace = true }
 alloy-consensus = { workspace = true }
 alloy-primitives = { workspace = true }
+alloy-sol-types = { workspace = true }
 
 alloy-op-hardforks.workspace = true
 op-alloy = { workspace = true, features = ["consensus"] }
@@ -29,8 +30,12 @@ op-alloy = { workspace = true, features = ["consensus"] }
 # every build shape, including `--no-default-features`, the full OP node and the Kona/FPVM client.
 revm = { workspace = true, features = ["optional_no_base_fee"] }
 op-revm = { workspace = true }
+# X Layer prototype: ML-DSA-65 verification (FIPS 204), portable backend only.
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa65"] }
 
 thiserror = { workspace = true }
+
+slh-dsa = { workspace = true }
 
 auto_impl = { workspace = true }
 
@@ -38,12 +43,15 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 alloy-hardforks = { workspace = true }
+criterion = { workspace = true }
+serde_json = { workspace = true, features = ["std"] }
 test-case.workspace = true
 
 [features]
 default = ["std"]
 std = [
 	"alloy-primitives/std",
+	"alloy-sol-types/std",
 	"revm/std",
 	"alloy-evm/std",
 	"op-revm/std",
@@ -63,3 +71,11 @@ arbitrary = [
 	"op-alloy/arbitrary",
 	"revm/arbitrary",
 ]
+
+[[bench]]
+name = "xlayer_slh_dsa"
+harness = false
+
+[[bench]]
+name = "xlayer_ml_dsa"
+harness = false

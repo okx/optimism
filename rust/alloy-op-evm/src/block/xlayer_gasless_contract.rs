@@ -21,18 +21,8 @@ use alloy_consensus::Transaction;
 use alloy_eips::eip4788::SYSTEM_ADDRESS;
 use alloy_evm::{Evm, block::BlockExecutionError};
 use alloy_primitives::{Address, Bytes, address};
+use op_revm::xlayer_config::{XLAYER_MAINNET_CHAIN_ID, XLAYER_TESTNET_CHAIN_ID};
 use revm::context_interface::result::{ExecutionResult, Output};
-
-/// X Layer devnet chain id as specified in the published `genesis.json`.
-///
-/// Devnet is the `_` catch-all arm in [`xlayer_gasless_contract`], so this id is not matched
-/// explicitly; it is kept for documentation/reference.
-#[allow(dead_code)]
-const XLAYER_DEVNET_CHAIN_ID: u64 = 195;
-/// X Layer testnet chain id from the published `genesis-testnet.json`.
-const XLAYER_TESTNET_CHAIN_ID: u64 = 1952;
-/// X Layer mainnet chain id as specified in the published `genesis.json`.
-const XLAYER_MAINNET_CHAIN_ID: u64 = 196;
 
 /// `XLayer` devnet (chain id 195) gasless whitelist address.
 ///
