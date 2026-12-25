@@ -421,6 +421,51 @@ fn disabled_sender_is_rejected_before_execution() {
 }
 
 #[test]
+fn eip3607_exemption_skips_sender_policy_without_affecting_next_transaction() {
+    let state = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let target = Address::repeat_byte(0xee);
+    // Return 42 to prove that target bytecode executes.
+    let mut db = verifier_db(state, target, hex!("602a60005260206000f3").to_vec());
+    let mut delegation = hex!("ef0100").to_vec();
+    delegation.extend_from_slice(DELEGATE.as_slice());
+    insert_code(&mut db, SENDER, delegation);
+    let tx = call_tx(SENDER, 0, target, vec![]);
+    let mut evm = OpEvmFactory::<OpTx>::default().create_evm(db, env(XLAYER_DEVNET_CHAIN_ID));
+
+    evm.ctx_mut().cfg.disable_eip3607 = true;
+    assert_eq!(U256::from_be_slice(&output(evm.transact_raw(tx.clone()))), U256::from(42));
+
+    evm.ctx_mut().cfg.disable_eip3607 = false;
+    let err = evm.transact_raw(tx).expect_err("real transaction must reject disabled sender");
+    assert!(err.to_string().contains("eoa sign disabled"), "unexpected error: {err}");
+}
+
+#[test]
+fn eip3607_exemption_keeps_ecrecover_policy() {
+    let state = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let mut evm =
+        OpEvmFactory::<OpTx>::default().create_evm(policy_db(state), env(XLAYER_DEVNET_CHAIN_ID));
+    evm.ctx_mut().cfg.disable_eip3607 = true;
+    let tx = call_tx(SENDER, 0, Address::with_last_byte(1), ecrecover_input());
+    assert_reverted(evm.transact_raw(tx));
+}
+
+#[test]
+fn eip3607_exemption_keeps_authority_policy() {
+    let state = PolicyState { authority_disabled: Some(AUTHORITY_CLEAN), ..POLICY_ON };
+    let mut evm =
+        OpEvmFactory::<OpTx>::default().create_evm(policy_db(state), env(XLAYER_DEVNET_CHAIN_ID));
+    evm.ctx_mut().cfg.disable_eip3607 = true;
+    let err = evm
+        .transact_raw(set_code_tx(XLAYER_DEVNET_CHAIN_ID, &[AUTHORITY_CLEAN]))
+        .expect_err("simulation must reject disabled authority");
+    assert!(
+        err.to_string().contains("eoa authorization signer disabled"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn sender_is_accepted_when_not_disabled_policy_off_or_other_chain() {
     let tx = call_tx(SENDER, 0, Address::repeat_byte(0xee), vec![]);
 

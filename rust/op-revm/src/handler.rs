@@ -147,8 +147,9 @@ where
             return Ok(());
         }
 
+        // RPC simulations skip sender authorization checks through the EIP-3607 exemption.
         let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
-            Some(config) => {
+            Some(config) if !cfg.is_eip3607_disabled() => {
                 let (_, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
                 let policy = values
                     .first()
@@ -160,7 +161,7 @@ where
                     false
                 }
             }
-            None => false,
+            _ => false,
         };
         if eoa_sign_disabled {
             return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
