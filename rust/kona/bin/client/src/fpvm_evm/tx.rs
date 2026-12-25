@@ -171,6 +171,7 @@ macro_rules! impl_from_tx {
                         enveloped_tx: Some(encoded),
                         deposit: Default::default(),
                         is_gasless: false,
+                        is_rpc_simulation: false,
                     })
                 }
             }
@@ -204,6 +205,7 @@ impl<T> FromTxWithEncoded<TxEip4844Variant<T>> for FpvmOpTx {
             enveloped_tx: Some(encoded),
             deposit: Default::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         })
     }
 }
@@ -223,7 +225,13 @@ impl FromTxWithEncoded<TxDeposit> for FpvmOpTx {
             mint: Some(tx.mint),
             is_system_transaction: tx.is_system_transaction,
         };
-        Self(OpTransaction { base, enveloped_tx: Some(encoded), deposit, is_gasless: false })
+        Self(OpTransaction {
+            base,
+            enveloped_tx: Some(encoded),
+            deposit,
+            is_gasless: false,
+            is_rpc_simulation: false,
+        })
     }
 }
 
@@ -242,6 +250,7 @@ impl FromTxWithEncoded<TxPostExec> for FpvmOpTx {
             enveloped_tx: Some(encoded),
             deposit: Default::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         })
     }
 }

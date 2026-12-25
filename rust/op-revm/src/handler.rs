@@ -147,21 +147,23 @@ where
             return Ok(());
         }
 
-        let eoa_sign_disabled = match chain.xlayer_config.as_ref() {
-            Some(config) => {
-                let (_, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
-                let policy = values
-                    .first()
-                    .map(|value| Address::from_word(*value))
-                    .filter(|address| !address.is_zero());
-                if let Some(policy) = policy {
-                    eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
-                } else {
-                    false
+        // Unsigned RPC requests supply a caller without authorizing a real transaction.
+        let eoa_sign_disabled =
+            match chain.xlayer_config.as_ref().filter(|_| !tx.is_rpc_simulation()) {
+                Some(config) => {
+                    let (_, values) = config.feature_enabled(FEATURE_EOA_SIGN_POLICY);
+                    let policy = values
+                        .first()
+                        .map(|value| Address::from_word(*value))
+                        .filter(|address| !address.is_zero());
+                    if let Some(policy) = policy {
+                        eoa_sign_disabled_at::<_, Self::Error>(journal, policy, tx.caller())?
+                    } else {
+                        false
+                    }
                 }
-            }
-            None => false,
-        };
+                None => false,
+            };
         if eoa_sign_disabled {
             return Err(InvalidTransaction::Str("eoa sign disabled".into()).into());
         }
@@ -1515,6 +1517,7 @@ mod tests {
             enveloped_tx: None, // Missing enveloped_tx for non-deposit transaction
             deposit: DepositTransactionParts::default(), // No source_hash means non-deposit
             is_gasless: false,
+            is_rpc_simulation: false,
         });
 
         let mut evm = ctx.build_op();

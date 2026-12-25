@@ -152,6 +152,10 @@ impl op_revm::transaction::OpTxTr for OpTx {
     fn is_gasless(&self) -> bool {
         self.0.is_gasless()
     }
+
+    fn is_rpc_simulation(&self) -> bool {
+        self.0.is_rpc_simulation()
+    }
 }
 
 impl FromRecoveredTx<OpTxEnvelope> for OpTx {
@@ -201,6 +205,7 @@ macro_rules! impl_from_tx {
                         enveloped_tx: Some(encoded),
                         deposit: Default::default(),
                         is_gasless: false,
+                        is_rpc_simulation: false,
                     })
                 }
             }
@@ -236,6 +241,7 @@ impl<T> FromTxWithEncoded<TxEip4844Variant<T>> for OpTx {
             enveloped_tx: Some(encoded),
             deposit: Default::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         })
     }
 }
@@ -255,7 +261,13 @@ impl FromTxWithEncoded<TxDeposit> for OpTx {
             mint: Some(tx.mint),
             is_system_transaction: tx.is_system_transaction,
         };
-        Self(OpTransaction { base, enveloped_tx: Some(encoded), deposit, is_gasless: false })
+        Self(OpTransaction {
+            base,
+            enveloped_tx: Some(encoded),
+            deposit,
+            is_gasless: false,
+            is_rpc_simulation: false,
+        })
     }
 }
 
@@ -274,6 +286,7 @@ impl FromTxWithEncoded<TxPostExec> for OpTx {
             enveloped_tx: Some(encoded),
             deposit: Default::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         })
     }
 }

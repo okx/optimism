@@ -421,6 +421,44 @@ fn disabled_sender_is_rejected_before_execution() {
 }
 
 #[test]
+fn rpc_simulation_skips_sender_policy_without_affecting_next_transaction() {
+    let state = PolicyState { sender_disabled: true, ..POLICY_ON };
+    // Store a word and return it, proving that target bytecode executes.
+    let target = Address::repeat_byte(0xee);
+    let db = verifier_db(state, target, hex!("602a60005260206000f3").to_vec());
+    let real = call_tx(SENDER, 0, target, vec![]);
+    let mut simulation = real.clone();
+    simulation.is_rpc_simulation = true;
+    let mut results = run(db, XLAYER_DEVNET_CHAIN_ID, vec![simulation, real]);
+    let bytes = output(results.remove(0));
+    assert_eq!(U256::from_be_slice(&bytes), U256::from(42));
+    let err = results.remove(0).expect_err("real transaction must still reject disabled sender");
+    assert!(err.to_string().contains("eoa sign disabled"), "unexpected error: {err}");
+}
+
+#[test]
+fn rpc_simulation_keeps_ecrecover_policy() {
+    let state = PolicyState { sender_disabled: true, ..POLICY_ON };
+    let mut tx = call_tx(SENDER, 0, Address::with_last_byte(1), ecrecover_input());
+    tx.is_rpc_simulation = true;
+    assert_reverted(run(policy_db(state), XLAYER_DEVNET_CHAIN_ID, vec![tx]).remove(0));
+}
+
+#[test]
+fn rpc_simulation_keeps_authority_policy() {
+    let state = PolicyState { authority_disabled: Some(AUTHORITY_CLEAN), ..POLICY_ON };
+    let mut tx = set_code_tx(XLAYER_DEVNET_CHAIN_ID, &[AUTHORITY_CLEAN]);
+    tx.is_rpc_simulation = true;
+    let err = run(policy_db(state), XLAYER_DEVNET_CHAIN_ID, vec![tx])
+        .remove(0)
+        .expect_err("simulation must still reject disabled authority");
+    assert!(
+        err.to_string().contains("eoa authorization signer disabled"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
 fn sender_is_accepted_when_not_disabled_policy_off_or_other_chain() {
     let tx = call_tx(SENDER, 0, Address::repeat_byte(0xee), vec![]);
 

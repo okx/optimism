@@ -50,6 +50,7 @@ where
             enveloped_tx: Some(alloy_primitives::Bytes::new()),
             deposit: Default::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         });
         Ok(CustomTxEnv::Op(op_tx).into())
     }

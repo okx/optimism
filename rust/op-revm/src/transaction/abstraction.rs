@@ -33,6 +33,11 @@ pub trait OpTxTr: Transaction {
         false
     }
 
+    /// Whether this transaction is an unsigned RPC simulation.
+    fn is_rpc_simulation(&self) -> bool {
+        false
+    }
+
     /// Returns `true` if transaction is of type [`DEPOSIT_TRANSACTION_TYPE`].
     fn is_deposit(&self) -> bool {
         self.tx_type() == DEPOSIT_TRANSACTION_TYPE
@@ -62,6 +67,10 @@ pub struct OpTransaction<T: Transaction> {
     /// `serde(default)` keeps backward compatibility.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_gasless: bool,
+    /// Internal marker for unsigned RPC calls. Skips only the EOA sender policy.
+    /// Never accepted from serialized transaction input.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub is_rpc_simulation: bool,
 }
 
 impl<T: Transaction> AsRef<T> for OpTransaction<T> {
@@ -78,6 +87,7 @@ impl<T: Transaction> OpTransaction<T> {
             enveloped_tx: None,
             deposit: DepositTransactionParts::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         }
     }
 }
@@ -96,6 +106,7 @@ impl Default for OpTransaction<TxEnv> {
             enveloped_tx: Some(vec![0x00].into()),
             deposit: DepositTransactionParts::default(),
             is_gasless: false,
+            is_rpc_simulation: false,
         }
     }
 }
@@ -230,6 +241,10 @@ impl<T: Transaction> OpTxTr for OpTransaction<T> {
     fn is_gasless(&self) -> bool {
         self.is_gasless
     }
+
+    fn is_rpc_simulation(&self) -> bool {
+        self.is_rpc_simulation
+    }
 }
 
 /// Builder for constructing [`OpTransaction`] instances
@@ -341,6 +356,7 @@ impl OpTransactionBuilder {
             enveloped_tx: self.enveloped_tx,
             deposit: self.deposit,
             is_gasless: self.is_gasless,
+            is_rpc_simulation: false,
         }
     }
 
@@ -372,6 +388,7 @@ impl OpTransactionBuilder {
             enveloped_tx: self.enveloped_tx,
             deposit: self.deposit,
             is_gasless: self.is_gasless,
+            is_rpc_simulation: false,
         })
     }
 }
@@ -401,6 +418,17 @@ mod tests {
         context_interface::Transaction,
         primitives::{Address, B256},
     };
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn rpc_simulation_marker_is_not_serialized_or_accepted_from_input() {
+        let tx = OpTransaction { is_rpc_simulation: true, ..Default::default() };
+        let mut json = serde_json::to_value(&tx).unwrap();
+        assert!(json.get("is_rpc_simulation").is_none());
+        json["is_rpc_simulation"] = serde_json::Value::Bool(true);
+        let restored: OpTransaction<TxEnv> = serde_json::from_value(json).unwrap();
+        assert!(!restored.is_rpc_simulation());
+    }
 
     #[test]
     fn test_deposit_transaction_fields() {
