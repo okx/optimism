@@ -13,9 +13,15 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// A no-gap blob pool rejects the tail while the preceding transaction is being
-// admitted. The tail must not exhaust its retry budget and cancel that predecessor.
-func TestQueueWaitForNonceGap(t *testing.T) {
+// gapAdmission delays the first nonce until the tail has exceeded the retry
+// budget. It records pool admission, rather than goroutine scheduling order.
+type gapAdmission struct {
+	attempts atomic.Int64
+	mu       sync.Mutex
+	order    []uint64
+}
+
+func newGapAdmissionHarness(t *testing.T) (*testHarness, *gapAdmission) {
 	cfg := configWithNumConfs(1)
 	cfg.WaitForNonceGap = true
 	cfg.MaxRetries = 2
@@ -24,14 +30,16 @@ func TestQueueWaitForNonceGap(t *testing.T) {
 	cfg.RebroadcastInterval.Store(0)
 	cfg.ResubmissionTimeout.Store(int64(time.Hour))
 	h := newTestHarnessWithConfig(t, cfg)
-	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-	defer cancel()
-	release := make(chan struct{})
-	accepted := make(chan struct{})
-	var releaseOnce sync.Once
-	var attempts atomic.Int64
-	var mu sync.Mutex
-	var order []uint64
+	admission := new(gapAdmission)
+	release, accepted := make(chan struct{}), make(chan struct{})
+	var releaseOnce, firstOnce, tailOnce sync.Once
+	record := func(tx *types.Transaction) {
+		admission.mu.Lock()
+		admission.order = append(admission.order, tx.Nonce())
+		admission.mu.Unlock()
+		hash := tx.Hash()
+		h.backend.mine(&hash, tx.GasFeeCap(), tx.BlobGasFeeCap())
+	}
 	h.backend.setTxSender(func(ctx context.Context, tx *types.Transaction) error {
 		if tx.Nonce() == startingNonce {
 			select {
@@ -39,13 +47,9 @@ func TestQueueWaitForNonceGap(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-			mu.Lock()
-			order = append(order, tx.Nonce())
-			mu.Unlock()
-			close(accepted)
+			firstOnce.Do(func() { record(tx); close(accepted) })
 		} else {
-			n := attempts.Add(1)
-			if n == int64(cfg.MaxRetries+4) {
+			if admission.attempts.Add(1) >= int64(cfg.MaxRetries+4) {
 				releaseOnce.Do(func() { close(release) })
 			}
 			select {
@@ -53,38 +57,82 @@ func TestQueueWaitForNonceGap(t *testing.T) {
 			default:
 				return fmt.Errorf("%w: tx nonce %d, gapped nonce %d", core.ErrNonceTooHigh, tx.Nonce(), startingNonce)
 			}
-			mu.Lock()
-			order = append(order, tx.Nonce())
-			mu.Unlock()
+			tailOnce.Do(func() { record(tx) })
 		}
-		hash := tx.Hash()
-		h.backend.mine(&hash, tx.GasFeeCap(), tx.BlobGasFeeCap())
 		return nil
 	})
+	return h, admission
+}
+
+func (a *gapAdmission) assertCompleted(t *testing.T, h *testHarness) {
+	require.Greater(t, a.attempts.Load(), int64(h.cfg.MaxRetries))
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	require.Equal(t, []uint64{startingNonce, startingNonce + 1}, a.order)
+}
+
+// The queue regression needs no KZG work. A failed tail would cancel the
+// predecessor through the real Queue and SimpleTxManager SendAsync paths.
+func TestQueueWaitForNonceGap(t *testing.T) {
+	h, admission := newGapAdmissionHarness(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
 	queue := NewQueue[int](ctx, h.mgr, 2)
 	receipts := make(chan TxReceipt[int], 2)
-	first := h.createBlobTxCandidate()
-	for len(first.Blobs) < 6 {
-		first.Blobs = append(first.Blobs, first.Blobs[0])
-	}
-	tail := h.createBlobTxCandidate()
-	tail.Blobs = append(tail.Blobs, tail.Blobs[0])
-	queue.Send(0, first, receipts)
-	queue.Send(1, tail, receipts)
+	queue.Send(0, h.createTxCandidate(), receipts)
+	queue.Send(1, h.createTxCandidate(), receipts)
 	for range 2 {
 		select {
 		case r := <-receipts:
 			require.NoError(t, r.Err)
 			require.NotNil(t, r.Receipt)
 		case <-ctx.Done():
-			t.Fatal(ctx.Err())
+			t.Fatalf("queue did not complete: attempts=%d: %v", admission.attempts.Load(), ctx.Err())
 		}
 	}
 	require.NoError(t, queue.Wait())
-	require.Greater(t, attempts.Load(), int64(cfg.MaxRetries))
-	mu.Lock()
-	defer mu.Unlock()
-	require.Equal(t, []uint64{startingNonce, startingNonce + 1}, order)
+	admission.assertCompleted(t, h)
+}
+
+// Keep real six-plus-three blob coverage, but prepare proofs before starting
+// the admission deadline. Race-instrumented KZG can exceed ten seconds on CI.
+func TestWaitForNonceGapBlobTransactions(t *testing.T) {
+	h, admission := newGapAdmissionHarness(t)
+	first := h.createBlobTxCandidate()
+	for len(first.Blobs) < 6 {
+		first.Blobs = append(first.Blobs, first.Blobs[0])
+	}
+	tail := h.createBlobTxCandidate()
+	tail.Blobs = append(tail.Blobs, tail.Blobs[0])
+	setupCtx, setupCancel := context.WithTimeout(context.Background(), time.Minute)
+	defer setupCancel()
+	tx1, err := h.mgr.prepare(setupCtx, first)
+	require.NoError(t, err)
+	tx2, err := h.mgr.prepare(setupCtx, tail)
+	require.NoError(t, err)
+	require.Len(t, tx1.BlobHashes(), 6)
+	require.Len(t, tx2.BlobHashes(), 3)
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	results := make(chan error, 2)
+	for _, tx := range []*types.Transaction{tx1, tx2} {
+		go func() {
+			receipt, err := h.mgr.sendTx(ctx, tx)
+			if err == nil && receipt == nil {
+				err = fmt.Errorf("missing receipt for nonce %d", tx.Nonce())
+			}
+			results <- err
+		}()
+	}
+	for range 2 {
+		select {
+		case err := <-results:
+			require.NoError(t, err)
+		case <-ctx.Done():
+			t.Fatalf("blob admission did not complete: attempts=%d: %v", admission.attempts.Load(), ctx.Err())
+		}
+	}
+	admission.assertCompleted(t, h)
 }
 
 func TestWaitForNonceGapCancellation(t *testing.T) {

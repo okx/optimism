@@ -12,7 +12,7 @@ Use the opt-in flag to isolate this failure trigger. The transaction manager ret
 
 The environment variable for op-batcher is `OP_BATCHER_TXMGR_WAIT_FOR_NONCE_GAP=true`.
 
-The regression uses two blob transactions carrying six and three blobs. The fake pool delays admission of the first transaction until the second has received more gap rejections than the configured retry budget. The original loop fails the second transaction and cancels the queue. The opt-in loop allows both to complete. Additional tests cover parent cancellation, send timeout, CLI parsing and the unchanged default retry limit.
+The queue regression uses lightweight transactions through the real Queue and SendAsync paths. The fake pool delays admission of the first transaction until the second has received more gap rejections than the configured retry budget. The original loop fails the second transaction and cancels the queue. The opt-in loop allows both to complete. A separate test covers real six-plus-three blob transactions, preparing their KZG proofs before starting the admission deadline. This keeps proof-generation cost outside the queue timing assertions. Additional tests cover parent cancellation, send timeout, CLI parsing and the unchanged default retry limit.
 
 ```sh
 go test ./op-service/txmgr ./op-batcher/batcher ./op-batcher/flags
