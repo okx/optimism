@@ -716,11 +716,18 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 					retryTicker = time.NewTicker(rebroadcastInterval)
 				}
 			} else if err != nil {
-				if retryCount >= m.cfg.MaxRetries {
-					m.txLogger(tx, false).Warn("Aborting transaction submission retry", "err", err, "retries", retryCount)
-					return nil, err
+				// A blob pool can reject a future nonce while earlier sends are
+				// still progressing. Failing this tail cancels its queue group,
+				// including the predecessors needed to fill the gap. In opt-in
+				// mode keep waiting, with the same pacing and send context.
+				waitingForNonce := m.cfg.WaitForNonceGap && errStringMatch(err, core.ErrNonceTooHigh)
+				if !waitingForNonce {
+					if retryCount >= m.cfg.MaxRetries {
+						m.txLogger(tx, false).Warn("Aborting transaction submission retry", "err", err, "retries", retryCount)
+						return nil, err
+					}
+					retryCount++
 				}
-				retryCount++
 				// retry immediately if RetryInterval <= 0:
 				retryTicker = time.NewTicker(max(1, m.cfg.RetryInterval))
 			}
@@ -849,7 +856,11 @@ func (m *SimpleTxManager) publishTx(ctx context.Context, tx *types.Transaction, 
 				continue
 			}
 		case errStringMatch(err, core.ErrNonceTooHigh):
-			l.Error("nonce too high", "err", err)
+			if m.cfg.WaitForNonceGap {
+				l.Debug("Waiting for earlier nonce", "err", err)
+			} else {
+				l.Error("nonce too high", "err", err)
+			}
 			m.metr.TxPublished("nonce_too_high")
 			// transient error (e.g. blob pool gapped nonce), retry
 			return tx, false, err

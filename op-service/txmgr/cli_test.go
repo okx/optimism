@@ -161,3 +161,8 @@ func TestFallbackToOsakaCellProofTimeIfKnown(t *testing.T) {
 	cellProofTime = fallbackToOsakaCellProofTimeIfKnown(big.NewInt(33), math.MaxUint64)
 	require.Equal(t, uint64(18446744073709551615), cellProofTime)
 }
+
+func TestWaitForNonceGapFlag(t *testing.T) {
+	require.False(t, configForArgs().WaitForNonceGap)
+	require.True(t, configForArgs("txmgr-test", "--txmgr.wait-for-nonce-gap").WaitForNonceGap)
+}

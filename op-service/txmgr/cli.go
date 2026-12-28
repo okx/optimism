@@ -43,6 +43,7 @@ const (
 	NetworkTimeoutFlagName             = "network-timeout"
 	RetryIntervalFlagName              = "txmgr.retry-interval"
 	MaxRetriesFlagName                 = "txmgr.max-retries"
+	WaitForNonceGapFlagName            = "txmgr.wait-for-nonce-gap"
 	TxSendTimeoutFlagName              = "txmgr.send-timeout"
 	TxNotInMempoolTimeoutFlagName      = "txmgr.not-in-mempool-timeout"
 	ReceiptQueryIntervalFlagName       = "txmgr.receipt-query-interval"
@@ -278,9 +279,14 @@ func CLIFlagsWithDefaults(envPrefix string, defaults DefaultFlagValues) []cli.Fl
 		},
 		&cli.Uint64Flag{
 			Name:    MaxRetriesFlagName,
-			Usage:   "Maximum number of times to resubmit a transaction to L1 on a transient error. Set to 0 to disable retries.",
+			Usage:   "Maximum number of times to resubmit a transaction to L1 on a transient error. Set to 0 to disable retries. Does not count nonce-too-high errors when txmgr.wait-for-nonce-gap is enabled.",
 			Value:   defaults.MaxRetries,
 			EnvVars: prefixEnvVars("TXMGR_MAX_RETRIES"),
+		},
+		&cli.BoolFlag{
+			Name:    WaitForNonceGapFlagName,
+			Usage:   "Wait for earlier nonces without consuming max-retries on nonce-too-high errors. Sending remains bounded by send-timeout and context cancellation.",
+			EnvVars: prefixEnvVars("TXMGR_WAIT_FOR_NONCE_GAP"),
 		},
 		&cli.DurationFlag{
 			Name:    TxSendTimeoutFlagName,
@@ -339,6 +345,7 @@ type CLIConfig struct {
 	NetworkTimeout             time.Duration
 	RetryInterval              time.Duration
 	MaxRetries                 uint64
+	WaitForNonceGap            bool
 	TxSendTimeout              time.Duration
 	TxNotInMempoolTimeout      time.Duration
 	AlreadyPublishedCustomErrs []string
@@ -462,6 +469,7 @@ func ReadCLIConfig(ctx cliiface.Context) CLIConfig {
 		NetworkTimeout:             ctx.Duration(NetworkTimeoutFlagName),
 		RetryInterval:              ctx.Duration(RetryIntervalFlagName),
 		MaxRetries:                 ctx.Uint64(MaxRetriesFlagName),
+		WaitForNonceGap:            ctx.Bool(WaitForNonceGapFlagName),
 		TxSendTimeout:              ctx.Duration(TxSendTimeoutFlagName),
 		TxNotInMempoolTimeout:      ctx.Duration(TxNotInMempoolTimeoutFlagName),
 		AlreadyPublishedCustomErrs: ctx.StringSlice(AlreadyPublishedCustomErrsFlagName),
@@ -547,6 +555,7 @@ func NewConfig(cfg CLIConfig, l log.Logger) (*Config, error) {
 		NetworkTimeout:             cfg.NetworkTimeout,
 		RetryInterval:              cfg.RetryInterval,
 		MaxRetries:                 cfg.MaxRetries,
+		WaitForNonceGap:            cfg.WaitForNonceGap,
 		ReceiptQueryInterval:       cfg.ReceiptQueryInterval,
 		NumConfirmations:           cfg.NumConfirmations,
 		SafeAbortNonceTooLowCount:  cfg.SafeAbortNonceTooLowCount,
@@ -653,6 +662,10 @@ type Config struct {
 	// sending a transaction if it fails with a non-fatal error (e.g. the
 	// gapped nonce error in the blob pool).
 	MaxRetries uint64
+
+	// WaitForNonceGap exempts nonce-too-high rejections from MaxRetries.
+	// Earlier transactions may still be waiting for pool admission.
+	WaitForNonceGap bool
 
 	// ReceiptQueryInterval is the interval at which the tx manager will
 	// query the backend to check for confirmations after a tx at a
