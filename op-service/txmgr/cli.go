@@ -44,6 +44,7 @@ const (
 	RetryIntervalFlagName              = "txmgr.retry-interval"
 	MaxRetriesFlagName                 = "txmgr.max-retries"
 	WaitForNonceGapFlagName            = "txmgr.wait-for-nonce-gap"
+	OrderedPublicationFlagName         = "txmgr.ordered-publication"
 	TxSendTimeoutFlagName              = "txmgr.send-timeout"
 	TxNotInMempoolTimeoutFlagName      = "txmgr.not-in-mempool-timeout"
 	ReceiptQueryIntervalFlagName       = "txmgr.receipt-query-interval"
@@ -288,6 +289,11 @@ func CLIFlagsWithDefaults(envPrefix string, defaults DefaultFlagValues) []cli.Fl
 			Usage:   "Wait for earlier nonces without consuming max-retries on nonce-too-high errors. Sending remains bounded by send-timeout and context cancellation.",
 			EnvVars: prefixEnvVars("TXMGR_WAIT_FOR_NONCE_GAP"),
 		},
+		&cli.BoolFlag{
+			Name:    OrderedPublicationFlagName,
+			Usage:   "Serialize transaction preparation and initial publication until RPC acceptance. Confirmations and rebroadcasts remain concurrent.",
+			EnvVars: prefixEnvVars("TXMGR_ORDERED_PUBLICATION"),
+		},
 		&cli.DurationFlag{
 			Name:    TxSendTimeoutFlagName,
 			Usage:   "Timeout for sending transactions. If 0 it is disabled.",
@@ -346,6 +352,7 @@ type CLIConfig struct {
 	RetryInterval              time.Duration
 	MaxRetries                 uint64
 	WaitForNonceGap            bool
+	OrderedPublication         bool
 	TxSendTimeout              time.Duration
 	TxNotInMempoolTimeout      time.Duration
 	AlreadyPublishedCustomErrs []string
@@ -470,6 +477,7 @@ func ReadCLIConfig(ctx cliiface.Context) CLIConfig {
 		RetryInterval:              ctx.Duration(RetryIntervalFlagName),
 		MaxRetries:                 ctx.Uint64(MaxRetriesFlagName),
 		WaitForNonceGap:            ctx.Bool(WaitForNonceGapFlagName),
+		OrderedPublication:         ctx.Bool(OrderedPublicationFlagName),
 		TxSendTimeout:              ctx.Duration(TxSendTimeoutFlagName),
 		TxNotInMempoolTimeout:      ctx.Duration(TxNotInMempoolTimeoutFlagName),
 		AlreadyPublishedCustomErrs: ctx.StringSlice(AlreadyPublishedCustomErrsFlagName),
@@ -556,6 +564,7 @@ func NewConfig(cfg CLIConfig, l log.Logger) (*Config, error) {
 		RetryInterval:              cfg.RetryInterval,
 		MaxRetries:                 cfg.MaxRetries,
 		WaitForNonceGap:            cfg.WaitForNonceGap,
+		OrderedPublication:         cfg.OrderedPublication,
 		ReceiptQueryInterval:       cfg.ReceiptQueryInterval,
 		NumConfirmations:           cfg.NumConfirmations,
 		SafeAbortNonceTooLowCount:  cfg.SafeAbortNonceTooLowCount,
@@ -666,6 +675,10 @@ type Config struct {
 	// WaitForNonceGap exempts nonce-too-high rejections from MaxRetries.
 	// Earlier transactions may still be waiting for pool admission.
 	WaitForNonceGap bool
+
+	// OrderedPublication serializes preparation and initial publication until
+	// the RPC accepts the transaction. Confirmation and rebroadcast remain parallel.
+	OrderedPublication bool
 
 	// ReceiptQueryInterval is the interval at which the tx manager will
 	// query the backend to check for confirmations after a tx at a

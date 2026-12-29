@@ -166,3 +166,10 @@ func TestWaitForNonceGapFlag(t *testing.T) {
 	require.False(t, configForArgs().WaitForNonceGap)
 	require.True(t, configForArgs("txmgr-test", "--txmgr.wait-for-nonce-gap").WaitForNonceGap)
 }
+
+func TestOrderedPublicationFlag(t *testing.T) {
+	require.False(t, configForArgs().OrderedPublication)
+	require.True(t, configForArgs("txmgr-test", "--txmgr.ordered-publication").OrderedPublication)
+	t.Setenv("TEST__TXMGR_ORDERED_PUBLICATION", "true")
+	require.True(t, configForArgs("txmgr-test").OrderedPublication)
+}

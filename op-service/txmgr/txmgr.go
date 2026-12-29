@@ -89,6 +89,8 @@ type TxManager interface {
 	// management and gas estimation happen prior to the method returning. This allows callers
 	// that rely on predictable nonces to send multiple transactions in parallel while preserving
 	// the order of nonce increments.
+	// OrderedPublication can additionally block preparation until the previous
+	// transaction has been accepted by the RPC. It does not wait for confirmation.
 	SendAsync(ctx context.Context, candidate TxCandidate, ch chan SendResponse)
 
 	// ChainID returns the chain this tx-manager is connected to
@@ -165,6 +167,10 @@ type SimpleTxManager struct {
 	nonce     *uint64
 	nonceLock sync.RWMutex
 
+	// publicationGate covers preparation as well as first publication so its
+	// acquisition order is also the nonce allocation order.
+	publicationGate chan struct{}
+
 	pending atomic.Int64
 
 	closed atomic.Bool
@@ -186,12 +192,13 @@ func NewSimpleTxManagerFromConfig(name string, l log.Logger, m metrics.TxMetrice
 	}
 
 	mgr := &SimpleTxManager{
-		chainID: conf.ChainID,
-		name:    name,
-		cfg:     conf,
-		backend: conf.Backend,
-		l:       l.New("service", name),
-		metr:    m,
+		chainID:         conf.ChainID,
+		name:            name,
+		cfg:             conf,
+		backend:         conf.Backend,
+		l:               l.New("service", name),
+		metr:            m,
+		publicationGate: make(chan struct{}, 1),
 	}
 
 	// Initialize the BlobTipOracle if BTOConfig is provided
@@ -318,12 +325,18 @@ func (m *SimpleTxManager) Send(ctx context.Context, candidate TxCandidate) (*typ
 	}
 	defer cancel()
 
+	release, err := m.acquirePublicationTurn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer release()
+
 	tx, err := m.prepare(ctx, candidate)
 	if err != nil {
 		m.resetNonce()
 		return nil, err
 	}
-	receipt, err := m.sendTx(ctx, tx)
+	receipt, err := m.sendTxWithPublication(ctx, tx, release)
 	if err != nil {
 		m.resetNonce()
 		return nil, err
@@ -352,9 +365,17 @@ func (m *SimpleTxManager) SendAsync(ctx context.Context, candidate TxCandidate, 
 		ctx, cancel = context.WithTimeout(ctx, m.cfg.TxSendTimeout)
 	}
 
+	release, err := m.acquirePublicationTurn(ctx)
+	if err != nil {
+		cancel()
+		ch <- SendResponse{Err: err}
+		return
+	}
+
 	tx, err := m.prepare(ctx, candidate)
 	if err != nil {
 		m.resetNonce()
+		release()
 		cancel()
 		ch <- SendResponse{
 			Receipt: nil,
@@ -368,7 +389,8 @@ func (m *SimpleTxManager) SendAsync(ctx context.Context, candidate TxCandidate, 
 	go func() {
 		defer func() { m.metr.RecordPendingTx(m.pending.Add(-1)) }()
 		defer cancel()
-		receipt, err := m.sendTx(ctx, tx)
+		defer release()
+		receipt, err := m.sendTxWithPublication(ctx, tx, release)
 		if err != nil {
 			m.resetNonce()
 		}
@@ -378,6 +400,25 @@ func (m *SimpleTxManager) SendAsync(ctx context.Context, candidate TxCandidate, 
 			Err:     err,
 		}
 	}()
+}
+
+// acquirePublicationTurn makes initial publications follow nonce allocation
+// order, without keeping the turn while confirmations are pending. The turn is
+// also released on terminal errors, including preparation failures.
+func (m *SimpleTxManager) acquirePublicationTurn(ctx context.Context) (func(), error) {
+	if !m.cfg.OrderedPublication {
+		return func() {}, nil
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	select {
+	case m.publicationGate <- struct{}{}:
+		var once sync.Once
+		return func() { once.Do(func() { <-m.publicationGate }) }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
 }
 
 // prepare prepares the transaction for sending.
@@ -682,6 +723,10 @@ func (m *SimpleTxManager) resetNonce() {
 // send submits the same transaction several times with increasing gas prices as necessary.
 // It waits for the transaction to be confirmed on chain.
 func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*types.Receipt, error) {
+	return m.sendTxWithPublication(ctx, tx, nil)
+}
+
+func (m *SimpleTxManager) sendTxWithPublication(ctx context.Context, tx *types.Transaction, publishedFn func()) (*types.Receipt, error) {
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	ctx, cancel := context.WithCancel(ctx)
@@ -705,6 +750,10 @@ func (m *SimpleTxManager) sendTx(ctx context.Context, tx *types.Transaction) (*t
 			var published bool
 			var err error
 			if tx, published, err = m.publishTx(ctx, tx, sendState); published {
+				if publishedFn != nil {
+					publishedFn()
+					publishedFn = nil
+				}
 				retryCount = 0
 				wg.Add(1)
 				go func() {
