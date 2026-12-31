@@ -42,6 +42,7 @@ auto_impl = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+revm = { workspace = true, features = ["optional_eip3607"] }
 alloy-hardforks = { workspace = true }
 criterion = { workspace = true }
 serde_json = { workspace = true, features = ["std"] }

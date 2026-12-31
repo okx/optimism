@@ -440,6 +440,19 @@ fn disabled_sender_is_rejected_before_execution() {
 }
 
 #[test]
+fn sender_policy_follows_eip3607_simulation_flag() {
+    for sender_disabled in [false, true] {
+        let db = policy_db(PolicyState { sender_disabled, ..POLICY_ON });
+        let mut simulation = env(XLAYER_DEVNET_CHAIN_ID);
+        simulation.cfg_env.disable_eip3607 = true;
+        let mut evm = OpEvmFactory::<OpTx>::default().create_evm(db, simulation);
+        let tx = call_tx(SENDER, 0, Address::repeat_byte(0xee), vec![]);
+        let result = evm.transact_raw(tx).expect("simulation must skip the sender policy");
+        assert!(result.result.is_success());
+    }
+}
+
+#[test]
 fn disabled_sender_deposit_is_intercepted() {
     let state = PolicyState { sender_disabled: true, ..POLICY_ON };
     let mut results = run(policy_db(state), XLAYER_DEVNET_CHAIN_ID, vec![deposit_tx(SENDER)]);
