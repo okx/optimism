@@ -1,14 +1,20 @@
 use crate::{OpEthApi, OpEthApiError, eth::RpcNodeCore};
 use alloy_consensus::transaction::TxHashRef;
+use alloy_primitives::Bytes;
+use alloy_rpc_types_eth::{BlockId, state::EvmOverrides};
 use op_revm::transaction::OpTxTr;
+use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TxEnvFor};
 use reth_optimism_evm::OpTxEnv;
 use reth_primitives_traits::Recovered;
 use reth_revm::db::bal::EvmDatabaseError;
+use reth_revm::{cancelled::CancelOnDrop, database::StateProviderDatabase, db::State};
 use reth_rpc_eth_api::{
     FromEvmError, RpcConvert,
     helpers::{Call, EthCall, estimate::EstimateCall},
 };
+use reth_rpc_eth_api::{helpers::SpawnBlocking, types::RpcTxReq};
+use reth_rpc_eth_types::{EthApiError, cache::db::StateProviderTraitObjWrapper};
 use reth_storage_api::{ProviderTx, errors::ProviderError};
 use revm::{Database, DatabaseCommit, context_interface::result::ResultAndState};
 
@@ -19,6 +25,46 @@ where
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
     TxEnvFor<N::Evm>: OpTxTr + OpTxEnv,
 {
+    async fn call(
+        &self,
+        request: RpcTxReq<Rpc::Network>,
+        block_number: Option<BlockId>,
+        overrides: EvmOverrides,
+    ) -> Result<Bytes, Self::Error> {
+        let _permit = self.acquire_owned_blocking_io().await;
+        let at = block_number.unwrap_or_default();
+        let result = if at.is_pending()
+            && let Some(fb) = self.flashblock().await.map_err(|_| EthApiError::InternalEthError)?
+        {
+            // Pin the header and post-execution state to the same flashblock.
+            let guard = CancelOnDrop::default();
+            let cancel = guard.clone();
+            let result = self
+                .spawn_blocking_io_fut(move |this| async move {
+                    let env = this
+                        .evm_config()
+                        .evm_env(fb.block().header())
+                        .map_err(|err| EthApiError::Internal(RethError::other(err)))?;
+                    let provider = this.flashblock_state_provider(fb)?;
+                    let mut db = State::builder()
+                        .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(
+                            provider,
+                        )))
+                        .build();
+                    let (env, tx) = this.prepare_call_env(env, request, &mut db, overrides)?;
+                    if cancel.is_cancelled() {
+                        return Err(EthApiError::InternalEthError.into());
+                    }
+                    this.transact(&mut db, env, tx)
+                })
+                .await;
+            drop(guard);
+            result?
+        } else {
+            self.transact_call_at(request, at, overrides).await?
+        };
+        <OpEthApiError as FromEvmError<N::Evm>>::ensure_success(result.result)
+    }
 }
 
 impl<N, Rpc> EstimateCall for OpEthApi<N, Rpc>

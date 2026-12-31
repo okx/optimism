@@ -22,6 +22,28 @@ const fn pending_state_history_lookup_hash<N: reth_primitives_traits::NodePrimit
     pending_block.canonical_anchor_hash
 }
 
+impl<N, Rpc> OpEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    OpEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
+{
+    pub(super) fn flashblock_state_provider(
+        &self,
+        pending_block: PendingFlashBlock<N::Primitives>,
+    ) -> Result<StateProviderBox, OpEthApiError> {
+        let canonical_anchor_hash = pending_state_history_lookup_hash(&pending_block);
+        let state = BlockState::from(pending_block.pending);
+
+        let anchor_historical = self
+            .provider()
+            .history_by_block_hash(canonical_anchor_hash)
+            .map_err(OpEthApiError::from_eth_err)?;
+
+        Ok(Box::new(state.state_provider(anchor_historical)))
+    }
+}
+
 impl<N, Rpc> LoadPendingBlock for OpEthApi<N, Rpc>
 where
     N: RpcNodeCore,
@@ -51,15 +73,7 @@ where
         let Ok(Some(pending_block)) = self.pending_flashblock().await else {
             return Ok(None);
         };
-        let canonical_anchor_hash = pending_state_history_lookup_hash(&pending_block);
-        let state = BlockState::from(pending_block.pending);
-
-        let anchor_historical = self
-            .provider()
-            .history_by_block_hash(canonical_anchor_hash)
-            .map_err(Self::Error::from_eth_err)?;
-
-        Ok(Some(Box::new(state.state_provider(anchor_historical)) as StateProviderBox))
+        self.flashblock_state_provider(pending_block).map(Some)
     }
 
     /// Returns the locally built pending block
