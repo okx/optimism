@@ -1,22 +1,55 @@
 use crate::{OpEthApi, OpEthApiError, eth::RpcNodeCore};
 use alloy_consensus::transaction::TxHashRef;
-use alloy_primitives::Bytes;
-use alloy_rpc_types_eth::{BlockId, state::EvmOverrides};
+use alloy_eips::eip2930::AccessListResult;
+use alloy_rpc_types_eth::{
+    BlockId,
+    state::{EvmOverrides, StateOverride},
+};
 use op_revm::transaction::OpTxTr;
 use reth_errors::RethError;
 use reth_evm::{ConfigureEvm, Evm, EvmEnvFor, HaltReasonFor, TxEnvFor};
 use reth_optimism_evm::OpTxEnv;
 use reth_primitives_traits::Recovered;
 use reth_revm::db::bal::EvmDatabaseError;
-use reth_revm::{cancelled::CancelOnDrop, database::StateProviderDatabase, db::State};
+
 use reth_rpc_eth_api::{
     FromEvmError, RpcConvert,
-    helpers::{Call, EthCall, estimate::EstimateCall},
+    helpers::{Call, EthCall, LoadState, SpawnBlocking, estimate::EstimateCall},
+    types::RpcTxReq,
 };
-use reth_rpc_eth_api::{helpers::SpawnBlocking, types::RpcTxReq};
-use reth_rpc_eth_types::{EthApiError, cache::db::StateProviderTraitObjWrapper};
+use reth_rpc_eth_types::{EthApiError, StateCacheDb};
 use reth_storage_api::{ProviderTx, errors::ProviderError};
 use revm::{Database, DatabaseCommit, context_interface::result::ResultAndState};
+
+impl<N, Rpc> OpEthApi<N, Rpc>
+where
+    N: RpcNodeCore,
+    OpEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
+    TxEnvFor<N::Evm>: OpTxTr + OpTxEnv,
+{
+    async fn call_context(
+        &self,
+        at: BlockId,
+    ) -> Result<(Self, EvmEnvFor<N::Evm>, BlockId), OpEthApiError> {
+        if at.is_pending() &&
+            let Some(fb) = self
+                .flashblock()
+                .await
+                .map_err(|err| EthApiError::Internal(RethError::Other(err.into())))?
+        {
+            let env = self
+                .evm_config()
+                .evm_env(fb.block().header())
+                .map_err(|err| EthApiError::Internal(RethError::other(err)))?;
+            let mut api = self.clone();
+            api.pinned_flashblock = Some(fb);
+            return Ok((api, env, at));
+        }
+        let (env, state_id) = self.evm_env_at(at).await?;
+        Ok((self.clone(), env, state_id))
+    }
+}
 
 impl<N, Rpc> EthCall for OpEthApi<N, Rpc>
 where
@@ -27,66 +60,27 @@ where
 {
     async fn estimate_gas_at(
         &self,
-        request: RpcTxReq<Rpc::Network>,
+        request: RpcTxReq<Self::NetworkTypes>,
         at: BlockId,
         overrides: EvmOverrides,
     ) -> Result<alloy_primitives::U256, Self::Error> {
-        if at.is_pending()
-            && let Some(fb) = self.flashblock().await.map_err(|_| EthApiError::InternalEthError)?
-        {
-            return self
-                .spawn_blocking_io_fut(move |this| async move {
-                    let env = this
-                        .evm_config()
-                        .evm_env(fb.block().header())
-                        .map_err(|err| EthApiError::Internal(RethError::other(err)))?;
-                    let state = this.flashblock_state_provider(fb)?;
-                    this.estimate_gas_with(env, request, StateProviderTraitObjWrapper(state), overrides)
-                })
-                .await;
-        }
-        EstimateCall::estimate_gas_at(self, request, at, overrides).await
+        let (api, env, state_id) = self.call_context(at).await?;
+        api.spawn_blocking_io_fut(async move |this| {
+            let state = this.state_at_block_id(state_id).await?;
+            this.estimate_gas_with(env, request, state, overrides)
+        })
+        .await
     }
 
-    async fn call(
+    async fn create_access_list_at(
         &self,
-        request: RpcTxReq<Rpc::Network>,
+        request: RpcTxReq<Self::NetworkTypes>,
         block_number: Option<BlockId>,
-        overrides: EvmOverrides,
-    ) -> Result<Bytes, Self::Error> {
-        let _permit = self.acquire_owned_blocking_io().await;
+        state_override: Option<StateOverride>,
+    ) -> Result<AccessListResult, Self::Error> {
         let at = block_number.unwrap_or_default();
-        let result = if at.is_pending()
-            && let Some(fb) = self.flashblock().await.map_err(|_| EthApiError::InternalEthError)?
-        {
-            // Pin the header and post-execution state to the same flashblock.
-            let guard = CancelOnDrop::default();
-            let cancel = guard.clone();
-            let result = self
-                .spawn_blocking_io_fut(move |this| async move {
-                    let env = this
-                        .evm_config()
-                        .evm_env(fb.block().header())
-                        .map_err(|err| EthApiError::Internal(RethError::other(err)))?;
-                    let provider = this.flashblock_state_provider(fb)?;
-                    let mut db = State::builder()
-                        .with_database(StateProviderDatabase::new(StateProviderTraitObjWrapper(
-                            provider,
-                        )))
-                        .build();
-                    let (env, tx) = this.prepare_call_env(env, request, &mut db, overrides)?;
-                    if cancel.is_cancelled() {
-                        return Err(EthApiError::InternalEthError.into());
-                    }
-                    this.transact(&mut db, env, tx)
-                })
-                .await;
-            drop(guard);
-            result?
-        } else {
-            self.transact_call_at(request, at, overrides).await?
-        };
-        <OpEthApiError as FromEvmError<N::Evm>>::ensure_success(result.result)
+        let (api, env, state_id) = self.call_context(at).await?;
+        api.create_access_list_with(env, state_id, request, state_override).await
     }
 }
 
@@ -106,6 +100,31 @@ where
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
     TxEnvFor<N::Evm>: OpTxTr + OpTxEnv,
 {
+    async fn spawn_with_call_at<F, R>(
+        &self,
+        request: RpcTxReq<Self::NetworkTypes>,
+        at: BlockId,
+        overrides: EvmOverrides,
+        f: F,
+    ) -> Result<R, Self::Error>
+    where
+        F: FnOnce(
+                &mut StateCacheDb,
+                EvmEnvFor<Self::Evm>,
+                TxEnvFor<Self::Evm>,
+            ) -> Result<R, Self::Error>
+            + Send
+            + 'static,
+        R: Send + 'static,
+    {
+        let (api, env, state_id) = self.call_context(at).await?;
+        api.spawn_with_state_at_block(state_id, move |this, mut db| {
+            let (env, tx) = this.prepare_call_env(env, request, &mut db, overrides)?;
+            f(&mut db, env, tx)
+        })
+        .await
+    }
+
     #[inline]
     fn call_gas_limit(&self) -> u64 {
         self.inner.eth_api.gas_cap()

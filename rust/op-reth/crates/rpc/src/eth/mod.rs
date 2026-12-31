@@ -14,7 +14,7 @@ use crate::{
     OpEthApiError, SequencerClient,
     eth::{receipt::OpReceiptConverter, transaction::OpTxInfoMapper},
 };
-use alloy_eips::BlockNumHash;
+use alloy_eips::{BlockId, BlockNumHash};
 use alloy_primitives::U256;
 use alloy_rpc_types_eth::{Filter, Log};
 use eyre::WrapErr;
@@ -38,8 +38,8 @@ use reth_primitives_traits::NodePrimitives;
 use reth_revm::db::bal::EvmDatabaseError;
 use reth_rpc::eth::core::EthApiInner;
 use reth_rpc_eth_api::{
-    EthApiTypes, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter, RpcNodeCore,
-    RpcNodeCoreExt, RpcTypes,
+    EthApiTypes, FromEthApiError, FromEvmError, FullEthApiServer, RpcConvert, RpcConverter,
+    RpcNodeCore, RpcNodeCoreExt, RpcTypes,
     helpers::{
         EthApiSpec, EthFees, EthState, LoadFee, LoadPendingBlock, LoadState, SpawnBlocking, Trace,
         bal::GetBlockAccessList, pending_block::BuildPendingEnv,
@@ -48,7 +48,9 @@ use reth_rpc_eth_api::{
 use reth_rpc_eth_types::{
     EthStateCache, FeeHistoryCache, GasPriceOracle, logs_utils::matching_block_logs_with_tx_hashes,
 };
-use reth_storage_api::{ProviderHeader, errors::ProviderError};
+use reth_storage_api::{
+    ProviderHeader, StateProviderBox, StateProviderFactory, errors::ProviderError,
+};
 use reth_tasks::{
     Runtime,
     pool::{BlockingTaskGuard, BlockingTaskPool},
@@ -84,11 +86,13 @@ pub type EthApiNodeBackend<N, Rpc> = EthApiInner<N, Rpc>;
 pub struct OpEthApi<N: RpcNodeCore, Rpc: RpcConvert> {
     /// Gateway to node's core components.
     inner: Arc<OpEthApiInner<N, Rpc>>,
+    /// Snapshot held by a single RPC operation across blocking tasks.
+    pinned_flashblock: Option<PendingFlashBlock<N::Primitives>>,
 }
 
 impl<N: RpcNodeCore, Rpc: RpcConvert> Clone for OpEthApi<N, Rpc> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self { inner: self.inner.clone(), pinned_flashblock: self.pinned_flashblock.clone() }
     }
 }
 
@@ -106,7 +110,7 @@ impl<N: RpcNodeCore, Rpc: RpcConvert> OpEthApi<N, Rpc> {
             min_suggested_priority_fee,
             flashblocks,
         });
-        Self { inner }
+        Self { inner, pinned_flashblock: None }
     }
 
     /// Build a [`OpEthApi`] using [`OpEthApiBuilder`].
@@ -365,16 +369,29 @@ where
 impl<N, Rpc> LoadState for OpEthApi<N, Rpc>
 where
     N: RpcNodeCore,
-    Rpc: RpcConvert<Primitives = N::Primitives>,
-    Self: LoadPendingBlock,
+    OpEthApiError: FromEvmError<N::Evm>,
+    Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
 {
+    async fn state_at_block_id(&self, at: BlockId) -> Result<StateProviderBox, Self::Error> {
+        if at.is_pending() {
+            if let Some(fb) = &self.pinned_flashblock {
+                return self
+                    .flashblock_state_provider(fb.clone())
+                    .map_err(Self::Error::from_eth_err);
+            }
+            if let Ok(Some(state)) = self.local_pending_state().await {
+                return Ok(state);
+            }
+        }
+        self.provider().state_by_block_id(at).map_err(Self::Error::from_eth_err)
+    }
 }
 
 impl<N, Rpc> EthState for OpEthApi<N, Rpc>
 where
     N: RpcNodeCore,
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError>,
-    Self: LoadPendingBlock,
+    OpEthApiError: FromEvmError<N::Evm>,
 {
     #[inline]
     fn max_proof_window(&self) -> u64 {
