@@ -138,11 +138,13 @@ async fn pending_call_uses_flashblock_code_and_header() -> eyre::Result<()> {
         .contract(info.code_hash, code)
         .state_present_account_info(address, info)
         .build();
-    let mut executed = ExecutedBlock::<OpPrimitives>::default();
-    executed.recovered_block = Arc::new(RecoveredBlock::new_unhashed(
-        OpBlock { header, body: Default::default() },
-        vec![],
-    ));
+    let mut executed = ExecutedBlock::<OpPrimitives> {
+        recovered_block: Arc::new(RecoveredBlock::new_unhashed(
+            OpBlock { header, body: Default::default() },
+            vec![],
+        )),
+        ..Default::default()
+    };
     Arc::make_mut(&mut executed.execution_output).state = state;
     updates.send_replace(Some(PendingFlashBlock::new(
         PendingBlock::with_executed_block(Instant::now(), executed),
