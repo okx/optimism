@@ -25,6 +25,29 @@ where
     Rpc: RpcConvert<Primitives = N::Primitives, Error = OpEthApiError, Evm = N::Evm>,
     TxEnvFor<N::Evm>: OpTxTr + OpTxEnv,
 {
+    async fn estimate_gas_at(
+        &self,
+        request: RpcTxReq<Rpc::Network>,
+        at: BlockId,
+        overrides: EvmOverrides,
+    ) -> Result<alloy_primitives::U256, Self::Error> {
+        if at.is_pending()
+            && let Some(fb) = self.flashblock().await.map_err(|_| EthApiError::InternalEthError)?
+        {
+            return self
+                .spawn_blocking_io_fut(move |this| async move {
+                    let env = this
+                        .evm_config()
+                        .evm_env(fb.block().header())
+                        .map_err(|err| EthApiError::Internal(RethError::other(err)))?;
+                    let state = this.flashblock_state_provider(fb)?;
+                    this.estimate_gas_with(env, request, StateProviderTraitObjWrapper(state), overrides)
+                })
+                .await;
+        }
+        EstimateCall::estimate_gas_at(self, request, at, overrides).await
+    }
+
     async fn call(
         &self,
         request: RpcTxReq<Rpc::Network>,
