@@ -79,7 +79,7 @@ async fn pending_call_uses_flashblock_code_and_header() -> eyre::Result<()> {
     use reth_optimism_primitives::{OpBlock, OpPrimitives};
     use reth_optimism_rpc::OpEthApi;
     use reth_primitives_traits::RecoveredBlock;
-    use reth_rpc_api::servers::eth::helpers::EthCall;
+    use reth_rpc_api::servers::eth::{EthApiTypes, helpers::EthCall};
     use reth_rpc_eth_types::PendingBlock;
     use revm::{
         database::states::BundleState,
@@ -106,7 +106,15 @@ async fn pending_call_uses_flashblock_code_and_header() -> eyre::Result<()> {
         broadcast::channel(1).0,
     );
     let api = OpEthApi::new(
-        node.add_ons_handle.eth_api().eth_api().clone(),
+        reth_rpc::EthApiBuilder::new(
+            node.provider.clone(),
+            node.pool.clone(),
+            node.network.clone(),
+            node.evm_config.clone(),
+        )
+        .with_rpc_converter(node.add_ons_handle.eth_api().converter().clone())
+        .task_spawner(node.task_executor.clone())
+        .build_inner(),
         None,
         U256::ZERO,
         Some(listeners),

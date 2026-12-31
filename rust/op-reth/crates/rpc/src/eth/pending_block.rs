@@ -31,14 +31,11 @@ where
     pub(super) fn flashblock_state_provider(
         &self,
         pending_block: PendingFlashBlock<N::Primitives>,
-    ) -> Result<StateProviderBox, OpEthApiError> {
+    ) -> Result<StateProviderBox, reth_storage_api::errors::ProviderError> {
         let canonical_anchor_hash = pending_state_history_lookup_hash(&pending_block);
         let state = BlockState::from(pending_block.pending);
 
-        let anchor_historical = self
-            .provider()
-            .history_by_block_hash(canonical_anchor_hash)
-            .map_err(OpEthApiError::from_eth_err)?;
+        let anchor_historical = self.provider().history_by_block_hash(canonical_anchor_hash)?;
 
         Ok(Box::new(state.state_provider(anchor_historical)))
     }
@@ -73,7 +70,7 @@ where
         let Ok(Some(pending_block)) = self.pending_flashblock().await else {
             return Ok(None);
         };
-        self.flashblock_state_provider(pending_block).map(Some)
+        self.flashblock_state_provider(pending_block).map(Some).map_err(Self::Error::from_eth_err)
     }
 
     /// Returns the locally built pending block
